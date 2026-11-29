@@ -53,7 +53,10 @@ request without it is refused with 400, one naming an unknown or ended
 session with 404, and `DELETE /mcp` ends the session. Searches and reads
 count for that session. A client that sends `logging/setLevel` receives
 each refused tool call as a `notifications/message` at level `warning`.
-Over stdio, `notifications/cancelled` stops a request still running.
+Over stdio, `notifications/cancelled` stops a request still running,
+and a client may close its input right after its last request: every
+answer is written before the server exits, except for a request still
+running a second later, which is cancelled and answered nothing.
 
 Each request is one strict JSON value of at most 16 MiB; a larger body
 on `/mcp` is refused with HTTP 413. A request that
