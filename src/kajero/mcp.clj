@@ -342,6 +342,10 @@
   "Answers one JSON-RPC message per line of the port's input until it
    ends (see briko.mcp.stdio/serve): requests run side by side, and the
    connection is one session, so its searches and reads count together.
+   With :inflight it returns once the answer of every request it started
+   is written, or once those still running a second after the input
+   ended are cancelled, so `-main` closes the notebook only after the
+   last answer went out.
    `opts` as `options` returns them, plus :port, the stdio port (the
    process's stdin and stdout unless given)."
   [{:keys [inflight sessions port] :as opts}]

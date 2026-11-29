@@ -5,8 +5,8 @@
         ;; briko signs and verifies records, checkpoints and skill
         ;; manifests, answers the MCP protocol, reads untrusted EDN and
         ;; reads and writes JSON
-        io.github.metio/briko {:git/tag "2026.11.28235117"
-                               :git/sha "19409faabee34d2c3e33f76f2a1aac5eae7dc587"}
+        io.github.metio/briko {:git/tag "2026.11.29100600"
+                               :git/sha "f60a06788a5541b2f9fad6ce35d1e764389af2c2"}
         ;; kajero.tik derives and verifies cited tickets in process through
         ;; tik.api; kajero.tik-store-test builds its tik stores with tik.cli
         io.github.metio/tik {:git/sha "06d283472acc790c43eecc191b1aa297ac3343d9"}
