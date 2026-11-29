@@ -252,7 +252,7 @@
                         _ (check! (zero? (:exit verified)) "kajero skill verify accepts the served listing and the repository's files"
                                   (:out verified) (:err verified))
                         written (tool url token session 3 "kajero_write"
-                                      {:title "Smoke test entry" :body "Written by dev/smoke.clj."
+                                      {:title "Smoke test entry" :body "Written by dev/smoke.clj.\n\n- [x] written\n- [ ] rendered"
                                        :labels {:kind "fact" :system "smoke"}
                                        :evidence ["dev/smoke.clj"]
                                        :data_edn "[{:host \"w-1\" :cpus 8}]"})
@@ -264,7 +264,11 @@
                     (check! (and (= "verified" (:signature got)) (= (:actor agent) (:actor got)))
                             "MCP kajero_get reads it as verified, written by" (:actor got))
                     (check! (= [{:host "w-1" :cpus 8}] (edn/read-string (:data_edn got))) "the data came back as written")
-                    (check! (= 200 (:status (http/get (str base "/e/" id) {:throw false}))) "the entry page renders")
+                    (let [{:keys [status body]} (http/get (str base "/e/" id) {:throw false})]
+                      (check! (= 200 status) "the entry page renders")
+                      (check! (and (str/includes? body "<input type=\"checkbox\" disabled=\"\" checked=\"\"> written")
+                                   (str/includes? body "<input type=\"checkbox\" disabled=\"\"> rendered"))
+                              "the entry page renders its task list as disabled checkboxes"))
                     (let [until (+ (System/currentTimeMillis) 30000)
                           status (loop [i 6]
                                    (let [status (tool url token session i "kajero_checkpoint" {})]

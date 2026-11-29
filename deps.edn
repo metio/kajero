@@ -19,7 +19,8 @@
         metosin/malli {:mvn/version "0.20.3"}
         hiccup/hiccup {:mvn/version "2.0.0-RC1"}
         org.commonmark/commonmark {:mvn/version "0.24.0"}
-        org.commonmark/commonmark-ext-gfm-tables {:mvn/version "0.24.0"}}
+        org.commonmark/commonmark-ext-gfm-tables {:mvn/version "0.24.0"}
+        org.commonmark/commonmark-ext-task-list-items {:mvn/version "0.24.0"}}
  :aliases
  {;; graal-build-time initialises the Clojure namespaces at image build
   ;; time, which native-image needs for AOT-compiled Clojure

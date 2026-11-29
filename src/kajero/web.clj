@@ -27,18 +27,20 @@
            (java.util HexFormat)
            (java.util.concurrent Executors)
            (org.commonmark.ext.gfm.tables TablesExtension)
+           (org.commonmark.ext.task.list.items TaskListItemsExtension)
            (org.commonmark.parser Parser)
            (org.commonmark.renderer.html HtmlRenderer)))
 
 ;; --------------------------------------------------------------- markdown
 
-(def ^:private extensions [(TablesExtension/create)])
+(def ^:private extensions [(TablesExtension/create) (TaskListItemsExtension/create)])
 (def ^:private ^Parser parser (.build (.extensions (Parser/builder) extensions)))
 (def ^:private ^HtmlRenderer renderer
   (-> (HtmlRenderer/builder) (.extensions extensions) (.escapeHtml true) (.sanitizeUrls true) .build))
 
 (defn markdown
-  "Markdown as HTML; raw HTML in the source is escaped, unsafe URLs dropped."
+  "Markdown as HTML, with GFM tables and task list items as disabled
+   checkboxes; raw HTML in the source is escaped, unsafe URLs dropped."
   [s]
   (h/raw (.render renderer (.parse parser (or s "")))))
 

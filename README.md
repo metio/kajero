@@ -13,7 +13,9 @@ kajero's own append-only store, so writing needs no checkout, branch or merge.
 ## Entries, revisions and observations
 
 - An **entry** is one topic: a title, a Markdown body and labels such as
-  `kind=gotcha` or `system=calico`.
+  `kind=gotcha` or `system=calico`. The pages render the body as CommonMark
+  with GFM tables and task lists (`- [ ] step`, `- [x] step` as read-only
+  checkboxes); raw HTML in it is escaped and unsafe link targets dropped.
 - Every change writes a new **revision** on top of the current one. A write
   that names an older revision as its base is refused, so two writers can not
   overwrite each other unseen.
@@ -67,6 +69,11 @@ A revision may carry data beside its body: any EDN value, written with
 `--data` on the command line or `data_edn` over MCP. Agents read the data
 itself; the pages render a list of maps as a sortable table, a map as a
 definition list, and anything else as EDN.
+
+A task list in the body is for display only, since search reads the data:
+keep steps that should be queryable as data, such as
+`{:items [{:step "drain the node" :done false}]}`, and
+`data:items.done=false` returns the open ones.
 
 An entry labelled `kind=coverage` records that a question was asked,
 whatever it found, so a reader can tell an unasked question from an

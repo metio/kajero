@@ -264,6 +264,39 @@ a `kind=migration` entry whose data is
 on the old schema or nothing. `outdated-schema` finds entries checked
 against an older revision of their schema.
 
+## Checklists
+
+Keep the steps of a runbook, a gate or a plan as a checklist in the data
+when somebody should be able to ask which of them are still open. A
+checklist is a map with its steps in order under `:items`, each naming its
+`:step`, whether it is `:done`, and optionally a `:note`:
+
+```clojure
+{:items [{:step "cordon the node" :done true :note "kubectl cordon w-1"}
+         {:step "drain the node" :done false}]}
+```
+
+Its schema is
+
+```clojure
+[:map [:items [:vector [:map [:step :string] [:done :boolean] [:note {:optional true} :string]]]]]
+```
+
+and in the metio notebook it is the entry `3f94961c` ("Schema: a
+checklist"); elsewhere, find it with `label:kind=schema ~checklist`. Label
+the entry `schema=<that id>`. The maps are open, so a checklist may carry
+more keys beside `:items` or beside a step. The open steps of every
+checklist are one search away, each result carrying only the open items as
+`rows`:
+
+```
+kajero_search {"selector": "data:items.done=false"}
+```
+
+A Markdown task list in the body (`- [ ] step`, `- [x] step`) shows as
+read-only checkboxes on the pages, but search never reads it: the data is
+the queryable checklist, and the body only displays one.
+
 ## Entry ids
 
 Every tool that takes an entry - `kajero_get`, `kajero_history`,
