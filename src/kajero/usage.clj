@@ -30,12 +30,11 @@
    counts held in memory; a count beyond that is logged and dropped.
    Reading the counts for a report does fail, so a report never mistakes an
    unreadable usage file for one in which nothing was returned."
-  (:require [clojure.edn :as edn]
-            [clojure.java.io :as io]
-            [kajero.print :as kp])
+  (:require [briko.edn :as bedn]
+            [briko.fs :as bfs]
+            [clojure.edn :as edn]
+            [clojure.java.io :as io])
   (:import (java.io File)
-           (java.nio.file CopyOption Files StandardCopyOption)
-           (java.nio.file.attribute FileAttribute)
            (java.security SecureRandom)
            (java.sql Connection PreparedStatement ResultSet)
            (java.time Duration Instant LocalDate ZoneOffset)
@@ -75,6 +74,7 @@
   (str (LocalDate/ofInstant at ZoneOffset/UTC)))
 
 (defn- days-before
+  "The day `n` days before the day `d`, both as YYYY-MM-DD."
   [d n]
   (str (.minusDays (LocalDate/parse d) (long n))))
 
@@ -96,6 +96,8 @@
                    :days {entry {day counts}} :folded {entry counts}}."))
 
 (defn- plus
+  "The counters of `a` and `b` added, each counter present, 0 when
+   neither has it."
   [a b]
   (merge-with + (zipmap counters (repeat 0)) (select-keys a counters) (select-keys b counters)))
 
@@ -114,6 +116,7 @@
    "CREATE TABLE IF NOT EXISTS usage_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"])
 
 (defn- statement
+  "A prepared statement of `sql` on `conn` with `params` bound in order."
   ^PreparedStatement [^Connection conn sql params]
   (let [ps (.prepareStatement conn sql)]
     (doseq [[i p] (map-indexed vector params)]
@@ -121,11 +124,14 @@
     ps))
 
 (defn- execute!
+  "Runs the update `sql` with `params` on `conn`; returns the number of
+   rows changed."
   [^Connection conn sql & params]
   (with-open [ps (statement conn sql params)]
     (.executeUpdate ps)))
 
 (defn- rows
+  "Every row `sql` selects on `conn`, each as a vector of its columns."
   [^Connection conn sql]
   (with-open [ps (statement conn sql [])
               ^ResultSet rs (.executeQuery ps)]
@@ -150,6 +156,8 @@
       (finally (.setAutoCommit conn true)))))
 
 (defn- ensure-tables!
+  "Creates the usage tables on `conn` the first time it is asked, as
+   the atom `created` records."
   [^Connection conn created]
   (when-not @created
     (locking conn (doseq [s ddl] (execute! conn s)))
@@ -221,24 +229,23 @@
       (merge empty-counts c))))
 
 (defn- write-counts!
-  "Replaces `f` with `counts` in one rename, so a reader sees the old file
-   or the new one and never a part of it."
-  [^File f counts]
-  (let [dir (.getParentFile (.getAbsoluteFile f))
-        tmp (Files/createTempFile (.toPath dir) (str "." (.getName f)) ".tmp" (make-array FileAttribute 0))]
-    (try
-      (spit (.toFile tmp) (kp/edn-str counts))
-      (Files/move tmp (.toPath f) ^"[Ljava.nio.file.CopyOption;"
-                  (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING]))
-      (finally (Files/deleteIfExists tmp)))))
+  "Replaces `f` with `counts`, written by briko.edn/write-string, in one
+   rename through the FileOps `ops`, rw-------, so a reader sees the old
+   file or the new one and never a part of it."
+  [ops ^File f counts]
+  (bfs/atomic-write! (.getAbsoluteFile f) (bedn/write-string counts) {:private? true :ops ops}))
 
 (defn- add-counts
+  "The counts `c` with `counts` added to the rows of day `d`, and `d`
+   as the start of counting when nothing was counted before."
   [c d counts]
   (reduce-kv (fn [acc entry cs] (update-in acc [:days entry d] plus cs))
              (update c :since #(or % d))
              counts))
 
 (defn- fold-counts
+  "The counts `c` with every daily row before the day `before` folded
+   into the per-entry totals; `c` itself when there is none."
   [c before]
   (let [old (for [[entry ds] (:days c) [d cs] ds :when (neg? (compare d before))] [entry d cs])]
     (if (empty? old)
@@ -251,25 +258,28 @@
           (update :days #(into {} (remove (comp empty? val)) %))
           (update :folded-through #(if (and % (pos? (compare % before))) % before))))))
 
-(defrecord FileLog [^File file]
+(defrecord FileLog [^File file ops]
   Log
   (add! [this d counts]
     (locking this
-      (write-counts! file (add-counts (read-counts file) d counts))))
+      (write-counts! ops file (add-counts (read-counts file) d counts))))
   (fold! [this before]
     (locking this
       (when (.exists file)
         (let [c (read-counts file)
               folded (fold-counts c before)]
           (when-not (identical? c folded)
-            (write-counts! file folded))))))
+            (write-counts! ops file folded))))))
   (snapshot [this]
     (locking this (read-counts file))))
 
 (defn file-log
-  "The counts in the EDN file `path`, made by the first count."
-  [path]
-  (->FileLog (io/file path)))
+  "The counts in the EDN file `path`, made by the first count. Option
+   :ops, the briko.fs/FileOps that write the file: briko.fs/real-ops; a
+   test passes a briko.fs.fake to make a step fail."
+  ([path] (file-log path nil))
+  ([path {:keys [ops]}]
+   (->FileLog (io/file path) (or ops bfs/real-ops))))
 
 (defn beside
   "The usage file of the flat-file notebook in `dir`: `<dir>.usage.edn`
@@ -287,6 +297,7 @@
   {:log log :sessions (atom {}) :folded-day (atom nil) :pending (atom {}) :flusher (atom nil)})
 
 (defn- expired?
+  "Whether the session last touched at :touched has expired at `at`."
   [{:keys [touched]} ^Instant at]
   (.isBefore ^Instant (.plus ^Instant touched session-ttl) at))
 
@@ -319,6 +330,9 @@
     (when-not (expired? s at) id)))
 
 (defn- track!
+  "Records that `session` was returned `entries` at `at`, starting it
+   afresh when it is new or expired, making room among the sessions for a
+   new one and keeping at most max-returned entries per session."
   [{:keys [sessions]} session entries at]
   (when session
     (swap! sessions
@@ -332,6 +346,7 @@
                           (update :returned #(into % (take (max 0 (- max-returned (count %)))) entries)))))))))
 
 (defn- returned-in?
+  "Whether a search of the live `session` returned `entry` before `at`."
   [{:keys [sessions]} session entry at]
   (boolean (when-let [s (and session (get @sessions session))]
              (and (not (expired? s at)) (contains? (:returned s) entry)))))

@@ -2,16 +2,15 @@
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 (ns kajero.test-keys
   "Signing keys and actors files for the tests."
-  (:require [clojure.java.shell :as sh]
+  (:require [briko.ssh-sign :as ssh-sign]
             [clojure.string :as str]
             [kajero.test-temp :as temp]))
 
 (defn key-file
   "A fresh ed25519 private key file, or nil without ssh-keygen."
   []
-  (let [k (str (temp/temp-dir) "/id_ed25519")]
-    (when (zero? (:exit (sh/sh "ssh-keygen" "-q" "-t" "ed25519" "-N" "" "-f" k)))
-      k)))
+  (when (ssh-sign/ssh-keygen-available?)
+    (:key-file (ssh-sign/generate-key! (temp/temp-dir)))))
 
 (defn actors-line
   "The actors file line that gives the key in `key` to `actor` for kajero."

@@ -34,6 +34,7 @@
    format, a malformed line or any digest that does not match the lines
    makes the whole file ignored with a warning, and nothing of it is used."
   (:require [briko.edn :as bedn]
+            [briko.fs :as bfs]
             [briko.ssh-sign :as sign]
             [briko.sshsig :as sshsig]
             [clojure.java.io :as io]
@@ -44,7 +45,7 @@
   (:import (java.io File)
            (java.net URLDecoder URLEncoder)
            (java.nio.charset StandardCharsets)
-           (java.nio.file AtomicMoveNotSupportedException CopyOption Files StandardCopyOption)
+           (java.nio.file Files)
            (java.time Instant ZoneOffset)
            (java.time.format DateTimeFormatter)))
 
@@ -83,10 +84,16 @@
    :kind kind
    :entries (record-entries kind rec)})
 
-(defn- enc [s] (URLEncoder/encode (str s) StandardCharsets/UTF_8))
-(defn- dec* [s] (URLDecoder/decode (str s) StandardCharsets/UTF_8))
+(defn- enc
+  "`s` URL-encoded, so an entry id holds no space or comma of a leaf line."
+  [s] (URLEncoder/encode (str s) StandardCharsets/UTF_8))
+(defn- dec*
+  "`s` URL-decoded, the inverse of `enc`."
+  [s] (URLDecoder/decode (str s) StandardCharsets/UTF_8))
 
 (defn- leaf-line
+  "The line of a leaf in a checkpoint file: `tag` (L or M), its hash,
+   signature, verdict, kind and URL-encoded entries, `-` for none."
   [tag {:keys [hash sig verdict kind entries]}]
   (str tag " " hash " " (or sig "-") " " verdict " " (name kind) " "
        (if (seq entries) (str/join "," (map enc entries)) "-")))
@@ -148,9 +155,13 @@
        :writes (n "KAJERO_CHECKPOINT_WRITES" (:writes defaults))
        :keep (n "KAJERO_CHECKPOINT_KEEP" (:keep defaults))})))
 
-(defn- key-blob [line] (some-> (sshsig/key-blob line) seq))
+(defn- key-blob
+  "The key bytes of the public key `line` as a seq, nil when it holds none."
+  [line] (some-> (sshsig/key-blob line) seq))
 
 (defn- granted-in-actors?
+  "Whether a line of the actors file text `actors-text` names the key of
+   `pubkey`."
   [pubkey actors-text]
   (let [want (key-blob pubkey)]
     (boolean (and want (some #(= want (key-blob %)) (str/split-lines (str actors-text)))))))
@@ -185,10 +196,15 @@
 ;; ------------------------------------------------------------ the format
 
 (defn- header-bytes
+  "The bytes of a checkpoint header that its signature covers: its
+   canonical record bytes."
   ^bytes [header]
   (record/->bytes header))
 
-(defn- allowed-signers [pubkey]
+(defn- allowed-signers
+  "An allowed-signers file granting `pubkey` the checkpoint namespace as
+   the checkpoint principal."
+  [pubkey]
   (str principal " namespaces=\"" signature-namespace "\" " pubkey "\n"))
 
 (defn- check-header
@@ -291,20 +307,11 @@
 
 (def ^:private stamp (.withZone (DateTimeFormatter/ofPattern "yyyyMMdd'T'HHmmssSSS'Z'") ZoneOffset/UTC))
 
-(defn- move!
-  [^File from ^File to]
-  (try (Files/move (.toPath from) (.toPath to) (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE]))
-       (catch AtomicMoveNotSupportedException _
-         (Files/move (.toPath from) (.toPath to) (make-array CopyOption 0)))))
-
 (defn- write-new!
-  "Writes `bytes` to `f` through a temporary file in the same directory,
-   so a reader sees the whole file or none."
-  [^File f ^bytes bytes]
-  (let [tmp (File/createTempFile ".kajero-checkpoint" ".tmp" (.getParentFile f))]
-    (try (Files/write (.toPath tmp) bytes ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0))
-         (move! tmp f)
-         (finally (.delete tmp)))))
+  "Replaces `f` with `bytes` in one rename, rw-------, through the FileOps
+   `ops`, so a reader sees the whole file or none."
+  [ops ^File f ^bytes bytes]
+  (bfs/atomic-write! f bytes {:private? true :ops ops}))
 
 (defn- prune!
   "Deletes all but the newest `keep` checkpoints and their signatures."
@@ -317,8 +324,10 @@
   "Signs a checkpoint of `tree`, whose verdicts were judged under the
    actors file of digest `actors`, carrying `missing-leaves`, at the
    instant `at`, and writes it into the configured directory, keeping the
-   newest :keep. Returns the checkpoint as `latest` reads it."
-  [{:keys [dir key keep]} {:keys [tree actors missing-leaves ^Instant at]}]
+   newest :keep; :ops names the briko.fs/FileOps that write the files,
+   briko.fs/real-ops when absent. Returns the checkpoint as `latest` reads
+   it."
+  [{:keys [dir key keep ops]} {:keys [tree actors missing-leaves ^Instant at]}]
   (let [leaves (vec (merkle/leaves tree))
         missing-tree (merkle/build missing-leaves)
         tree-digest (merkle/digest tree)
@@ -338,7 +347,7 @@
         d (io/file dir)
         f (io/file d (str (.format ^DateTimeFormatter stamp at) "-" (subs (:root header) 7 23) suffix))]
     (.mkdirs d)
-    (write-new! (io/file (str f ".sig")) sig)
-    (write-new! f (.getBytes body StandardCharsets/UTF_8))
+    (write-new! (or ops bfs/real-ops) (io/file (str f ".sig")) sig)
+    (write-new! (or ops bfs/real-ops) f (.getBytes body StandardCharsets/UTF_8))
     (prune! dir (long (or keep (:keep defaults))))
     {:header header :leaves leaves :missing-leaves (vec (merkle/leaves missing-tree)) :file (.getName f)}))

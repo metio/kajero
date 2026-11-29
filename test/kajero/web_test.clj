@@ -204,29 +204,100 @@
     (is (str/includes? (:body (get-page nb (str "/e/" e))) "in an older revision"))
     (is (str/includes? (:body (get-page nb (str "/e/" s1))) "(older revision)"))))
 
+;; ------------------------------------------------- the guard of every request
+
+(def ^:private cfg (web/guard-config 7270 16))
+
+(defn- request
+  "A request to path on 127.0.0.1:7270 by method with `headers` over its Host."
+  [method path & [headers]]
+  {:method method :path path :headers (merge {"host" "127.0.0.1:7270"} headers)})
+
+(defn- bytes-in
+  "A stream of the UTF-8 bytes of s."
+  [s] (java.io.ByteArrayInputStream. (.getBytes (str s) "UTF-8")))
+
 (deftest requests-must-name-this-server
-  (let [ok {:host "127.0.0.1:7270" :method "GET" :path "/"}]
-    (is (nil? (web/request-guard 7270 ok)))
-    (is (nil? (web/request-guard 7270 (assoc ok :host "localhost:7270"))))
-    (is (= 421 (:status (web/request-guard 7270 (assoc ok :host "rebound.example:7270"))))
+  (let [ok (request "GET" "/")]
+    (is (nil? (web/request-guard cfg ok)))
+    (is (nil? (web/request-guard cfg (assoc-in ok [:headers "host"] "localhost:7270"))))
+    (is (nil? (web/request-guard cfg (assoc-in ok [:headers "host"] "LocalHost:7270")))
+        "a host name is compared without regard to case")
+    (is (= 421 (:status (web/request-guard cfg (assoc-in ok [:headers "host"] "rebound.example:7270"))))
         "a rebinding page sends its own host name")
-    (is (= 421 (:status (web/request-guard 7270 (dissoc ok :host)))))
-    (is (= 421 (:status (web/request-guard 7270 (assoc ok :host "127.0.0.1:7271")))))))
+    (is (= 421 (:status (web/request-guard cfg (update ok :headers dissoc "host")))))
+    (is (= 421 (:status (web/request-guard cfg (assoc-in ok [:headers "host"] "127.0.0.1:7271")))))
+    (is (= 421 (:status (web/request-guard cfg (assoc-in ok [:headers "host"] ["127.0.0.1:7270" "127.0.0.1:7270"]))))
+        "a Host sent twice is refused")))
+
+(deftest a-foreign-origin-is-refused-on-every-path
+  (doseq [[method path] [["GET" "/"] ["GET" "/e/x.edn"] ["POST" "/new"] ["POST" "/mcp"]]]
+    (is (= 403 (:status (web/request-guard cfg (request method path {"origin" "http://evil.example"}))))
+        (str method " " path))
+    (is (= 403 (:status (web/request-guard cfg (request method path {"origin" "null"}))))
+        (str method " " path " from a sandboxed page"))))
 
 (deftest forms-must-come-from-this-servers-pages
-  (let [post {:host "127.0.0.1:7270" :method "POST" :path "/new"}]
-    (is (nil? (web/request-guard 7270 (assoc post :origin "http://127.0.0.1:7270"))))
-    (is (= 403 (:status (web/request-guard 7270 post))) "a POST without an Origin is no form of ours")
-    (is (= 403 (:status (web/request-guard 7270 (assoc post :origin "http://evil.example")))))
-    (is (nil? (web/request-guard 7270 (assoc post :path "/mcp"))) "MCP clients authenticate with their token")))
+  (let [post (request "POST" "/new")]
+    (is (nil? (web/request-guard cfg (assoc-in post [:headers "origin"] "http://127.0.0.1:7270"))))
+    (is (nil? (web/request-guard cfg (assoc-in post [:headers "origin"] "http://localhost:7270"))))
+    (is (= 403 (:status (web/request-guard cfg post))) "a POST without an Origin is no form of ours")
+    (is (nil? (web/request-guard cfg (assoc post :path "/mcp"))) "MCP clients authenticate with their token")))
 
-(deftest an-oversized-body-is-refused
-  (is (= 413 (:status (web/request-guard 7270 {:host "127.0.0.1:7270" :method "POST" :path "/mcp" :too-large? true})))))
+(deftest an-oversized-body-is-refused-by-its-length-before-it-is-read
+  (let [post (request "POST" "/mcp")]
+    (is (= 413 (:status (web/request-guard cfg (assoc-in post [:headers "content-length"] "17")))))
+    (is (nil? (web/request-guard cfg (assoc-in post [:headers "content-length"] "16"))))
+    (is (= 400 (:status (web/request-guard cfg (assoc-in post [:headers "content-length"] "-1"))))
+        "a malformed Content-Length is refused")
+    (is (= 421 (:status (web/request-guard cfg (-> post
+                                                   (assoc-in [:headers "content-length"] "17")
+                                                   (assoc-in [:headers "host"] "rebound.example:7270")))))
+        "the Host is checked first, so a rebinding page learns nothing more")))
 
-(deftest a-short-mcp-token-is-refused
-  (is (= (str/join (repeat 32 "a")) (web/mcp-token (str (str/join (repeat 32 "a")) "\n"))))
-  (is (thrown? clojure.lang.ExceptionInfo (web/mcp-token "")))
-  (is (thrown? clojure.lang.ExceptionInfo (web/mcp-token "short"))))
+(deftest a-body-is-read-within-the-bound
+  (let [routed (atom [])
+        route (fn [r] (swap! routed conj r) {:status 200 :body "routed"})
+        mcp (request "POST" "/mcp")
+        form (request "POST" "/new" {"origin" "http://127.0.0.1:7270"})]
+    (testing "a body without Content-Length longer than the bound is refused unread"
+      (is (= 413 (:status (web/handle cfg 16 route mcp (bytes-in (str/join (repeat 17 "a"))))))))
+    (testing "a body within the bound reaches the route as bytes and text"
+      (is (= 200 (:status (web/handle cfg 16 route mcp (bytes-in "{}")))))
+      (is (= "{}" (:body (last @routed))))
+      (is (= "{}" (String. ^bytes (:raw (last @routed)) "UTF-8")))
+      (is (nil? (:form (last @routed))) "a body on /mcp is never URL-decoded"))
+    (testing "a form arrives decoded, and a malformed one is refused"
+      (is (= 200 (:status (web/handle cfg 16 route form (bytes-in "title=a%20b")))))
+      (is (= {"title" "a b"} (:form (last @routed))))
+      (is (= 400 (:status (web/handle cfg 16 route form (bytes-in "title=%zz"))))))
+    (testing "a refused request never reaches the route"
+      (reset! routed [])
+      (is (= 403 (:status (web/handle cfg 16 route (request "POST" "/new") (bytes-in "title=x")))))
+      (is (= 421 (:status (web/handle cfg 16 route (assoc-in mcp [:headers "host"] "evil:7270") (bytes-in "{}")))))
+      (is (empty? @routed)))
+    (testing "a GET reads no body"
+      (is (= 200 (:status (web/handle cfg 16 route (request "GET" "/") nil))))
+      (is (nil? (:raw (last @routed)))))))
+
+(defn- set-mode!
+  "Sets the POSIX permissions of the file at path to mode, such as rw-------."
+  [path mode]
+  (java.nio.file.Files/setPosixFilePermissions (java.nio.file.Path/of path (make-array String 0))
+                                               (java.nio.file.attribute.PosixFilePermissions/fromString mode)))
+
+(deftest the-mcp-token-file-must-be-the-owners-alone
+  (let [f (str (temp/temp-dir) "/mcp-token")
+        token (str/join (repeat 32 "a"))
+        env {"KAJERO_MCP_TOKEN_FILE" f "KAJERO_MCP_ACTOR" "claude"}]
+    (spit f (str token "\n"))
+    (set-mode! f "rw-r--r--")
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"owner only" (web/mcp-config env))
+        "a token file others can read is refused")
+    (set-mode! f "rw-------")
+    (is (= {:token token :writer {:actor "claude" :key nil}} (web/mcp-config env)))
+    (spit f "short\n")
+    (is (thrown? clojure.lang.ExceptionInfo (web/mcp-config env)) "a short token is refused")))
 
 ;; ------------------------------------------------- through a real server
 

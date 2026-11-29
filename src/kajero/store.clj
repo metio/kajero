@@ -9,14 +9,14 @@
    directory of EDN files that can be read, diffed and grepped without
    kajero. A record is a map; its signature, when it has one, travels beside
    it as :sig."
-  (:require [clojure.edn :as edn]
+  (:require [briko.fs :as bfs]
+            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [kajero.print :as kp]
             [kajero.record :as record])
   (:import (java.io File)
-           (java.nio.file AtomicMoveNotSupportedException CopyOption FileAlreadyExistsException Files OpenOption
-                          StandardCopyOption StandardOpenOption)
+           (java.nio.file Files)
            (java.sql Connection DriverManager PreparedStatement ResultSet)))
 
 (defprotocol Store
@@ -75,6 +75,8 @@
   (generation [_] nil))
 
 (defn- seq-taken!
+  "Refuses the revision `rec` as built on a base that is no longer current:
+   its :seq is taken."
   [rec]
   (throw (ex-info "the base is not the current revision"
                   {:reason :kajero/stale-base :entry (:entry rec)})))
@@ -98,6 +100,7 @@
    "CREATE INDEX IF NOT EXISTS links_by_target ON links (target)"])
 
 (defn- bind!
+  "`ps` with each of `params` bound to its parameter, in order."
   ^PreparedStatement [^PreparedStatement ps params]
   (doseq [[i p] (map-indexed vector params)]
     (.setObject ps (int (inc i)) p))
@@ -109,12 +112,16 @@
 ;; else's transaction and no two statements interleave on the connection.
 
 (defn- execute!
+  "Runs the update `sql` with `params` on `conn`, holding its lock; returns
+   the number of rows changed."
   [^Connection conn sql & params]
   (locking conn
     (with-open [ps (bind! (.prepareStatement conn sql) params)]
       (.executeUpdate ps))))
 
 (defn- query
+  "The rows `sql` with `params` selects on `conn`, holding its lock: the
+   first column as :record and, when there is a second, its bytes as :sig."
   [^Connection conn sql & params]
   (locking conn
     (with-open [ps (bind! (.prepareStatement conn sql) params)
@@ -142,6 +149,8 @@
   {:revision "revisions" :observation "observations" :link "links" :page "pages"})
 
 (defn- read-rows
+  "The records of `rows` from `query`, each read from its EDN text with
+   its signature as :sig."
   [rows]
   (mapv (fn [{:keys [record sig]}] (assoc (edn/read-string record) :sig sig)) rows))
 
@@ -205,52 +214,41 @@
 ;; file exists is refused by the filesystem itself, whichever process wrote
 ;; it first.
 ;;
-;; Both files appear whole: each is written to a temporary file in the same
-;; directory first, whose name no reader lists, and then linked (a record)
-;; or moved (a signature) into place. A reader that lists the directory
-;; while a write runs would otherwise read an empty or partial file, and an
-;; empty signature reads as a signature that does not verify rather than as
-;; one still to come, so the record would never be read again.
-
-(defn- temp-beside
-  ^File [^File f ^bytes bytes]
-  (io/make-parents f)
-  ;; created like the record itself, so it takes the same permissions
-  (let [tmp (io/file (.getParentFile f) (str ".kajero-" (java.util.UUID/randomUUID) ".tmp"))]
-    (Files/write (.toPath tmp) bytes ^"[Ljava.nio.file.OpenOption;"
-                 (into-array OpenOption [StandardOpenOption/CREATE_NEW StandardOpenOption/WRITE]))
-    tmp))
+;; Both files appear whole and owner-only: briko.fs stages each in a hidden
+;; temporary file in the same directory, whose name no reader lists, forces
+;; it to disk and then links (a record, briko.fs/atomic-create!) or renames
+;; (a signature, briko.fs/atomic-write!) it into place, forcing the
+;; directory after. A reader that lists the directory while a write runs
+;; would otherwise read an empty or partial file, and an empty signature
+;; reads as a signature that does not verify rather than as one still to
+;; come, so the record would never be read again. A file system without
+;; hard links or atomic renames is refused rather than written in place.
 
 (defn- create-new!
-  "Creates `f` holding `bytes`, whole, or throws FileAlreadyExistsException
-   when it exists. Where the filesystem has no hard links, the file is
-   written in place with CREATE_NEW."
-  [^File f ^bytes bytes]
-  (let [tmp (temp-beside f bytes)]
-    (try
-      (Files/createLink (.toPath f) (.toPath tmp))
-      (catch UnsupportedOperationException _
-        (Files/write (.toPath f) bytes ^"[Ljava.nio.file.OpenOption;"
-                     (into-array OpenOption [StandardOpenOption/CREATE_NEW StandardOpenOption/WRITE])))
-      (finally (.delete tmp)))))
+  "Creates `f` holding `bytes`, whole and rw-------, through the FileOps
+   `ops`, creating its directory first. Anything already at `f` is refused
+   with ex-info {:type :briko.fs/exists}."
+  [ops ^File f ^bytes bytes]
+  (io/make-parents f)
+  (bfs/atomic-create! f bytes {:ops ops}))
 
 (defn- put-whole!
-  "Writes `bytes` to `f`, replacing it in one rename."
-  [^File f ^bytes bytes]
-  (let [tmp (temp-beside f bytes)]
-    (try
-      (try (Files/move (.toPath tmp) (.toPath f) (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE]))
-           (catch AtomicMoveNotSupportedException _
-             (Files/move (.toPath tmp) (.toPath f) (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING]))))
-      (finally (.delete tmp)))))
+  "Replaces `f` with `bytes` in one rename, rw-------, through the FileOps
+   `ops`."
+  [ops ^File f ^bytes bytes]
+  (bfs/atomic-write! f bytes {:private? true :ops ops}))
 
 (defn- read-file
+  "The record in the EDN file `f`, with the bytes of the .sig file beside
+   it as :sig, nil when there is none yet."
   [^File f]
   (let [sig (io/file (str f ".sig"))]
     (assoc (edn/read-string (slurp f))
            :sig (when (.isFile sig) (Files/readAllBytes (.toPath sig))))))
 
 (defn- edn-files
+  "The .edn files in `dir`, sorted by name; staged and signature files
+   are left out."
   [^File dir]
   (->> (.listFiles dir)
        (filter #(and (.isFile ^File %) (str/ends-with? (.getName ^File %) ".edn")))
@@ -263,6 +261,7 @@
   60000)
 
 (defn- names
+  "The names of the .edn files in `dir`, sorted."
   [^File dir]
   (sort (filter #(str/ends-with? % ".edn") (.list dir))))
 
@@ -314,10 +313,12 @@
     (reduce read-new (reduce recheck start unsigned) (record-files dir))))
 
 (defn- file-name
+  "The name of the file of a record of `kind`: a revision by its :seq,
+   zero-padded so names sort in order, anything else by its `hash`."
   [kind rec hash]
   (if (= :revision kind) (format "%08d.edn" (:seq rec)) (str hash ".edn")))
 
-(defrecord FileStore [^File dir]
+(defrecord FileStore [^File dir ops]
   Store
   (revisions [_ entry]
     (mapv read-file (edn-files (io/file dir "entries" entry "revisions"))))
@@ -342,22 +343,27 @@
                  :page (io/file dir "pages"))
           f (io/file home (file-name kind rec hash))]
       (try
-        (create-new! f (.getBytes ^String (kp/edn-str rec) "UTF-8"))
-        (catch FileAlreadyExistsException e
-          (if (= :revision kind) (seq-taken! rec) (throw e))))
+        (create-new! ops f (.getBytes ^String (kp/edn-str rec) "UTF-8"))
+        (catch clojure.lang.ExceptionInfo e
+          (if (and (= :revision kind) (= ::bfs/exists (:type (ex-data e))))
+            (seq-taken! rec)
+            (throw e))))
       ;; the record file is ours alone, so nobody else writes its signature
-      (when sig (put-whole! (io/file (str f ".sig")) sig))
+      (when sig (put-whole! ops (io/file (str f ".sig")) sig))
       hash))
   Feed
   (changes [_ cursor]
     (file-changes dir cursor (System/currentTimeMillis))))
 
 (defn files
-  "The flat-file store in directory `dir`, created when missing."
-  [dir]
-  (let [d (io/file dir)]
-    (.mkdirs d)
-    (->FileStore d)))
+  "The flat-file store in directory `dir`, created when missing. Option
+   :ops, the briko.fs/FileOps that write its files: briko.fs/real-ops; a
+   test passes a briko.fs.fake to make a step fail."
+  ([dir] (files dir nil))
+  ([dir {:keys [ops]}]
+   (let [d (io/file dir)]
+     (.mkdirs d)
+     (->FileStore d (or ops bfs/real-ops)))))
 
 (defn open
   "{:path \"notes.db\"} opens SQLite, {:dir \"notes/\"} a flat-file store."
