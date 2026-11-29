@@ -1,13 +1,14 @@
 ;; SPDX-FileCopyrightText: The kajero Authors
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 (ns kajero.mcp
-  "An MCP server over stdio: the notebook's reads and writes as tools.
+  "An MCP server over stdio and on /mcp: the notebook's reads and writes as
+   tools.
 
    Writes name the actor of KAJERO_ACTOR and, with KAJERO_KEY set, are signed
    with that key, so every write an agent makes through the server is its
-   own record. A refusal answers as a tool error with its reason, and a line
-   the server can not read answers as a JSON-RPC error, so the session
-   survives whatever the client sends.
+   own record. A refusal answers as a tool error with its reason, also sent
+   as a warning log message, and a line the server can not read answers as
+   a JSON-RPC error, so the session survives whatever the client sends.
 
    The server also serves the kajero agent skill through the MCP Skills
    extension (see kajero.skills): skills/list and skills/get for clients
@@ -15,21 +16,26 @@
    every client, so one without the extension still finds SKILL.md as an
    ordinary resource, named in the server instructions.
 
-   briko.mcp answers the protocol: two eras side by side, the initialize
-   handshake of 2024-11-05 to 2025-06-18 and revision 2026-07-28, in which
-   each request carries its revision and the client's capabilities in its
-   own _meta. A request with a modern MCP-Protocol-Version header but no
-   _meta is refused with 400 and -32602, a notification runs nothing, an
-   unknown tool answers -32602 and an unknown method -32601. This
-   namespace supplies the methods (see server).
-
-   briko.mcp also reads and writes every message, on stdio and on /mcp
-   alike: a line must hold exactly one JSON value of RFC 8259 within
-   max-message-bytes, text it refuses answers -32700 naming the rule in
-   data.rule, and every hidden code point in an answer is written as
-   \\uXXXX."
+   briko answers the protocol (briko.mcp and its features): two eras side
+   by side, the initialize handshake of 2024-11-05 to 2025-11-25 and
+   revision 2026-07-28, in which each request carries its revision and the
+   client's capabilities in its own _meta; the check of every call against
+   its tool's input schema; logging; cancellation over stdio; the legacy
+   sessions, whose ids are the usage sessions of kajero.usage; and the
+   skill catalog (briko.skill-catalog). It reads and writes every message,
+   on stdio and on /mcp alike: a message must hold exactly one JSON value
+   of RFC 8259 in valid UTF-8 within max-message-bytes, text it refuses
+   answers -32700 naming the rule in data.rule, and every hidden code point
+   in an answer is written as \\uXXXX."
   (:require [briko.json :as bj]
+            [briko.loopback :as loopback]
             [briko.mcp :as rpc]
+            [briko.mcp.http :as http]
+            [briko.mcp.inflight :as inflight]
+            [briko.mcp.logging :as logging]
+            [briko.mcp.session :as session]
+            [briko.mcp.stdio :as stdio]
+            [briko.skill-catalog :as sc]
             ;; briko.json resolves cheshire when first used; requiring it
             ;; here loads it when the native image is built
             [cheshire.core]
@@ -96,14 +102,17 @@
     :inputSchema {:type "object"
                   :properties {:observations
                                {:type "array"
+                                ;; entry and outcome are required and outcome takes one of four
+                                ;; values, but observe-many judges that per item: a constraint the
+                                ;; schema states would refuse the whole call for one bad item
                                 :items {:type "object"
+                                        :description "An observation: entry and outcome are required."
                                         :properties (merge entry-arg
-                                                           {:outcome {:type "string" :enum ["held" "failed" "missed" "withdrawn"]}
+                                                           {:outcome {:type "string" :description "held, failed, missed or withdrawn"}
                                                             :selector {:type "string"}
                                                             :revision {:type "string"}
                                                             :corrects {:type "string"}}
-                                                           evidence-arg)
-                                        :required ["entry" "outcome"]}}}
+                                                           evidence-arg)}}}
                   :required ["observations"]}}
    {:name "kajero_retire"
     :description "Retire an entry written by mistake, as a test, or as a duplicate: a signed revision on top of base that keeps its content and history and records the reason. Search, labels and the similar-entry check leave it out unless the selector names `retired`; kajero_get still reads it. kajero_restore lifts it. When a better entry replaces it, link supersedes instead."
@@ -133,26 +142,9 @@
                   :required ["migration"]}}])
 
 (defn- refuse!
+  "Throws the refusal `reason` with `message` and `data`."
   [reason message data]
   (throw (ex-info message (assoc data :reason reason))))
-
-(defn check-arguments!
-  "Refuses a call whose arguments the tool does not take, or that leaves
-   out one it requires, naming the parameter and the ones the tool takes:
-   a refusal about the value of a misspelt parameter would describe the
-   wrong mistake."
-  [tool args]
-  (when-let [{{:keys [properties required]} :inputSchema} (some #(when (= tool (:name %)) %) tools)]
-    (let [known (mapv name (keys properties))
-          takes (if (seq known) (str "; it takes " (str/join ", " known)) "; it takes none")]
-      (doseq [k (sort (keys args))
-              :when (not-any? #{k} known)]
-        (refuse! :kajero/unknown-parameter (str tool " has no parameter " k takes)
-                 {:tool tool :parameter k}))
-      (doseq [k required
-              :when (nil? (get args k))]
-        (refuse! :kajero/missing-parameter (str tool " needs the parameter " k takes)
-                 {:tool tool :parameter k})))))
 
 (defn- resolve-ids
   "The arguments with every entry id resolved, so the eight-character form
@@ -187,6 +179,7 @@
         :else (recur more (rest rs) (conj acc (first rs)))))))
 
 (defn- call-checked
+  "The result of `tool` on the notebook, its ids resolved."
   [nb writer session tool {:strs [selector entry title body labels evidence base outcome revision corrects source type target data_edn migration dry_run reason observations]}]
   (case tool
     "kajero_search" (k/search! nb session selector)
@@ -212,18 +205,26 @@
     (throw (ex-info (str "unknown tool " tool) {:reason :kajero/unknown-tool}))))
 
 (defn call-tool
-  "Runs one tool; returns the result, or throws ex-info for a refusal.
-   Searches and reads count for `session` - see kajero.core/search!."
+  "Runs one tool with `args` as briko checked them against its input
+   schema; returns the result, or throws ex-info for a refusal. Searches
+   and reads count for `session` - see kajero.core/search!."
   ([nb writer tool args] (call-tool nb writer nil tool args))
   ([nb writer session tool args]
-   (check-arguments! tool args)
    (call-checked nb writer session tool (resolve-ids nb args))))
 
-(defn- refusal-text
+(defn- refusal
+  "A refusal as a tool error carries it: its reason, its message and, for
+   a stale base, the current revision. briko's refusals of arguments carry
+   their reason too, such as unknown-parameter."
   [e]
   (let [{:keys [reason current]} (ex-data e)]
-    (bj/write-string (cond-> {:refused (some-> reason name) :message (ex-message e)}
-                       current (assoc :current current)))))
+    (cond-> {:refused (some-> reason name) :message (ex-message e)}
+      current (assoc :current current))))
+
+(defn- refusal-text
+  "The JSON text of `refusal`."
+  [e]
+  (bj/write-string (refusal e)))
 
 (defn- result-text
   "A tool's result as JSON text. A result briko.json refuses to write, such
@@ -238,62 +239,84 @@
                         {:reason :kajero/unwritable-result}))
         (throw e)))))
 
+;; ------------------------------------------------------------ the server
+
 (def ^:private server-info {:name "kajero" :version "1"})
 
-(def ^:private signers
-  "One manifest signer per writer, so each writer signs each entry once."
-  (atom {}))
+(def ^:private cache-hints
+  "How long a client may cache a listing or a file: the tools and the
+   skill files change only with a new build."
+  {:ttlMs 300000 :cacheScope "public"})
 
-(defn- signer-for [writer]
-  (let [w (select-keys writer [:actor :key])]
-    (or (get @signers w)
-        (get (swap! signers #(cond-> % (not (contains? % w)) (assoc w (skills/signer w)))) w))))
+(def ^:private read-only-tools
+  #{"kajero_search" "kajero_get" "kajero_history" "kajero_labels" "kajero_checkpoint"})
 
-(defn- capabilities [catalog]
-  (cond-> {:tools {}}
-    (seq (:skills catalog)) (assoc :resources {}
-                                   ;; no directoryRead: a host answers
-                                   ;; directory queries from the manifest
-                                   :extensions {skills/extension-id {}})))
+(defn- annotations
+  "The annotations of the tool `tool-name`. A writer is not destructive:
+   every write is a new signed revision, observation or link, and the
+   history keeps what came before."
+  [tool-name]
+  (if (read-only-tools tool-name)
+    {:readOnlyHint true}
+    {:readOnlyHint false :destructiveHint false}))
 
-(defn- counted-session
-  "The session a request's searches and reads count for: over HTTP a
-   request of a modern revision belongs to none, because those revisions
-   have no sessions."
-  [session {:keys [era headers]}]
-  (when-not (and (= :modern era) headers) session))
+(defn- tool-call
+  "The briko.mcp :call of `tool-name` for `writer`: the result as JSON
+   text, a refusal as a tool error carrying its reason, so the client can
+   correct the call, also logged at warning. Searches and reads count for
+   the request's session while kajero.usage keeps it live: the stdio
+   connection, or the legacy HTTP session; a modern request over HTTP
+   belongs to none."
+  [nb writer tool-name]
+  (fn [args request]
+    (try
+      {:text (result-text (call-tool nb writer (k/live-session nb (:session request)) tool-name args))}
+      (catch clojure.lang.ExceptionInfo e
+        (logging/log! request "warning" {:tool tool-name :refused (refusal e)} {:logger "kajero"})
+        {:text (refusal-text e) :error? true}))))
 
-(defn- tool-registry
-  "The tools as briko.mcp/tool-handlers takes them. A refusal answers as
-   a tool error carrying its reason, so the client can correct the call."
-  [nb writer session]
-  (mapv (fn [{tool :name :as t}]
-          (assoc t :call (fn [args request]
-                           (try
-                             {:text (result-text (call-tool nb writer (counted-session session request) tool args))}
-                             (catch clojure.lang.ExceptionInfo e
-                               {:text (refusal-text e) :error? true})))))
-        tools))
+(defn manifest-signer
+  "The skill catalog's :sign for `writer`: a manifest entry to the _meta
+   value of its signature, or of its unsigned marker."
+  [writer]
+  (fn [entry] (skills/sign-entry entry writer)))
+
+(defn options
+  "The options of `server` and the transports for the notebook `nb`,
+   writing as `writer` {:actor :key}, each the real implementation: the
+   skill catalog the build put on the classpath, the writer's manifest
+   signer, a session registry whose ids are kajero.usage sessions, an
+   in-flight registry and a log limiter."
+  [nb writer]
+  {:nb nb
+   :writer writer
+   :catalog @skills/served
+   :sign (manifest-signer writer)
+   :sessions (session/registry {:new-id #(k/start-session! nb)})
+   :inflight (inflight/registry)
+   :limiter (logging/limiter)})
 
 (defn server
-  "The briko.mcp server of one request: the notebook's tools as writer,
-   counting for `session`, and the skills of `catalog` signed by `sign`.
-   The skills methods exist only when the catalog holds a skill, so
-   without one they answer -32601 like any unknown method."
-  [nb writer session catalog sign]
-  (let [skills? (boolean (seq (:skills catalog)))]
-    (rpc/server
-     {:server-info server-info
-      :capabilities (capabilities catalog)
-      :instructions (when skills? (skills/instructions catalog))
-      :discover {:ttlMs skills/ttl-ms :cacheScope "public"}
-      :handlers (merge (rpc/tool-handlers (tool-registry nb writer session))
-                       {"resources/list" (fn [_ _] {:resources (if skills? (skills/resource-list catalog) [])})
-                        "resources/templates/list" (fn [_ _] {:resourceTemplates []})
-                        "resources/read" (fn [params _] (skills/read-result catalog (get params "uri")))}
-                       (when skills?
-                         {"skills/list" (fn [_ _] (skills/list-result catalog sign))
-                          "skills/get" (fn [params _] (skills/get-result catalog sign (get params "uri")))}))})))
+  "The briko.mcp server of the notebook: its tools as `writer`, the
+   skills of `catalog` signed by `sign`, logging and cancellation. The
+   skill methods exist only when the catalog holds a skill, so without
+   one they answer -32601 like any unknown method. `opts` as `options`
+   returns them; :catalog, :sessions, :inflight and :limiter are
+   optional."
+  [{:keys [nb writer catalog sign sessions inflight limiter]}]
+  (rpc/server
+   {:server-info server-info
+    :cache cache-hints
+    :instructions (some-> catalog skills/instructions)
+    :features (cond-> [(rpc/tools (mapv (fn [{tool-name :name :as t}]
+                                          (assoc t
+                                                 :annotations (annotations tool-name)
+                                                 :call (tool-call nb writer tool-name)))
+                                        tools)
+                                  {:refusal refusal-text})
+                       (logging/feature (cond-> {} sessions (assoc :sessions sessions) limiter (assoc :limiter limiter)))]
+                catalog (conj (sc/feature catalog {:sign sign}))
+                inflight (conj (inflight/feature inflight)))}))
 
 (def max-message-bytes
   "The longest JSON-RPC message read, in UTF-8 bytes: the largest request
@@ -301,49 +324,92 @@
    kajero.data reads."
   data/max-edn-bytes)
 
-(defn write-message
-  "A JSON-RPC response as one line of JSON text; one briko.json cannot
-   write answers -32603 for the same id."
-  [msg]
-  (rpc/write-response msg))
-
-(defn serve-stdio
-  "Answers one JSON-RPC message per line of *in* on *out*, one response
-   per line, flushed after each, until *in* ends. A notification writes
-   nothing, and a line longer than max-message-bytes answers -32700
-   without being held whole."
-  [server]
-  (rpc/serve-stdio server {:max-message-bytes max-message-bytes}))
-
-(defn handle-message
-  "{:response r :status s} for one request line: r is nil for a
-   notification, s the HTTP status it calls for on /mcp. briko.mcp
-   answers the protocol, both eras of it, and this namespace the methods.
-
-   Searches and reads count for `session`, the id of the MCP session the
-   line belongs to, or for none; over HTTP a modern request belongs to no
-   session. `opts`:
-     :skills   the skill catalog to serve, the one the build put on the
-               classpath by default
-     :sign     a skill entry to the entry with the writer's manifest
-               signature
-     :headers  the HTTP request's headers, lower-cased names to lists of
-               values; nil on stdio"
-  [nb writer session line opts]
-  (let [catalog (if (contains? opts :skills) (:skills opts) @skills/served)
-        sign (or (:sign opts) (signer-for writer))]
-    (rpc/handle-line (server nb writer session catalog sign) line
-                     {:headers (:headers opts) :max-message-bytes max-message-bytes})))
-
 (defn handle
-  "The response to one request line, or nil for a notification - see
-   handle-message."
+  "The response to one request line, or nil for a notification, from
+   the server of `nb` writing as `writer`, its searches and reads
+   counting for `session`. `opts`: :skills, the skill catalog to serve
+   (the one the build put on the classpath unless given), and :sign, the
+   manifest signer."
   ([nb writer line] (handle nb writer nil line))
   ([nb writer session line] (handle nb writer session line {}))
   ([nb writer session line opts]
-   (:response (handle-message nb writer session line opts))))
+   (let [srv (server {:nb nb :writer writer
+                      :catalog (if (contains? opts :skills) (:skills opts) @skills/served)
+                      :sign (or (:sign opts) (manifest-signer writer))})]
+     (:response (rpc/handle-line srv line {:session session :max-message-bytes max-message-bytes})))))
+
+(defn serve-stdio
+  "Answers one JSON-RPC message per line of the port's input until it
+   ends (see briko.mcp.stdio/serve): requests run side by side, and the
+   connection is one session, so its searches and reads count together.
+   `opts` as `options` returns them, plus :port, the stdio port (the
+   process's stdin and stdout unless given)."
+  [{:keys [inflight sessions port] :as opts}]
+  (stdio/serve (server opts) (cond-> {:max-message-bytes max-message-bytes :inflight inflight :sessions sessions}
+                               port (assoc :port port))))
+
+;; ------------------------------------------------------------ over HTTP
+
+(defn- own-origin?
+  "Whether `origin` is the origin of this server on `port`."
+  [port origin]
+  (contains? #{(str "http://127.0.0.1:" port) (str "http://localhost:" port)} origin))
+
+(defn guard
+  "The guard of /mcp: anything on this machine can reach 127.0.0.1, so a
+   request needs the bearer `token` (401), and one carrying an Origin
+   other than this server's own is refused (403), which keeps a web page
+   from driving it through DNS rebinding."
+  [token port]
+  (fn [{:keys [headers] :as request}]
+    (let [origin (get headers "origin")]
+      (if (and origin (not (own-origin? port origin)))
+        (:origin loopback/refusals)
+        (loopback/bearer-refusal token request)))))
+
+(defn whole-responder
+  "A briko.mcp.http/Responder that answers in one piece, delivered to the
+   promise `result` as a response map: a stream of events becomes one
+   text/event-stream body, the notifications of the request and then its
+   response."
+  [result]
+  (let [events (StringBuilder.)
+        headers (volatile! nil)]
+    (reify http/Responder
+      (respond! [_ response] (deliver result response))
+      (open-stream! [_ hs] (vreset! headers hs))
+      (send-event! [_ data] (.append events (str "data: " data "\n\n")) true)
+      (close-stream! [_] (deliver result {:status 200 :headers @headers :body (str events)})))))
+
+(defn http-endpoint
+  "The handler of /mcp, MCP's Streamable HTTP transport through
+   briko.mcp.http/serve!: a function from `{:method :headers :body}`,
+   headers lower-cased, to the response map, answered whole (see
+   `whole-responder`) on the thread that calls it. Writes are made as the
+   MCP `writer`, never as the writer of the pages. `token` is the bearer
+   token, refused unless it is an RFC 6750 token of at least 32
+   characters; `port` the port served. A legacy initialize opens a
+   session, whose id later requests must name in Mcp-Session-Id;
+   `overrides` replaces any of `options`, for tests."
+  ([nb cfg] (http-endpoint nb cfg nil))
+  ([nb {:keys [token writer port]} overrides]
+   (let [token (loopback/token token)
+         ;; No :inflight: briko keys a running request by its session and
+         ;; id, and a modern request has no session, so two clients'
+         ;; concurrent requests with one id would refuse each other.
+         opts (dissoc (merge (options nb writer) overrides) :inflight)
+         srv (server opts)
+         serve-opts {:guard (guard token port)
+                     :max-message-bytes max-message-bytes
+                     :sessions (:sessions opts)}]
+     (fn [request]
+       (let [result (promise)]
+         (http/serve! srv request (whole-responder result) serve-opts)
+         @result)))))
 
 (defn -main
+  "kajero mcp: the MCP server over stdio for the notebook KAJERO_DIR or
+   KAJERO_DB names."
   [& _]
   (let [env #(not-empty (System/getenv %))
         store {:dir (env "KAJERO_DIR") :path (or (env "KAJERO_DB") "notes.db")}
@@ -355,9 +421,7 @@
                               ;; the checkpoint is read and the tree built
                               ;; by verify-in-background!, while we answer
                               :warm-up :background))
-        writer {:actor (env "KAJERO_ACTOR") :key (env "KAJERO_KEY")}
-        ;; A stdio connection is one MCP session from start to end.
-        session (k/start-session! nb)]
+        writer {:actor (env "KAJERO_ACTOR") :key (env "KAJERO_KEY")}]
     ;; A staged skill the server cannot serve is a broken build: fail the
     ;; start instead of the first request.
     @skills/served
@@ -366,5 +430,5 @@
     (k/verify-in-background! nb)
     (k/keep-flushing! nb)
     (k/keep-checkpointing! nb)
-    (serve-stdio (server nb writer session @skills/served (signer-for writer)))
+    (serve-stdio (options nb writer))
     (k/close! nb)))

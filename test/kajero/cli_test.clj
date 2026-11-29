@@ -12,7 +12,9 @@
 
 (use-fixtures :each temp/each)
 
-(defn- notebook []
+(defn- notebook
+  "A fresh SQLite notebook in a temporary directory."
+  []
   (k/notebook {:path (str (temp/temp-dir) "/notes.db")}))
 
 (deftest observe-many-reads-its-observations-as-edn-from-stdin
@@ -39,7 +41,7 @@
   (if-let [{:keys [key actors]} (tk/keypair "claude")]
     (let [_ (spit actors (str/replace (slurp actors) "namespaces=\"kajero\"" "namespaces=\"kajero,kajero-skill-manifest\""))
           catalog (skills/from-directory "skills")
-          signed (skills/list-result catalog (skills/signer {:actor "claude" :key key}))
+          signed {:skills (skills/signed-entries catalog {:actor "claude" :key key})}
           response-file (str (temp/temp-dir) "/list.json")
           env {"KAJERO_ACTORS" actors}
           verify (fn [& args] (#'cli/skill-command env (into ["verify"] args)))]
@@ -61,7 +63,7 @@
           (is (= :bad-signature (:reason (first r))))
           (is (= 1 (:kajero/exit (meta r))))))
       (testing "an unsigned manifest fails"
-        (spit response-file (json/generate-string (skills/list-result catalog (skills/signer {}))))
+        (spit response-file (json/generate-string {:skills (skills/signed-entries catalog {})}))
         (is (= :unsigned (:reason (first (verify response-file))))))
       (testing "stdin, as EDN"
         (let [r (with-in-str (pr-str (first (:skills signed))) (verify "-"))]
@@ -69,10 +71,14 @@
     (println "skipped: no ssh-keygen")))
 
 (deftest skill-manifest-prints-the-served-entries-marked-unsigned-without-a-key
-  (with-redefs [skills/served (delay (skills/from-directory "skills"))]
-    (let [[entry] (#'cli/skill-command {} ["manifest"])]
-      (is (= "skill://kajero/SKILL.md" (:uri entry)))
-      (is (false? (get-in entry [:_meta skills/meta-key :signed]))))))
+  (let [[entry] (#'cli/skill-command {} (delay (skills/from-directory "skills")) ["manifest"])]
+    (is (= "skill://kajero/SKILL.md" (:uri entry)))
+    (is (false? (get-in entry [:_meta skills/meta-key :signed])))))
+
+(deftest skill-manifest-refuses-a-build-without-skills
+  (is (= :kajero/no-skills
+         (try (#'cli/skill-command {} (delay nil) ["manifest"])
+              (catch clojure.lang.ExceptionInfo e (:reason (ex-data e)))))))
 
 (deftest skill-verify-reads-a-listing-as-strict-json
   (let [verify (fn [text] (with-in-str text (#'cli/skill-command {} ["verify" "-"])))]

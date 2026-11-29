@@ -61,7 +61,9 @@
   kind=schema holds a malli schema, and schema=ID checks data against one.
   An entry labelled kind=migration holds {:from SCHEMA :to SCHEMA :steps [...]}.")
 
-(defn- env [k] (not-empty (System/getenv k)))
+(defn- env
+  "The environment variable k, or nil when it is unset or empty."
+  [k] (not-empty (System/getenv k)))
 
 (defn- options
   "Positional args and repeatable --flags, as [positional {flag [values]}]."
@@ -72,18 +74,26 @@
       (str/starts-with? a "--") (recur (rest more) pos (update flags (keyword (subs a 2)) (fnil conj []) (first more)))
       :else (recur more (conj pos a) flags))))
 
-(defn- one [flags k]
+(defn- one
+  "The last value of the flag k, read from stdin when it is -."
+  [flags k]
   (let [v (last (get flags k))]
     (if (= "-" v) (slurp *in*) v)))
 
-(defn- labels-of [flags]
+(defn- labels-of
+  "The labels the --label key=value flags name, or nil."
+  [flags]
   (when-let [ls (seq (get flags :label))]
     (into {} (map #(let [[k v] (str/split % #"=" 2)] [k (or v "")])) ls)))
 
-(defn- data-of [flags]
+(defn- data-of
+  "{:data …} read from the EDN of --data, or nil without it."
+  [flags]
   (when (contains? flags :data) {:data (data/read-edn (one flags :data))}))
 
-(defn- writer []
+(defn- writer
+  "The writer KAJERO_ACTOR and KAJERO_KEY name."
+  []
   {:actor (env "KAJERO_ACTOR") :key (env "KAJERO_KEY")})
 
 (defn- usage-report
@@ -111,40 +121,45 @@
    not change what can be verified."
   {:max-bytes data/max-edn-bytes :keys :keyword})
 
-(defn- read-entries [text]
+(defn- read-entries
+  "The skill entries in text, a JSON or EDN skills/list or skills/get result, response or entry."
+  [text]
   (skill-entries (try (bj/parse-string text listing-options)
                       (catch Exception _ (data/read-edn text)))))
 
 (defn- skill-command
   "The result of a skill command, with :kajero/exit 1 in its metadata when
-   an entry does not verify. `getenv` reads the environment."
-  [getenv [sub & args]]
-  (let [[pos flags] (options args)]
-    (case sub
-      "manifest" (let [catalog (or @skills/served (throw (ex-info "this build serves no skill" {:reason :kajero/no-skills})))]
-                   (:skills (skills/list-result catalog (skills/signer {:actor (getenv "KAJERO_ACTOR") :key (getenv "KAJERO_KEY")}))))
-      "verify" (let [f (first pos)
-                     entries (read-entries (if (or (nil? f) (= "-" f)) (slurp *in*) (slurp f)))
-                     root (one flags :root)
-                     results (vec (for [entry entries
-                                        :let [v (skills/verify-entry (getenv "KAJERO_ACTORS") entry)
-                                              e (try (bj/parse-string (bj/write-string entry) listing-options)
-                                                     (catch Exception _ nil))
-                                              skill (some->> (:uri e) (re-find #"^skill://([^/]+)/") second)
-                                              differ (when (and root skill)
-                                                       (skills/verify-files e (fn [p]
-                                                                                (let [file (io/file root skill p)]
-                                                                                  (when (.isFile file)
-                                                                                    (java.nio.file.Files/readAllBytes (.toPath file)))))))]]
-                                    (cond-> (assoc v :uri (:uri e))
-                                      root (assoc :files-differ (vec differ)))))]
-                 (with-meta results
-                   {:kajero/exit (if (and (seq results)
-                                          (every? #(and (:verified? %) (empty? (:files-differ %))) results))
-                                   0 1)}))
-      (throw (ex-info usage {:reason :kajero/usage})))))
+   an entry does not verify. `getenv` reads the environment, and `served`
+   derefs to the skill catalog `manifest` lists, the build's unless given."
+  ([getenv args] (skill-command getenv skills/served args))
+  ([getenv served [sub & args]]
+   (let [[pos flags] (options args)]
+     (case sub
+       "manifest" (let [catalog (or @served (throw (ex-info "this build serves no skill" {:reason :kajero/no-skills})))]
+                    (skills/signed-entries catalog {:actor (getenv "KAJERO_ACTOR") :key (getenv "KAJERO_KEY")}))
+       "verify" (let [f (first pos)
+                      entries (read-entries (if (or (nil? f) (= "-" f)) (slurp *in*) (slurp f)))
+                      root (one flags :root)
+                      results (vec (for [entry entries
+                                         :let [v (skills/verify-entry (getenv "KAJERO_ACTORS") entry)
+                                               e (try (bj/parse-string (bj/write-string entry) listing-options)
+                                                      (catch Exception _ nil))
+                                               skill (some->> (:uri e) (re-find #"^skill://([^/]+)/") second)
+                                               differ (when (and root skill)
+                                                        (skills/verify-files e (fn [p]
+                                                                                 (let [file (io/file root skill p)]
+                                                                                   (when (.isFile file)
+                                                                                     (java.nio.file.Files/readAllBytes (.toPath file)))))))]]
+                                     (cond-> (assoc v :uri (:uri e))
+                                       root (assoc :files-differ (vec differ)))))]
+                  (with-meta results
+                    {:kajero/exit (if (and (seq results)
+                                           (every? #(and (:verified? %) (empty? (:files-differ %))) results))
+                                    0 1)}))
+       (throw (ex-info usage {:reason :kajero/usage}))))))
 
 (defn- run-command
+  "The result of the notebook command cmd with args on nb."
   [nb [cmd & args]]
   (let [[pos flags] (options args)]
     (case cmd
@@ -176,6 +191,7 @@
       (throw (ex-info usage {:reason :kajero/usage})))))
 
 (defn -main
+  "kajero <command>: one command on the notebook, or a skill command, printed as EDN."
   [& args]
   (try
     (if (= "skill" (first args))

@@ -10,7 +10,8 @@
    human like any other. Every form carries a token minted when the server
    starts, and a request a browser marks as cross-site is refused, so another
    web page can not write into the notebook through the visitor's browser."
-  (:require [clojure.pprint :as pp]
+  (:require [briko.loopback :as loopback]
+            [clojure.pprint :as pp]
             [clojure.string :as str]
             [hiccup2.core :as h]
             [kajero.checkpoint :as checkpoint]
@@ -22,7 +23,7 @@
   (:import (com.sun.net.httpserver HttpExchange HttpHandler HttpServer)
            (java.net InetSocketAddress URLDecoder URLEncoder)
            (java.nio.charset StandardCharsets)
-           (java.security MessageDigest SecureRandom)
+           (java.security SecureRandom)
            (java.util HexFormat)
            (java.util.concurrent Executors)
            (org.commonmark.ext.gfm.tables TablesExtension)
@@ -167,14 +168,22 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
 
 ;; ---------------------------------------------------------------- helpers
 
-(defn- enc [s] (URLEncoder/encode (str s) StandardCharsets/UTF_8))
+(defn- enc
+  "s URL-encoded as a query value."
+  [s] (URLEncoder/encode (str s) StandardCharsets/UTF_8))
 
-(defn- view-href [selector & [group-by]]
+(defn- view-href
+  "The link to the view of selector, grouped by the label group-by when given."
+  [selector & [group-by]]
   (str "/view?selector=" (enc selector) (when group-by (str "&group-by=" (enc group-by)))))
 
-(defn- when-str [at] (some-> at (subs 0 (min 16 (count at))) (str/replace "T" " ")))
+(defn- when-str
+  "The timestamp at to the minute, with a space for the T, or nil."
+  [at] (some-> at (subs 0 (min 16 (count at))) (str/replace "T" " ")))
 
-(defn- chips [labels]
+(defn- chips
+  "The labels as chips, each linking to the view of its label."
+  [labels]
   [:div.chips
    (for [[key value] (sort labels)]
      [:a.chip {:href (view-href (str "label:" key "=" value))} [:b key "="] value])])
@@ -190,7 +199,9 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                     "bad signature"]
     nil))
 
-(defn- standing [{:keys [held failed last-held disputed? stale?]} signature]
+(defn- standing
+  "An entry's standing as badges: held and failed observations, disputed, stale, and its signature."
+  [{:keys [held failed last-held disputed? stale?]} signature]
   [:div.standing
    [:span.badge.held {:title (str "independent held observations" (when last-held (str ", last " (when-str last-held))))}
     "held " held]
@@ -199,7 +210,9 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
    (when stale? [:span.badge.stale "stale"])
    (signature-badge signature)])
 
-(defn- layout [{:keys [title selector]} & content]
+(defn- layout
+  "A whole HTML page titled title, its search box holding selector, around content."
+  [{:keys [title selector]} & content]
   (str "<!doctype html>"
        (h/html
         [:html {:lang "en"}
@@ -220,12 +233,18 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
             [:button.theme {:type "button" :onclick "kajeroTheme()" :aria-label "Switch between light and dark"} theme-icon]]]
           [:main content]]])))
 
-(defn- cell-text [v]
+(defn- cell-text
+  "The text of the table cell of v."
+  [v]
   (cond (keyword? v) (name v) (string? v) v (nil? v) "" :else (pr-str v)))
 
-(defn- pretty [x] (with-out-str (pp/pprint x)))
+(defn- pretty
+  "x pretty-printed."
+  [x] (with-out-str (pp/pprint x)))
 
-(defn- schema-form [nb {:keys [schema]}]
+(defn- schema-form
+  "The malli form of the schema the entry names, or nil."
+  [nb {:keys [schema]}]
   (when schema (:data (k/current nb (:entry schema)))))
 
 (defn- data-view
@@ -268,7 +287,9 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                                        (or (:title (k/current nb (:entry schema))) (:entry schema))]
         (when outdated-schema? " in an older revision; the schema changed since")])]))
 
-(defn- ticket-chips [tickets]
+(defn- ticket-chips
+  "The tik tickets an entry cites, with their current stages and problems."
+  [tickets]
   (when (seq tickets)
     [:div {:style "margin:.4rem 0"}
      (for [{:keys [ticket title current problems]} tickets]
@@ -278,7 +299,9 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
         (when (seq current) [:span.stage (str/join " " current)])
         (when (seq problems) [:span.problem (str "no stage shown: " (str/join ", " problems))])])]))
 
-(defn- sheet [nb {:keys [entry title body labels at actor standing signature] :as e} full?]
+(defn- sheet
+  "An entry as a sheet of a view: its title, labels and standing, and with full? its body and data."
+  [nb {:keys [entry title body labels at actor standing signature] :as e} full?]
   [:article.sheet
    [:h3 [:a {:href (str "/e/" entry)} title]]
    (chips labels)
@@ -288,7 +311,9 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
      (when-let [s (:summary e)] [:p.meta s]))
    [:div.meta (when actor (str actor " · ")) (when-str at)]])
 
-(defn- grouped [entries group-by render]
+(defn- grouped
+  "entries rendered by render, under a heading per value of the label group-by when it is given."
+  [entries group-by render]
   (if (str/blank? group-by)
     (map render entries)
     (for [[value es] (sort-by #(or (key %) "~") (clojure.core/group-by #(get-in % [:labels group-by]) entries))]
@@ -330,7 +355,9 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
          [:p.meta (str "Checkpoint " (subs (:root latest) 0 19) "… signed " (when-str (:at latest))
                        ", covering " covered " of " records " records.")])])))
 
-(defn- home [nb]
+(defn- home
+  "The home page: the saved pages and the recently changed entries."
+  [nb]
   (layout {}
           [:h1 "Notebook"]
           [:p.lead "Pages are saved selectors; every entry appears wherever a selector matches it."]
@@ -346,10 +373,14 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
           (let [recent (k/recent nb 12)]
             (if (seq recent) (map #(sheet nb % false) recent) [:p.empty "The notebook is empty."]))))
 
-(defn- full-entries [nb selector]
+(defn- full-entries
+  "The entries selector picks, whole, without counting a search."
+  [nb selector]
   (k/entries nb (map :entry (k/search nb selector))))
 
-(defn- view [nb {:strs [selector group-by]} token]
+(defn- view
+  "The view of the selector in the query, counted as a search, grouped by its group-by label."
+  [nb {:strs [selector group-by]} token]
   (let [entries (k/entries nb (map :entry (k/search! nb nil selector)))]
     (layout {:title (if (str/blank? selector) "Every entry" selector) :selector selector}
             [:h1 (if (str/blank? selector) "Every entry" "View")]
@@ -368,7 +399,9 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
               [:label.f "Intro (Markdown)" [:textarea {:name "intro" :style "min-height:5rem"}]]
               [:button.go {:type "submit"} "Save page"]]])))
 
-(defn- saved-page [nb name]
+(defn- saved-page
+  "The saved page name, or nil when there is none."
+  [nb name]
   (when-let [{:keys [title intro selector group-by]} (k/page nb name)]
     (let [entries (full-entries nb (str selector " not superseded"))]
       (layout {:title title :selector selector}
@@ -388,8 +421,10 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                  [[] false]
                  records)))
 
-(defn- history-item [{:keys [kind actor at outcome evidence title type source target hash signature retired restored?
-                             corrects corrected-by selector]}]
+(defn- history-item
+  "One revision, observation or link of an entry's history as a list item."
+  [{:keys [kind actor at outcome evidence title type source target hash signature retired restored?
+           corrects corrected-by selector]}]
   [:li {:class (if (= kind :observation) (str "observation-" outcome) (name kind))}
    [:div [:strong (case kind
                     :revision (cond retired (str "retired: " (:reason retired))
@@ -408,7 +443,9 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                        " - no longer counts"])
    [:div.selector {:title hash} (subs hash 0 (min 19 (count hash)))]])
 
-(defn- entry-page [nb id token]
+(defn- entry-page
+  "The page of entry id, with its forms carrying token, or nil when there is no such entry."
+  [nb id token]
   (when-let [{:keys [title body labels standing evidence links revision actor at signature tickets retired] :as e} (k/open! nb nil id)]
     (layout {:title title}
             [:article.sheet
@@ -468,7 +505,9 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                 [:label.f "Reason" [:input {:name "reason" :required true}]]
                 [:button.go {:type "submit"} "Retire"]]]))))
 
-(defn- labels-page [nb]
+(defn- labels-page
+  "The page of every label in use with its count."
+  [nb]
   (layout {:title "Labels"}
           [:h1 "Labels"]
           [:p.lead "Every label of a current revision. Reuse these before inventing new ones."]
@@ -478,7 +517,9 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
              [:div.chips (for [[value n] (sort-by (comp - val) values)]
                            [:a.chip {:href (view-href (str "label:" key "=" value))} value " " [:b n]])]])))
 
-(defn- new-page [token]
+(defn- new-page
+  "The form of a new entry, carrying token."
+  [token]
   (layout {:title "New entry"}
           [:h1 "New entry"]
           [:form.stack.card {:method "post" :action "/new" :style "max-width:760px"}
@@ -489,15 +530,21 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
            [:label.f "Evidence" [:input {:name "evidence"}]]
            [:button.go {:type "submit"} "Write entry"]]))
 
-(defn- problem [status message]
+(defn- problem
+  "The page refusing a request with status and message."
+  [status message]
   {:status status
    :body (layout {:title "Refused"} [:h1 "Refused"] [:div.notice message] [:p [:a {:href "javascript:history.back()"} "Back"]])})
 
 ;; ----------------------------------------------------------------- server
 
-(defn- decode [s] (URLDecoder/decode (str s) StandardCharsets/UTF_8))
+(defn- decode
+  "s URL-decoded."
+  [s] (URLDecoder/decode (str s) StandardCharsets/UTF_8))
 
-(defn- params [s]
+(defn- params
+  "The URL-encoded pairs of s as a map of decoded names to decoded values."
+  [s]
   (reduce (fn [m pair]
             (let [[k v] (str/split pair #"=" 2)]
               (if (str/blank? k) m (assoc m (decode k) (decode (or v ""))))))
@@ -510,16 +557,24 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
   [s]
   (try (params s) (catch IllegalArgumentException _ ::malformed)))
 
-(defn- label-lines [s]
+(defn- label-lines
+  "The labels of a form field holding key=value lines, or nil for none."
+  [s]
   (not-empty (into {} (keep #(let [[k v] (map str/trim (str/split % #"=" 2))]
                                (when-not (str/blank? k) [k (or v "")])))
                    (str/split-lines (or s "")))))
 
-(defn- evidence [s] (if (str/blank? s) [] [(str/trim s)]))
+(defn- evidence
+  "The evidence of a form field: its text trimmed, or none when blank."
+  [s] (if (str/blank? s) [] [(str/trim s)]))
 
-(defn- redirect [to] {:status 303 :headers {"Location" to}})
+(defn- redirect
+  "A 303 to to."
+  [to] {:status 303 :headers {"Location" to}})
 
-(defn- post [nb writer token path form]
+(defn- post
+  "The response to a form posted to path, written as writer once the form carries token."
+  [nb writer token path form]
   (when-not (= token (get form "token"))
     (throw (ex-info "the form is not from this server; reload the page" {:reason :kajero/bad-token})))
   (let [[_ id action] (re-matches #"/e/([^/]+)/(revise|observe|retire|restore)" path)]
@@ -563,7 +618,9 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
   [e]
   (if (= :kajero/warming-up (:reason (ex-data e))) 503 400))
 
-(defn- edn-response [status value]
+(defn- edn-response
+  "value as an EDN response with status."
+  [status value]
   {:status status
    :headers {"Content-Type" "application/edn; charset=utf-8"}
    :body (kp/edn-str value)})
@@ -611,52 +668,10 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                                        (when-let [c (:current (ex-data e))]
                                          (str " - someone revised it meanwhile; the current revision is " c)))))))
 
-(defn- own-origins [port]
+(defn- own-origins
+  "The origins of this server on port."
+  [port]
   #{(str "http://127.0.0.1:" port) (str "http://localhost:" port)})
-
-(defn mcp-endpoint
-  "The response to a request on /mcp, MCP's streamable HTTP transport in its
-   plain request-response form: one JSON-RPC message per POST, answered with
-   JSON, and no server-sent events. nil (404) unless `mcp` names a token.
-
-   Anything on this machine can reach 127.0.0.1, so a request needs the
-   bearer token, and one carrying an Origin other than this server's own is
-   refused, which keeps a web page from driving it through DNS rebinding.
-   Writes are made as the MCP writer, never as the writer of the pages.
-
-   An initialize answers with a new Mcp-Session-Id, and a later request
-   carrying it counts its searches and reads for that session - see
-   kajero.usage. An id this server did not mint, or whose session is over,
-   counts as no session. A request of a modern revision (2026-07-28),
-   which has no sessions, counts for none, must mirror its version, method
-   and name in the MCP headers, and answers an error with the HTTP status
-   that revision gives it."
-  [nb {:keys [token writer port]} {:keys [method origin authorization body session mcp-headers]}]
-  (when token
-    (cond
-      (and origin (not ((own-origins port) origin)))
-      {:status 403 :headers {"Content-Type" "text/plain; charset=utf-8"} :body "foreign origin"}
-
-      (not (and authorization
-                (MessageDigest/isEqual (.getBytes ^String authorization StandardCharsets/UTF_8)
-                                       (.getBytes (str "Bearer " token) StandardCharsets/UTF_8))))
-      {:status 401 :headers {"Content-Type" "text/plain; charset=utf-8" "WWW-Authenticate" "Bearer"}
-       :body "a bearer token is required"}
-
-      (not= "POST" method)
-      {:status 405 :headers {"Content-Type" "text/plain; charset=utf-8" "Allow" "POST"} :body ""}
-
-      :else
-      (let [{:keys [response status]} (mcp/handle-message nb writer (k/live-session nb session) body
-                                                          {:headers (or mcp-headers {})})
-            started (when (get-in response [:result :serverInfo]) (k/start-session! nb))]
-        (if response
-          {:status status
-           :headers (cond-> {"Content-Type" "application/json"} started (assoc "Mcp-Session-Id" started))
-           :body (mcp/write-message response)}
-          ;; a notification: 202 when accepted, else the status of the
-          ;; modern check that refused it
-          {:status status :headers {"Content-Type" "application/json"} :body ""})))))
 
 (defn request-guard
   "A refusal for a request this server must not answer, else nil.
@@ -688,7 +703,9 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
    the longest message kajero.mcp reads."
   mcp/max-message-bytes)
 
-(defn- exchange->request [^HttpExchange ex]
+(defn- exchange->request
+  "The request of `ex` as the handlers read it."
+  [^HttpExchange ex]
   (let [method (.getRequestMethod ex)
         uri (.getRequestURI ex)
         headers (.getRequestHeaders ex)
@@ -700,22 +717,24 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
      :query (.getRawQuery uri)
      :origin (.getFirst headers "Origin")
      :host (.getFirst headers "Host")
-     :authorization (.getFirst headers "Authorization")
-     :session (.getFirst headers "Mcp-Session-Id")
-     ;; every value of each header the modern MCP revisions mirror from
-     ;; the body, so mcp/handle-message can refuse one sent twice
-     :mcp-headers (into {} (for [h ["MCP-Protocol-Version" "Mcp-Method" "Mcp-Name"]
-                                 :let [vs (.get headers h)]
-                                 :when vs]
-                             [(str/lower-case h) (vec vs)]))
+     ;; every header by its lower-cased name, one value as a string and
+     ;; several as a vector, as briko.mcp.http takes them, so a modern
+     ;; MCP header sent twice is refused
+     :headers (into {} (for [[h vs] headers]
+                         [(str/lower-case h) (if (= 1 (count vs)) (first vs) (vec vs))]))
      :cross-site? (= "cross-site" (.getFirst headers "Sec-Fetch-Site"))
      :too-large? too-large?
+     ;; /mcp reads the bytes, so a body that is not UTF-8 is refused
+     ;; rather than read with replacement characters
+     :raw (when-not too-large? raw)
      :body body
      ;; Only the pages take form posts; /mcp carries JSON, in which a
      ;; percent sign is just a character.
      :form (when (not= "/mcp" (.getRawPath uri)) (some-> body form-params))}))
 
-(defn- send! [^HttpExchange ex {:keys [status headers body]}]
+(defn- send!
+  "Sends the response map to `ex`."
+  [^HttpExchange ex {:keys [status headers body]}]
   (let [bytes (.getBytes (str body) StandardCharsets/UTF_8)
         hs (.getResponseHeaders ex)]
     (.set hs "Content-Type" (get headers "Content-Type" "text/html; charset=utf-8"))
@@ -762,17 +781,18 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
   "The bearer token in the text of a token file. A short one is refused: the
    token is all that stands between a local process and the MCP writer."
   [text]
-  (let [token (str/trim (str text))]
-    (when (< (count token) 32)
-      (throw (ex-info "KAJERO_MCP_TOKEN_FILE must hold a token of at least 32 characters" {})))
-    token))
+  (try (loopback/token (str text))
+       (catch clojure.lang.ExceptionInfo _
+         (throw (ex-info (str "KAJERO_MCP_TOKEN_FILE must hold an RFC 6750 bearer token"
+                              " (letters, digits and -._~+/) of at least 32 characters") {})))))
 
 (defn start!
   "Starts the server on 127.0.0.1:`port`; returns it, for `.stop`. With
-   `mcp` {:token :writer}, it also serves MCP on /mcp; with `pages?`
-   false, it serves nothing but that."
+   `mcp` {:token :writer}, it also serves MCP on /mcp (kajero.mcp/http-endpoint);
+   with `pages?` false, it serves nothing but that."
   ^HttpServer [nb writer port & [mcp pages?]]
   (let [token (.formatHex (HexFormat/of) (let [b (byte-array 24)] (.nextBytes (SecureRandom.) b) b))
+        mcp-endpoint (when mcp (mcp/http-endpoint nb (assoc mcp :port port)))
         server (HttpServer/create (InetSocketAddress. "127.0.0.1" (int port)) 0)]
     ;; One virtual thread per request, so a slow request - a full search,
     ;; a page citing many tik tickets - never holds up the others. The
@@ -786,7 +806,8 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                                        (let [response (or (let [request (exchange->request ex)]
                                                             (or (request-guard port request)
                                                                 (cond
-                                                                  (= "/mcp" (:path request)) (mcp-endpoint nb (assoc mcp :port port) request)
+                                                                  (= "/mcp" (:path request)) (when mcp-endpoint
+                                                                                               (mcp-endpoint (assoc request :body (:raw request))))
                                                                   (false? pages?) nil
                                                                   :else (respond nb writer token request))))
                                                           {:status 404 :body (layout {:title "Not found"} [:h1 "Not found"]
@@ -806,6 +827,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
     server))
 
 (defn -main
+  "kajero serve: the pages, and MCP on /mcp with KAJERO_MCP_TOKEN_FILE, on 127.0.0.1:KAJERO_PORT."
   [& _]
   (let [env #(not-empty (System/getenv %))
         port (Long/parseLong (or (env "KAJERO_PORT") "7270"))

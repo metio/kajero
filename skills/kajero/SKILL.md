@@ -47,7 +47,16 @@ an object, answers a JSON-RPC error (-32602) instead of a tool result;
 check the tool name against `tools/list`. Data in `data_edn` is one EDN
 form, nested at most 64 deep, with no tag but `#inst` and `#uuid`.
 
-Each request is one strict JSON value of at most 16 MiB. A request that
+Over HTTP, a client of the handshake era (`initialize`) names the session
+the handshake returned in `Mcp-Session-Id` on every later request; a
+request without it is refused with 400, one naming an unknown or ended
+session with 404, and `DELETE /mcp` ends the session. Searches and reads
+count for that session. A client that sends `logging/setLevel` receives
+each refused tool call as a `notifications/message` at level `warning`.
+Over stdio, `notifications/cancelled` stops a request still running.
+
+Each request is one strict JSON value of at most 16 MiB; a larger body
+on `/mcp` is refused with HTTP 413. A request that
 is not exactly one JSON value, names an object key twice, nests deeper
 than 64 levels, holds a raw control character in a string or a number
 beyond a double answers a JSON-RPC parse error (-32700) naming the rule
@@ -264,7 +273,9 @@ entry, such as the eight-character form prose and tik quote. A prefix that
 fits several is refused with `ambiguous-id` and lists them. A call with a
 parameter the tool does not take, or without one it requires, is refused
 with `unknown-parameter` or `missing-parameter`, naming that parameter and
-the ones the tool takes.
+the ones the tool takes; a parameter of the wrong JSON type is refused with
+`wrong-type`, and arguments the input schema rejects otherwise with
+`schema`.
 
 ## Revising
 

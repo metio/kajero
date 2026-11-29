@@ -1,12 +1,15 @@
 ;; SPDX-FileCopyrightText: The kajero Authors
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 (ns kajero.skills-test
-  (:require [briko.skill-manifest :as sm]
+  (:require [briko.skill-catalog :as sc]
+            [briko.skill-manifest :as sm]
             [briko.ssh-sign :as sign]
             [cheshire.core :as json]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
+            [kajero.core :as k]
+            [kajero.mcp :as mcp]
             [kajero.skill-files :as files]
             [kajero.skills :as skills]
             [kajero.test-keys :as tk]
@@ -35,17 +38,30 @@
             [(str/replace (str (.relativize root (.toPath f))) java.io.File/separator "/")
              (vec (Files/readAllBytes (.toPath f)))]))))
 
-(defn- served-files [catalog]
+(defn- served-files
+  "{relative path bytes} of every file `catalog` serves."
+  [catalog]
   (into (sorted-map)
         (for [[_ {:keys [path bytes]}] (:files catalog)]
           [path (vec bytes)])))
 
+(defn- entry-of
+  "The manifest entry of the skill `skill-name` of `catalog`."
+  [catalog skill-name]
+  (sc/entry (some #(when (= skill-name (:skill %)) %) (:skills catalog))))
+
+(defn- signer
+  "A function from a manifest entry to the entry carrying `writer`'s
+   signature in _meta, as skills/list lists it."
+  [writer]
+  (fn [entry] (assoc entry :_meta {skills/meta-key (skills/sign-entry entry writer)})))
+
 (deftest the-served-tree-is-the-repository-skill-byte-for-byte
   (let [catalog (skills/from-classpath (staged-loader))]
-    (is (= ["kajero"] (keys (:skills catalog))))
+    (is (= ["kajero"] (map :skill (:skills catalog))))
     (is (= (repo-files) (served-files catalog)))
     (testing "the catalog of the checkout's directory is the same"
-      (is (= (:skills catalog) (:skills (skills/from-directory "skills")))))))
+      (is (= (map sc/entry (:skills catalog)) (map sc/entry (:skills (skills/from-directory "skills"))))))))
 
 (deftest a-classpath-without-staged-skills-serves-none
   (is (nil? (skills/from-classpath (URLClassLoader. (into-array java.net.URL []) nil)))))
@@ -65,8 +81,8 @@
         (is (<= total skills/max-skill-bytes) (str skill " is " total " bytes"))))))
 
 (deftest the-manifest-lists-every-file-with-digest-and-size
-  (let [{:keys [skills files]} (skills/from-directory "skills")
-        entry (get skills "kajero")
+  (let [{:keys [files] :as catalog} (skills/from-directory "skills")
+        entry (entry-of catalog "kajero")
         repo (repo-files)]
     (is (= "skill://kajero/SKILL.md" (:uri entry)))
     (is (= "kajero" (get-in entry [:frontmatter "name"])))
@@ -77,7 +93,7 @@
       (is (= size (alength b)) uri)
       (is (re-matches #"sha256:[0-9a-f]{64}" digest))
       (is (= digest (sm/digest b)) uri)
-      (is (= size (:size (get files uri)))))))
+      (is (= size (alength ^bytes (:bytes (get files uri))))))))
 
 (deftest a-known-digest
   (is (= "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -86,11 +102,13 @@
 (def ^:private md
   (.getBytes "---\nname: demo\ndescription: A demo skill.\n---\n\n# Demo\n\nRead `references/a.md`.\n" "UTF-8"))
 
-(defn- demo-catalog []
+(defn- demo-catalog
+  "The catalog of a skill demo with a SKILL.md and references/a.md."
+  []
   (skills/catalog {"demo" {"SKILL.md" md "references/a.md" (.getBytes "# A\n" "UTF-8")}}))
 
 (deftest the-canonical-bytes-are-the-shared-format
-  (let [entry (get-in (demo-catalog) [:skills "demo"])
+  (let [entry (entry-of (demo-catalog) "demo")
         d (fn [s] (sm/digest (.getBytes ^String s "UTF-8")))]
     (is (= (str "skill-manifest v1\n"
                 "skill skill://demo/SKILL.md\n"
@@ -109,31 +127,26 @@
                    (update entry :resources #(conj % (first %)))]]
         (is (thrown? clojure.lang.ExceptionInfo (skills/canonical-bytes bad)))))))
 
-(deftest the-frontmatter-reader-refuses-what-it-would-misread
-  (is (= {"description" "A demo skill." "name" "demo"}
-         (skills/frontmatter "---\nname: demo\ndescription: A demo skill.\n---\nbody")))
+(deftest a-frontmatter-outside-the-subset-is-refused-when-the-catalog-is-built
   (doseq [bad ["no frontmatter"
                "---\nname: demo\n"
-               "---\nname: \"demo\"\n---\n"
                "---\nname: demo\ndescription: |\n  block\n---\n"
                "---\nname: demo\nname: again\n---\n"
-               "---\nname: demo # comment\n---\n"
-               "---\nmeta:\n  nested: x\n---\n"
-               "---\nname: a: b\n---\n"]]
-    (is (thrown? clojure.lang.ExceptionInfo (skills/frontmatter bad)) bad)))
+               "---\nmeta:\n  nested: x\n---\n"]]
+    (is (thrown? clojure.lang.ExceptionInfo (skills/catalog {"demo" {"SKILL.md" (.getBytes ^String bad "UTF-8")}})) bad)))
 
 (deftest a-skill-md-must-name-its-directory
-  (is (thrown-with-msg? clojure.lang.ExceptionInfo #"names the skill"
+  (is (thrown-with-msg? clojure.lang.ExceptionInfo #"the frontmatter names"
                         (skills/catalog {"other" {"SKILL.md" md}})))
   (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no SKILL.md"
                         (skills/catalog {"demo" {"README.md" md}}))))
 
 (deftest the-signature-verifies-and-tampering-fails
   (if-let [{:keys [key actors]} (tk/keypair "claude")]
-    (let [entry (get-in (demo-catalog) [:skills "demo"])
+    (let [entry (entry-of (demo-catalog) "demo")
           ;; the actors line must admit the manifest namespace
           _ (spit actors (str/replace (slurp actors) "namespaces=\"kajero\"" "namespaces=\"kajero,kajero-skill-manifest\""))
-          signed ((skills/signer {:actor "claude" :key key}) entry)
+          signed ((signer {:actor "claude" :key key}) entry)
           m (get-in signed [:_meta skills/meta-key])]
       (is (= {:format "skill-manifest-v1" :signed true :namespace "kajero-skill-manifest" :actor "claude"}
              (dissoc m :signature)))
@@ -163,7 +176,7 @@
         (is (= :bad-signature (:reason (skills/verify-entry actors (assoc-in signed [:_meta skills/meta-key :actor] "seb"))))))
       (testing "a key the actors file does not hold fails"
         (let [{other :key} (tk/keypair "claude")
-              forged ((skills/signer {:actor "claude" :key other}) entry)]
+              forged ((signer {:actor "claude" :key other}) entry)]
           (is (= :bad-signature (:reason (skills/verify-entry actors forged))))))
       (testing "a signature under another namespace fails, even with the namespace claim changed"
         (is (= :wrong-namespace (:reason (skills/verify-entry actors (assoc-in signed [:_meta skills/meta-key :namespace] "kajero")))))
@@ -178,20 +191,28 @@
     (println "skipped: no ssh-keygen")))
 
 (deftest the-unsigned-mode-is-explicit
-  (let [entry (get-in (demo-catalog) [:skills "demo"])]
+  (let [entry (entry-of (demo-catalog) "demo")]
     (doseq [[writer reason] [[{} #"no signing key"]
                              [{:actor "claude"} #"no signing key"]
                              [{:key "/nonexistent"} #"no actor"]
                              [{:actor "claude" :key "/nonexistent/key"} #"signing failed"]]]
-      (let [m (get-in ((skills/signer writer) entry) [:_meta skills/meta-key])]
+      (let [m (get-in ((signer writer) entry) [:_meta skills/meta-key])]
         (is (= {:format "skill-manifest-v1" :signed false} (dissoc m :reason)) (pr-str writer))
         (is (re-find reason (:reason m)))
-        (is (= :unsigned (:reason (skills/verify-entry "/dev/null" ((skills/signer writer) entry)))))))
+        (is (= :unsigned (:reason (skills/verify-entry "/dev/null" ((signer writer) entry)))))))
     (is (= :no-signature (:reason (skills/verify-entry "/dev/null" entry))))))
+
+(defn- answer
+  "The response of an MCP server of a fresh notebook serving `catalog`
+   unsigned to `method` with `params`."
+  [catalog method params]
+  (mcp/handle (k/notebook {:path (str (temp/temp-dir) "/notes.db")}) {} nil
+              (json/generate-string {:jsonrpc "2.0" :id 1 :method method :params params})
+              {:skills catalog}))
 
 (deftest a-skill-uri-names-only-a-served-file
   (let [catalog (demo-catalog)]
-    (is (= "# A\n" (get-in (skills/read-result catalog "skill://demo/references/a.md") [:contents 0 :text])))
+    (is (= "# A\n" (get-in (answer catalog "resources/read" {:uri "skill://demo/references/a.md"}) [:result :contents 0 :text])))
     (doseq [uri ["skill://demo/../demo/SKILL.md"
                  "skill://demo/references/../SKILL.md"
                  "skill://demo/./SKILL.md"
@@ -211,18 +232,17 @@
                  "skill://demo/missing.md"
                  ""
                  nil]]
-      (let [e (try (skills/read-result catalog uri) nil (catch clojure.lang.ExceptionInfo e e))]
-        (is (= -32602 (:briko.mcp/code (ex-data e))) (pr-str uri))))))
+      (is (= -32602 (get-in (answer catalog "resources/read" {:uri uri}) [:error :code])) (pr-str uri)))))
 
 (deftest skills-get-knows-only-the-skill-md-uris
-  (let [catalog (demo-catalog)
-        sign identity]
-    (is (= "skill://demo/SKILL.md" (get-in (skills/get-result catalog sign "skill://demo/SKILL.md") [:skill :uri])))
+  (let [catalog (demo-catalog)]
+    (is (= "skill://demo/SKILL.md" (get-in (answer catalog "skills/get" {:uri "skill://demo/SKILL.md"}) [:result :skill :uri])))
     (doseq [uri ["skill://unknown/SKILL.md" "skill://demo/references/a.md" "skill://demo" "skill://demo/../demo/SKILL.md" nil]]
-      (let [e (try (skills/get-result catalog sign uri) nil (catch clojure.lang.ExceptionInfo e e))]
-        (is (= -32602 (:briko.mcp/code (ex-data e))) (pr-str uri))))))
+      (is (= -32602 (get-in (answer catalog "skills/get" {:uri uri}) [:error :code])) (pr-str uri)))))
 
-(defn- dir! [] (temp/temp-dir))
+(defn- dir!
+  "A fresh temporary directory."
+  [] (temp/temp-dir))
 
 (deftest staging-refuses-a-symlink-and-unsafe-names
   (let [skills-dir (dir!)

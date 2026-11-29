@@ -125,10 +125,19 @@ claude mcp add --scope user --transport http kajero http://127.0.0.1:7270/mcp \
 A request needs that bearer token, and one whose `Origin` is not the server's
 own is refused. Writes over MCP name `KAJERO_MCP_ACTOR` and are signed with
 `KAJERO_MCP_KEY`; the pages keep writing as `KAJERO_ACTOR`. The endpoint
-answers each JSON-RPC message with JSON and opens no event stream.
+answers each JSON-RPC message with JSON, or, when the request sent log
+messages and its `Accept` header lists `text/event-stream`, with one event
+stream holding those messages and then the response. `GET /mcp` answers
+405, since the server sends nothing unasked.
+
+A client of the `initialize` handshake names the session the handshake
+answered in `Mcp-Session-Id` on every later request. A request without it
+is refused with 400, one naming an id the server did not mint or a session
+that ended with 404, and `DELETE /mcp` ends the session. The server holds
+at most 64 sessions; opening one more ends the one used least recently.
 
 Both transports speak the MCP revisions of the `initialize` handshake
-(2024-11-05 to 2025-06-18) and revision 2026-07-28, in which every request
+(2024-11-05 to 2025-11-25) and revision 2026-07-28, in which every request
 names its revision and the client's capabilities in its own `_meta` and a
 client may start with `server/discover`. On `/mcp` a 2026-07-28 request must
 repeat its revision, method and name in the `MCP-Protocol-Version`,
@@ -144,8 +153,15 @@ A request is held to the JSON-RPC and MCP rules before any tool runs:
   response; `/mcp` accepts it with 202, or refuses it with the status of a
   failed 2026-07-28 check.
 - A `tools/call` naming an unknown tool, or with arguments that are not an
-  object, answers the JSON-RPC error -32602. A refusal by a known tool, such
-  as a stale base, stays a tool result with `isError` and the reason.
+  object, answers the JSON-RPC error -32602. Arguments the tool's input
+  schema does not take are a tool result with `isError` and the reason
+  `unknown-parameter`, `missing-parameter`, `wrong-type` or `schema`. A
+  refusal by a known tool, such as a stale base, stays a tool result with
+  `isError` and the reason.
+- A client that sent `logging/setLevel` receives each refused tool call as
+  a `notifications/message` at level `warning`. Over stdio, requests run
+  side by side, their answers in the order they finish, and
+  `notifications/cancelled` stops one still running.
 - An unknown method answers -32601 in both eras.
 - Text that is not exactly one JSON value of at most 16 MiB answers -32700
   with the rule it broke in `data.rule` (`malformed`, `no-value`,
@@ -400,7 +416,7 @@ the counts.
 
 A session is the `Mcp-Session-Id` the HTTP endpoint answers an `initialize`
 with, or one stdio connection. It is held in memory for 30 minutes after
-its last search, and an id the server did not mint counts as none. Reads
+its last search; `/mcp` refuses a request naming an id it did not mint. Reads
 from the command line and the pages have no session, so they add to
 `opened` only.
 

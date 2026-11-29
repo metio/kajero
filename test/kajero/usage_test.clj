@@ -8,6 +8,7 @@
             [kajero.cli :as cli]
             [kajero.core :as k]
             [kajero.mcp :as mcp]
+            [kajero.test-mcp :as tm]
             [kajero.test-temp :as temp]
             [kajero.usage :as usage]
             [kajero.web :as web])
@@ -18,8 +19,12 @@
 
 (def ^:private ^Instant t0 (Instant/parse "2026-11-25T10:00:00Z"))
 
-(defn- sqlite [] (k/notebook {:path (str (temp/temp-dir) "/notes.db")}))
-(defn- files [] (k/notebook {:dir (str (temp/temp-dir) "/notes")}))
+(defn- sqlite
+  "A fresh SQLite notebook in a temporary directory."
+  [] (k/notebook {:path (str (temp/temp-dir) "/notes.db")}))
+(defn- files
+  "A fresh flat-file notebook in a temporary directory."
+  [] (k/notebook {:dir (str (temp/temp-dir) "/notes")}))
 
 (def ^:private backends {"sqlite" sqlite "files" files})
 
@@ -30,12 +35,18 @@
      (testing name#
        (let [~nb (make#)] ~@body))))
 
-(defn- write! [nb title & [labels]]
+(defn- write!
+  "The id of a new fact entry titled title with labels, written as claude."
+  [nb title & [labels]]
   (:entry (k/write! nb {:title title :labels (merge {"kind" "fact"} labels) :actor "claude"})))
 
-(defn- ids [results] (set (map :entry results)))
+(defn- ids
+  "The set of entry ids of results."
+  [results] (set (map :entry results)))
 
-(defn- day-counts [nb entry]
+(defn- day-counts
+  "The usage counts of entry on the day of t0."
+  [nb entry]
   (get-in (usage/counts (:usage nb)) [:days entry (usage/day t0)]))
 
 (deftest a-search-counts-each-entry-it-returned
@@ -318,7 +329,9 @@
 
 ;; ------------------------------------------------------------- surfaces
 
-(defn- mcp-call [nb session tool args]
+(defn- mcp-call
+  "The parsed result text of tool called with args over stdio's handler, counting for session."
+  [nb session tool args]
   (-> (mcp/handle nb {:actor "claude"} session
                   (json/generate-string {:jsonrpc "2.0" :id 1 :method "tools/call"
                                          :params {:name tool :arguments args}}))
@@ -336,12 +349,9 @@
     (is (= [a] (map #(get % "entry") (mcp-call nb session "kajero_search" {:selector "never-returned=2026-11-26"})))
         "the selector terms reach MCP")))
 
-(def ^:private mcp-config {:token "s3cret" :writer {:actor "claude"} :port 7270})
-
-(defn- http-call [nb request]
-  (web/mcp-endpoint nb mcp-config (merge {:method "POST" :authorization "Bearer s3cret"} request)))
-
-(defn- tool-body [tool args]
+(defn- tool-body
+  "The text of a tools/call request calling tool with args."
+  [tool args]
   (json/generate-string {:jsonrpc "2.0" :id 2 :method "tools/call" :params {:name tool :arguments args}}))
 
 ;; ------------------------------------------------- citations and missed
@@ -418,22 +428,24 @@
 
 (deftest mcp-over-http-mints-the-session-it-counts-for
   (let [nb (sqlite)
-        a (write! nb "CoreDNS caches answers")]
+        a (write! nb "CoreDNS caches answers")
+        handler (tm/endpoint nb {:actor "claude"})
+        call (fn [body & [sid]] (tm/post handler body (when sid {"mcp-session-id" sid})))]
     (binding [k/*now* t0]
-      (let [init (http-call nb {:body "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"})
+      (let [init (call "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}")
             session (get-in init [:headers "Mcp-Session-Id"])]
-        (is (re-matches #"[0-9a-f]{32}" session))
-        (is (nil? (get-in (http-call nb {:body "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}" :session session})
+        (is (re-matches #"[0-9a-f]{32}" session) "the session is a usage session")
+        (is (nil? (get-in (call "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}" session)
                           [:headers "Mcp-Session-Id"]))
             "only an initialize mints one")
-        (http-call nb {:body (tool-body "kajero_search" {:selector "coredns"}) :session session})
-        (http-call nb {:body (tool-body "kajero_get" {:entry a}) :session session})
+        (call (tool-body "kajero_search" {:selector "coredns"}) session)
+        (call (tool-body "kajero_get" {:entry a}) session)
         (is (= {:returned 1 :opened 1 :opened-after-return 1} (day-counts nb a)))
-        (testing "a forged or missing session id counts as none"
-          (http-call nb {:body (tool-body "kajero_search" {:selector "coredns"}) :session "forged"})
-          (http-call nb {:body (tool-body "kajero_get" {:entry a}) :session "forged"})
-          (http-call nb {:body (tool-body "kajero_get" {:entry a})})
-          (is (= {:returned 2 :opened 3 :opened-after-return 1} (day-counts nb a))))))))
+        (testing "a forged or missing session id is refused and counts nothing"
+          (is (= 404 (:status (call (tool-body "kajero_search" {:selector "coredns"}) "forged"))))
+          (is (= 404 (:status (call (tool-body "kajero_get" {:entry a}) "forged"))))
+          (is (= 400 (:status (call (tool-body "kajero_get" {:entry a})))))
+          (is (= {:returned 1 :opened 1 :opened-after-return 1} (day-counts nb a))))))))
 
 (deftest the-pages-count-a-typed-search-and-an-entry-read
   (let [nb (sqlite)

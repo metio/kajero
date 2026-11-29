@@ -6,23 +6,31 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [kajero.core :as k]
+            [kajero.mcp :as mcp]
             [kajero.record :as record]
             [kajero.store :as store]
             [kajero.test-keys :as keys]
+            [kajero.test-mcp :as tm]
             [kajero.test-temp :as temp]
             [kajero.web :as web]))
 
 (use-fixtures :each temp/each)
 
-(defn- notebook []
+(defn- notebook
+  "A fresh SQLite notebook in a temporary directory."
+  []
   (k/notebook {:path (str (temp/temp-dir) "/notes.db")}))
 
 (def ^:private writer {:actor "seb"})
 
-(defn- get-page [nb path & [query]]
+(defn- get-page
+  "The response of the pages to a GET of path with query."
+  [nb path & [query]]
   (web/respond nb writer "t0ken" {:method "GET" :path path :query query}))
 
-(defn- post [nb path form & [cross-site?]]
+(defn- post
+  "The response of the pages to a form posted to path, cross-site when cross-site?."
+  [nb path form & [cross-site?]]
   (web/respond nb writer "t0ken" {:method "POST" :path path :form form :cross-site? cross-site?}))
 
 (deftest every-page-renders
@@ -94,33 +102,37 @@
     (is (nil? (read "/e/no-such-entry.edn")))
     (is (= 400 (:status (read "/view.edn" "selector=bogus%3D"))))))
 
-(def ^:private mcp-config {:token "s3cret" :writer {:actor "claude"} :port 7270})
-
-(defn- mcp-call [nb request]
-  (web/mcp-endpoint nb mcp-config (merge {:method "POST" :authorization "Bearer s3cret"} request)))
-
 (deftest mcp-over-http-writes-as-the-mcp-writer
   (let [nb (notebook)
-        init (mcp-call nb {:body "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}"})
-        write (mcp-call nb {:body (str "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":"
-                                       "{\"name\":\"kajero_write\",\"arguments\":{\"title\":\"t\",\"labels\":{\"kind\":\"fact\"}}}}")})]
+        handler (tm/endpoint nb {:actor "claude"})
+        init (tm/post handler "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}")
+        session {"mcp-session-id" (get-in init [:headers "Mcp-Session-Id"])}
+        write (tm/post handler (str "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":"
+                                    "{\"name\":\"kajero_write\",\"arguments\":{\"title\":\"t\",\"labels\":{\"kind\":\"fact\"}}}}")
+                       session)]
     (is (= 200 (:status init)))
     (is (str/includes? (:body init) "2025-06-18") "answers in the client's revision")
     (is (= 200 (:status write)))
     (is (= ["claude"] (map #(:actor (k/entry nb (:entry %))) (k/search nb "label:kind=fact")))
         "the pages' writer is seb; MCP writes are claude's")
-    (is (= 202 (:status (mcp-call nb {:body "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"}))))))
+    (is (= 202 (:status (tm/post handler "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}" session))))))
 
 (deftest mcp-over-http-is-guarded
   (let [nb (notebook)
+        handler (tm/endpoint nb {:actor "claude"})
+        session {"mcp-session-id" (tm/initialize! handler)}
         body "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"]
-    (is (= 401 (:status (mcp-call nb {:body body :authorization nil}))))
-    (is (= 401 (:status (mcp-call nb {:body body :authorization "Bearer wrong"}))))
-    (is (= 403 (:status (mcp-call nb {:body body :origin "http://evil.example"}))))
-    (is (= 200 (:status (mcp-call nb {:body body :origin "http://127.0.0.1:7270"}))))
-    (is (= 405 (:status (mcp-call nb {:method "GET"}))))
-    (is (nil? (web/mcp-endpoint nb {:writer {:actor "claude"} :port 7270} {:method "POST" :body body}))
-        "without a token there is no MCP endpoint")))
+    (is (= 401 (:status (handler {:method "POST" :headers {} :body body}))))
+    (is (= 401 (:status (tm/post handler body {"authorization" "Bearer wrong"}))))
+    (is (= 403 (:status (tm/post handler body (assoc session "origin" "http://evil.example")))))
+    (is (= 200 (:status (tm/post handler body (assoc session "origin" "http://127.0.0.1:7270")))))
+    (is (= 400 (:status (tm/post handler body))) "a handshake-era request names its session")
+    (is (= 405 (:status (handler {:method "GET" :headers {"authorization" (str "Bearer " tm/token)}}))))
+    (is (= 204 (:status (handler {:method "DELETE" :headers (assoc session "authorization" (str "Bearer " tm/token))})))
+        "DELETE ends the session")
+    (is (= 404 (:status (tm/post handler body session))) "and it answers 404 afterwards")
+    (is (thrown? clojure.lang.ExceptionInfo (mcp/http-endpoint nb {:token "s3cret" :writer {:actor "claude"} :port 7270}))
+        "a token shorter than 32 characters is refused")))
 
 (deftest surfaces-are-chosen-explicitly-or-follow-the-token
   (is (= #{"http"} (web/surfaces nil false)))
@@ -173,10 +185,14 @@
 
 ;; ------------------------------------------------- through a real server
 
-(defn- free-port []
+(defn- free-port
+  "A TCP port free on this host when asked."
+  []
   (with-open [s (java.net.ServerSocket. 0)] (.getLocalPort s)))
 
-(defn- http-post [port path body & [headers]]
+(defn- http-post
+  "The status, body and Mcp-Session-Id of the answer of the server on port to a POST of body to path with headers."
+  [port path body & [headers]]
   (let [request ^java.net.http.HttpRequest$Builder
         (reduce (fn [^java.net.http.HttpRequest$Builder b [^String k ^String v]] (.header b k v))
                 (-> (java.net.http.HttpRequest/newBuilder (java.net.URI. (str "http://127.0.0.1:" port path)))
@@ -184,19 +200,31 @@
                 headers)
         response (.send (java.net.http.HttpClient/newHttpClient) (.build request)
                         (java.net.http.HttpResponse$BodyHandlers/ofString))]
-    {:status (.statusCode response) :body (.body response)}))
+    {:status (.statusCode response) :body (.body response)
+     :session (.orElse (.firstValue (.headers response) "Mcp-Session-Id") nil)}))
 
-(defmacro ^{:private true :clj-kondo/lint-as 'clojure.core/let} with-server [[port nb] & body]
+(defmacro ^{:private true :clj-kondo/lint-as 'clojure.core/let} with-server
+  "Runs body with port bound to a free port on which the pages of nb
+   and MCP on /mcp serve, and stops the server afterwards."
+  [[port nb] & body]
   `(let [~port (free-port)
          server# (web/start! ~nb writer ~port {:token (str/join (repeat 32 "k")) :writer {:actor "claude"}})]
      (try (let [res# (do ~@body)] res#) (finally (.stop server# 0)))))
 
-(defn- mcp-write [port args]
-  (http-post port "/mcp"
-             (json/generate-string {:jsonrpc "2.0" :id 1 :method "tools/call"
-                                    :params {:name "kajero_write" :arguments args}})
-             [["Authorization" (str "Bearer " (str/join (repeat 32 "k")))]
-              ["Content-Type" "application/json"]]))
+(defn- mcp-write
+  "The response of /mcp on `port` to a kajero_write of `args`, sent in
+   the session an initialize opened first."
+  [port args]
+  (let [headers [["Authorization" (str "Bearer " (str/join (repeat 32 "k")))]
+                 ["Content-Type" "application/json"]]
+        {:keys [session]} (http-post port "/mcp"
+                                     (json/generate-string {:jsonrpc "2.0" :id 0 :method "initialize"
+                                                            :params {:protocolVersion "2025-11-25"}})
+                                     headers)]
+    (http-post port "/mcp"
+               (json/generate-string {:jsonrpc "2.0" :id 1 :method "tools/call"
+                                      :params {:name "kajero_write" :arguments args}})
+               (conj headers ["Mcp-Session-Id" session]))))
 
 (deftest an-mcp-body-is-json-and-never-url-decoded
   (let [nb (notebook)]
@@ -294,7 +322,9 @@
       (testing "the history marks the record"
         (is (str/includes? (page bad) " · bad signature"))))))
 
-(defn- http-get [port path]
+(defn- http-get
+  "The status and body of the answer of the server on port to a GET of path."
+  [port path]
   (let [response (.send (java.net.http.HttpClient/newHttpClient)
                         (.build (java.net.http.HttpRequest/newBuilder (java.net.URI. (str "http://127.0.0.1:" port path))))
                         (java.net.http.HttpResponse$BodyHandlers/ofString))]

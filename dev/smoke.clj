@@ -46,7 +46,9 @@
             [clojure.edn :as edn]
             [clojure.string :as str]))
 
-(defn- words [msg] (remove #(or (nil? %) (str/blank? (str %))) msg))
+(defn- words
+  "The parts of msg that print as something."
+  [msg] (remove #(or (nil? %) (str/blank? (str %))) msg))
 
 (defn- fail!
   "Ends the run as failed: throws, so the cleanup of -main runs before
@@ -54,13 +56,19 @@
   [& msg]
   (throw (ex-info (str/join " " (map str (words msg))) {::failed true})))
 
-(defn- check! [ok? & msg]
+(defn- check!
+  "Prints the check named by msg as passed when ok?, else fails the run with it."
+  [ok? & msg]
   (if ok? (apply println "smoke: ok:" (words msg)) (apply fail! msg)))
 
-(defn- free-port []
+(defn- free-port
+  "A TCP port free on this host when asked."
+  []
   (with-open [s (java.net.ServerSocket. 0)] (.getLocalPort s)))
 
-(defn- keypair! [dir actor]
+(defn- keypair!
+  "A fresh ed25519 key of actor in dir: its private key file and public key line."
+  [dir actor]
   (let [key (str (fs/path dir actor))]
     (p/shell {:out :string :err :string} "ssh-keygen" "-q" "-t" "ed25519" "-N" "" "-C" actor "-f" key)
     {:actor actor :key key :public (str/trim (slurp (str key ".pub")))}))
@@ -95,7 +103,9 @@
     (try (stop! @procs)
          (finally (fs/delete-tree tmp)))))
 
-(defn- rpc [url token session body]
+(defn- rpc
+  "The session id and parsed body of the answer of /mcp at url to body, sent with the bearer token and the session when given; fails the run unless it answers 200."
+  [url token session body]
   (let [response (http/post url {:throw false
                                  :headers (cond-> {"Authorization" (str "Bearer " token)
                                                    "Content-Type" "application/json"}
@@ -111,7 +121,9 @@
    "io.modelcontextprotocol/clientInfo" {"name" "smoke" "version" "1"}
    "io.modelcontextprotocol/clientCapabilities" {}})
 
-(defn- modern [msg]
+(defn- modern
+  "msg as a request of revision 2026-07-28, its _meta naming the revision and the client."
+  [msg]
   (update msg :params #(assoc (or % {}) :_meta modern-meta)))
 
 (defn- modern-rpc
@@ -133,7 +145,9 @@
       (fail! "MCP 2026-07-28" method "minted a session"))
     (json/parse-string (:body response) true)))
 
-(defn- tool [url token session id name args]
+(defn- tool
+  "The parsed result text of tool name called with args over /mcp; fails the run when the call is refused."
+  [url token session id name args]
   (let [{:keys [body]} (rpc url token session {:jsonrpc "2.0" :id id :method "tools/call"
                                                :params {:name name :arguments args}})
         result (:result body)]
@@ -141,7 +155,9 @@
       (fail! name "was refused:" (pr-str body)))
     (json/parse-string (get-in result [:content 0 :text]) true)))
 
-(defn- sha256 [^bytes b]
+(defn- sha256
+  "The sha256 digest of b as a manifest writes it."
+  [^bytes b]
   (str "sha256:" (apply str (map #(format "%02x" %) (.digest (java.security.MessageDigest/getInstance "SHA-256") b)))))
 
 (defn- check-skills!
@@ -173,6 +189,19 @@
         (check! (java.util.Arrays/equals served file) transport uri "is the repository's file byte for byte")
         (check! (and (= size (alength served)) (= digest (sha256 served))) transport uri "matches its digest and size")))
     listed))
+
+(defn- stdio-replies
+  "A `call` for check-skills! over the answers a stdio server wrote to
+   `requests`. The server runs requests side by side, so answers come in
+   any order and are matched by id: skills/list by its id, and
+   resources/read by the id of the request for the same URI."
+  [requests answers]
+  (let [by-id (into {} (map (juxt :id identity)) answers)
+        read-ids (into {} (for [r requests :when (= "resources/read" (:method r))]
+                            [(get-in r [:params :uri]) (:id r)]))]
+    (fn [msg]
+      (let [id (if (= "resources/read" (:method msg)) (read-ids (get-in msg [:params :uri])) (:id msg))]
+        (or (by-id id) (fail! "stdio MCP wrote no answer to" (pr-str msg)))))))
 
 (defn- run-checks
   "Every check, run with `command` in the temporary directory `tmp`;
@@ -260,45 +289,37 @@
         ;; the stdio MCP server
       (let [requests (concat [{:jsonrpc "2.0" :id 1 :method "initialize" :params {:protocolVersion "2025-06-18"}}
                               {:jsonrpc "2.0" :id 101 :method "skills/list" :params {}}]
-                             (for [f (->> (fs/glob (fs/path skills-dir "kajero") "**") (filter fs/regular-file?))]
-                               {:jsonrpc "2.0" :id 102 :method "resources/read"
-                                :params {:uri (str "skill://kajero/" (fs/relativize (fs/path skills-dir "kajero") f))}}))
+                             (map-indexed (fn [i f]
+                                            {:jsonrpc "2.0" :id (+ 1000 i) :method "resources/read"
+                                             :params {:uri (str "skill://kajero/" (fs/relativize (fs/path skills-dir "kajero") f))}})
+                                          (->> (fs/glob (fs/path skills-dir "kajero") "**") (filter fs/regular-file?))))
             mcp (run {:in (str/join (map #(str (json/generate-string %) "\n") requests))
                       :out :string :err :string}
                      "mcp")
             {:keys [exit out err]} (deref mcp 60000 nil)
             answers (some->> out str/split-lines (mapv #(json/parse-string % true)))
-            answer (first answers)
-            ;; the answers come in the order of the requests
-            replies (atom (rest answers))
-            call (fn [msg]
-                   (let [r (first @replies)]
-                     (swap! replies rest)
-                     (when-not (= (:id msg) (:id r)) (fail! "stdio MCP answered" (pr-str r) "to" (pr-str msg)))
-                     r))]
+            answer (some #(when (= 1 (:id %)) %) answers)
+            call (stdio-replies requests answers)]
         (check! (and (zero? exit) (= "kajero" (get-in answer [:result :serverInfo :name])))
                 "the stdio MCP server answered initialize and ended with stdin" (when-not (zero? exit) err))
         (check-skills! "MCP over stdio:" (:result answer) call skills-dir (:actor human)))
       (let [requests (map modern
                           (concat [{:jsonrpc "2.0" :id 100 :method "server/discover"}
                                    {:jsonrpc "2.0" :id 101 :method "skills/list" :params {}}]
-                                  (for [f (->> (fs/glob (fs/path skills-dir "kajero") "**") (filter fs/regular-file?))]
-                                    {:jsonrpc "2.0" :id 102 :method "resources/read"
-                                     :params {:uri (str "skill://kajero/" (fs/relativize (fs/path skills-dir "kajero") f))}})))
+                                  (map-indexed (fn [i f]
+                                                 {:jsonrpc "2.0" :id (+ 1000 i) :method "resources/read"
+                                                  :params {:uri (str "skill://kajero/" (fs/relativize (fs/path skills-dir "kajero") f))}})
+                                               (->> (fs/glob (fs/path skills-dir "kajero") "**") (filter fs/regular-file?)))))
             {:keys [exit out err]} (deref (run {:in (str/join (map #(str (json/generate-string %) "\n") requests))
                                                 :out :string :err :string}
                                                "mcp")
                                           60000 nil)
             answers (some->> out str/split-lines (mapv #(json/parse-string % true)))
-            replies (atom (rest answers))
-            call (fn [msg]
-                   (let [r (first @replies)]
-                     (swap! replies rest)
-                     (when-not (= (:id msg) (:id r)) (fail! "stdio MCP answered" (pr-str r) "to" (pr-str msg)))
-                     r))]
-        (check! (and (zero? exit) (= ["2026-07-28"] (get-in (first answers) [:result :supportedVersions])))
+            discovered (some #(when (= 100 (:id %)) %) answers)
+            call (stdio-replies requests answers)]
+        (check! (and (zero? exit) (some #{"2026-07-28"} (get-in discovered [:result :supportedVersions])))
                 "the stdio MCP server answered server/discover" (when-not (zero? exit) err))
-        (check-skills! "MCP 2026-07-28 over stdio:" (:result (first answers)) call skills-dir (:actor human)))
+        (check-skills! "MCP 2026-07-28 over stdio:" (:result discovered) call skills-dir (:actor human)))
         ;; the command line
       (let [{:keys [exit out err]} @(run {:out :string :err :string} "search" "label:system=smoke")
             found (when (zero? exit) (edn/read-string out))]
@@ -355,7 +376,10 @@
           (check! (= [entry] (map :entry (edn/read-string (:out found)))) "missing-records finds its entry" (:err found)))))
     (println "smoke: every check held")))
 
-(defn -main [& command]
+(defn -main
+  "Runs every check against the kajero command, the binary target/kajero
+   unless given: 0 when every check held, 1 when one failed."
+  [& command]
   (let [;; kajero runs in the temporary directory, so a relative path to
         ;; the program or its jar is resolved against the directory smoke
         ;; started in

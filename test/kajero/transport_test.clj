@@ -2,27 +2,28 @@
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 (ns kajero.transport-test
   "stdio and HTTP /mcp answer one message with the same text: the same
-   lines go through serve-stdio and through web/mcp-endpoint, and every
-   answer must match byte for byte, the parse errors included."
-  (:require [cheshire.core :as json]
+   lines go through serve-stdio and through kajero.mcp/http-endpoint, and
+   every answer must match byte for byte, the parse errors included."
+  (:require [briko.mcp.stdio.fake :as stdio-fake]
+            [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [kajero.core :as k]
             [kajero.mcp :as mcp]
-            [kajero.skills :as skills]
-            [kajero.test-temp :as temp]
-            [kajero.web :as web]))
+            [kajero.test-mcp :as tm]
+            [kajero.test-temp :as temp]))
 
 (use-fixtures :each temp/each)
 
 (def ^:private writer {:actor "claude"})
 
-;; built at run time, so the source holds no credential-shaped literal
-(def ^:private token (str "t-" (random-uuid)))
+(defn- line
+  "msg as one line of JSON."
+  [msg] (json/generate-string msg))
 
-(defn- line [msg] (json/generate-string msg))
-
-(defn- tool-call [id tool args]
+(defn- tool-call
+  "A tools/call request with id calling tool with args."
+  [id tool args]
   {:jsonrpc "2.0" :id id :method "tools/call" :params {:name tool :arguments args}})
 
 (def ^:private modern-meta
@@ -30,7 +31,9 @@
    "io.modelcontextprotocol/clientInfo" {"name" "test" "version" "1"}
    "io.modelcontextprotocol/clientCapabilities" {}})
 
-(defn- nested [levels]
+(defn- nested
+  "A tools/list request nested levels deep."
+  [levels]
   (str "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"x\":"
        (str/join (repeat (- levels 2) "[")) (str/join (repeat (- levels 2) "]")) "}}"))
 
@@ -74,26 +77,22 @@
      [(nested 64) {}]
      ["{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"x\":1e300}}" {}]]))
 
-(defn- http-answer
-  "The body /mcp answers for `body` with `headers`: \"\" for a
-   notification, as stdio writes no line for one."
-  [nb body headers]
-  (let [r (web/mcp-endpoint nb {:token token :writer writer :port 7270}
-                            {:method "POST" :authorization (str "Bearer " token)
-                             :mcp-headers headers :body body})]
-    (:body r)))
+(defn- stdio-lines
+  "The lines serve-stdio writes for `input`, the requests run one after
+   another."
+  [nb input]
+  (let [port (stdio-fake/port input)]
+    (mcp/serve-stdio (assoc (mcp/options nb writer) :port port :inflight nil))
+    (stdio-fake/written port)))
 
 (defn- stdio-answers
-  "The lines serve-stdio writes for each input line, one call per input,
-   nil where it writes none."
+  "The line serve-stdio writes for each input line, one connection per
+   input, nil where it writes none."
   [nb lines]
-  (let [server (mcp/server nb writer nil @skills/served nil)]
-    (for [l lines]
-      (let [out (with-out-str (with-in-str (str l "\n") (mcp/serve-stdio server)))]
-        (when-not (str/blank? out)
-          (is (str/ends-with? out "\n"))
-          (is (= 1 (count (str/split-lines out))))
-          (str/trim-newline out))))))
+  (for [l lines]
+    (let [out (stdio-lines nb (str l "\n"))]
+      (is (<= (count out) 1))
+      (first out))))
 
 (deftest stdio-and-http-answer-every-line-with-the-same-text
   (let [nb (k/notebook {:path (str (temp/temp-dir) "/notes.db")})
@@ -104,10 +103,12 @@
                                            [:result :content 0 :text]))
         pairs (inputs (get written "entry"))
         stdio (stdio-answers nb (map first pairs))
+        http-answer (let [post! (tm/client (tm/endpoint nb writer))]
+                      (fn [body headers] (:body (post! body headers))))
         parse-errors (atom 0)]
     (doseq [[[l headers] s] (map vector pairs stdio)]
       (testing (pr-str (subs l 0 (min 80 (count l))))
-        (let [h (http-answer nb l headers)]
+        (let [h (http-answer l headers)]
           (is (= (or s "") h))
           (when (and s (= -32700 (get-in (json/parse-string s) ["error" "code"])))
             (swap! parse-errors inc)))))
@@ -115,16 +116,15 @@
       (is (= 16 @parse-errors)))
     (testing "control: a changed answer is told apart"
       (let [[l headers] (first pairs)]
-        (is (not= (str/replace (first stdio) "\"id\":1" "\"id\":2") (http-answer nb l headers)))))))
+        (is (not= (str/replace (first stdio) "\"id\":1" "\"id\":2") (http-answer l headers)))))))
 
 (deftest a-line-longer-than-the-bound-answers-on-stdio-and-the-next-line-is-read
   ;; HTTP refuses such a body with 413 before reading it (web/request-guard)
   (let [nb (k/notebook {:path (str (temp/temp-dir) "/notes.db")})
-        server (mcp/server nb writer nil @skills/served nil)
         long-line (str "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"x\":\""
                        (str/join (repeat (inc mcp/max-message-bytes) "a")) "\"}}")
         ping (line {:jsonrpc "2.0" :id 2 :method "ping"})
-        answers (str/split-lines (with-out-str (with-in-str (str long-line "\n" ping "\n") (mcp/serve-stdio server))))]
+        answers (stdio-lines nb (str long-line "\n" ping "\n"))]
     (is (= 2 (count answers)))
     (is (= -32700 (get-in (json/parse-string (first answers)) ["error" "code"])))
     (is (str/includes? (first answers) "larger than 16777216 bytes"))
