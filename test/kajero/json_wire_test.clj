@@ -5,35 +5,43 @@
    expected texts are printed by cheshire itself, so a response whose
    text holds no hidden code point must stay byte for byte what cheshire
    printed."
-  (:require [cheshire.core :as json]
+  (:require [briko.mcp :as rpc]
+            [briko.mcp.stdio.fake :as stdio-fake]
+            [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [kajero.core :as k]
             [kajero.mcp :as mcp]
-            [kajero.test-temp :as temp]
-            [kajero.web :as web]))
+            [kajero.test-mcp :as tm]
+            [kajero.test-temp :as temp]))
 
 (use-fixtures :each temp/each)
 
-(defn- notebook []
+(defn- notebook
+  "A fresh SQLite notebook in a temporary directory."
+  []
   (k/notebook {:path (str (temp/temp-dir) "/notes.db")}))
 
 (def ^:private writer {:actor "claude"})
 
-(defn- line [msg] (json/generate-string msg))
+(defn- line
+  "msg as one line of JSON."
+  [msg] (json/generate-string msg))
 
-(defn- tool-call [id tool args]
+(defn- tool-call
+  "A tools/call request with id calling tool with args."
+  [id tool args]
   {:jsonrpc "2.0" :id id :method "tools/call" :params {:name tool :arguments args}})
 
-(defn- text-of [response] (get-in response [:result :content 0 :text]))
-
-(def ^:private token "test-token")
+(defn- text-of
+  "The text of the first content block of a tool result."
+  [response] (get-in response [:result :content 0 :text]))
 
 (defn- http-body
-  "The body /mcp answers for request text `body`."
+  "The body /mcp answers for request text `body`, sent in a session of
+   the handshake era."
   [nb body]
-  (:body (web/mcp-endpoint nb {:token token :writer writer :port 7270}
-                           {:method "POST" :authorization (str "Bearer " token) :body body})))
+  (:body ((tm/client (tm/endpoint nb writer)) body)))
 
 (defn- parse-error-text
   "The -32700 line briko.mcp writes for a refusal with `message` and `data`."
@@ -116,7 +124,9 @@
     (is (nil? (mcp/handle nb writer note)))
     (is (= "" (http-body nb note)))))
 
-(defn- error-message [response]
+(defn- error-message
+  "The message of a parse error answer, checking it is -32700 without an id."
+  [response]
   (is (= -32700 (get-in response [:error :code])))
   (is (nil? (:id response)))
   (get-in response [:error :message]))
@@ -153,7 +163,9 @@
     (testing "control: the escaped character is read"
       (is (seq (get-in (mcp/handle nb writer (str/replace raw (str (char 1)) "\\u0001")) [:result :tools]))))))
 
-(defn- nested [levels]
+(defn- nested
+  "A tools/list request nested levels deep."
+  [levels]
   ;; the message object and params are two levels
   (str "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"x\":"
        (str/join (repeat (- levels 2) "[")) (str/join (repeat (- levels 2) "]")) "}}"))
@@ -209,15 +221,15 @@
 
 (deftest stdio-answers-one-line-per-request-and-nothing-for-a-notification
   (let [nb (notebook)
-        server (mcp/server nb writer nil nil nil)
         input (str/join "\n" [(line {:jsonrpc "2.0" :id 1 :method "initialize" :params {:protocolVersion "2025-06-18"}})
                               (line {:jsonrpc "2.0" :method "notifications/initialized"})
                               "not json"
                               (line (tool-call 2 "kajero_write" {:title (str "a" (char 0x200B) "b") :labels {:kind "fact"}}))
                               ""
                               ""])
-        out (with-out-str (with-in-str input (mcp/serve-stdio server)))
-        answers (str/split-lines out)]
+        port (stdio-fake/port input)
+        _ (mcp/serve-stdio (assoc (mcp/options nb writer) :port port :inflight nil))
+        answers (stdio-fake/written port)]
     (is (= 4 (count answers)))
     (is (= 1 (get (json/parse-string (first answers)) "id")))
     (is (= malformed-at-1-1 (nth answers 1)))
@@ -225,10 +237,10 @@
     (is (= no-value (nth answers 3)))))
 
 (deftest a-response-json-cannot-hold-answers-an-internal-error-for-its-id
-  (let [answer (json/parse-string (mcp/write-message {:jsonrpc "2.0" :id 3 :result {nil 1 "" 2}}))]
+  (let [answer (json/parse-string (rpc/write-response {:jsonrpc "2.0" :id 3 :result {nil 1 "" 2}}))]
     (is (= 3 (get answer "id")))
     (is (= -32603 (get-in answer ["error" "code"])))
     (is (string? (get-in answer ["error" "data" "rule"]))))
   (testing "control: a response whose keys stay apart is written as it is"
     (is (= "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"a\":1,\"b\":2}}"
-           (mcp/write-message {:jsonrpc "2.0" :id 3 :result {"a" 1 "b" 2}})))))
+           (rpc/write-response {:jsonrpc "2.0" :id 3 :result {"a" 1 "b" 2}})))))
