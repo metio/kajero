@@ -177,8 +177,8 @@ A request is held to the JSON-RPC and MCP rules before any tool runs:
   side by side, their answers in the order they finish, and
   `notifications/cancelled` stops one still running. When the input ends,
   the server writes the answer of every request still running before it
-  exits; a request still running a second later is cancelled and answered
-  nothing.
+  exits. A request still running five minutes later, the deadline every
+  request runs under, is cancelled and answered nothing.
 - An unknown method answers -32601 in both eras.
 - Text that is not exactly one JSON value of at most 16 MiB answers -32700
   with the rule it broke in `data.rule` (`malformed`, `no-value`,
