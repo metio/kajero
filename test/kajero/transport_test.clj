@@ -119,7 +119,7 @@
         (is (not= (str/replace (first stdio) "\"id\":1" "\"id\":2") (http-answer l headers)))))))
 
 (deftest a-line-longer-than-the-bound-answers-on-stdio-and-the-next-line-is-read
-  ;; HTTP refuses such a body with 413 before reading it (web/request-guard)
+  ;; HTTP refuses such a body with 413 without reading past the bound (web/handle)
   (let [nb (k/notebook {:path (str (temp/temp-dir) "/notes.db")})
         long-line (str "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"x\":\""
                        (str/join (repeat (inc mcp/max-message-bytes) "a")) "\"}}")

@@ -9,7 +9,14 @@
    and a caller may bind *print-length* or *print-level*, which truncate the
    text. A hash, a signature or a stored record printed under such settings
    would differ by process, so every text that is hashed, signed or stored
-   goes through edn-str, which binds each of them to one fixed value.")
+   goes through edn-str, which binds each of them to one fixed value.
+
+   Records, their stored text and the data handed to clients stay on
+   pr-str under fixed settings rather than briko.edn/write-string, which
+   the usage counts use. write-string writes every hidden code point as
+   \\uXXXX and refuses a ratio, which briko.edn reads: a record holding a
+   zero-width joiner would hash and verify as other bytes than it was
+   signed as, and data holding a ratio could not be printed at all.")
 
 (def settings
   "The print settings of every EDN text kajero hashes, signs or stores.

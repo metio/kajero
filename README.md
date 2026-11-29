@@ -129,8 +129,15 @@ claude mcp add --scope user --transport http kajero http://127.0.0.1:7270/mcp \
   --header "Authorization: Bearer $(cat /path/to/mcp-token)"
 ```
 
-A request needs that bearer token, and one whose `Origin` is not the server's
-own is refused. Writes over MCP name `KAJERO_MCP_ACTOR` and are signed with
+The token file must be readable by its owner only (`chmod 600`); serve
+refuses to start with one its group or others can read, and with a token
+shorter than 32 characters of letters, digits and `-._~+/`. Only its first
+line is read. A request needs that bearer token.
+
+Every request, to the pages and to `/mcp`, must name the server in `Host`
+as `127.0.0.1:<port>` or `localhost:<port>` (421 otherwise), and one whose
+`Origin` is not the server's own is refused (403). A body whose
+`Content-Length` exceeds 16 MiB is refused with 413 before it is read. Writes over MCP name `KAJERO_MCP_ACTOR` and are signed with
 `KAJERO_MCP_KEY`; the pages keep writing as `KAJERO_ACTOR`. The endpoint
 answers each JSON-RPC message with JSON, or, when the request sent log
 messages and its `Accept` header lists `text/event-stream`, with one event
@@ -241,7 +248,12 @@ notes/pages/<hash>.edn
 
 Each file holds one record as EDN, with its signature beside it in a `.sig`
 file, so a flat-file notebook can be read, diffed and grepped without kajero.
-Both stores create files and rows once and never change them. Two writers
+Both stores create files and rows once and never change them. kajero writes
+each file owner-only (`rw-------`), whole and forced to disk: a record is
+staged beside its name and hard-linked into place, a signature renamed into
+place, so a flat-file notebook needs a file system with hard links and
+atomic renames, and one without them is refused rather than written in
+place. Two writers
 landing a revision with the same number are told apart by the store itself,
 and the second is refused.
 

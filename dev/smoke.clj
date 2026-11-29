@@ -224,6 +224,8 @@
                 (swap! procs conj proc)
                 proc))]
     (spit actors (str (:actor human) " " (:public human) "\n" (:actor agent) " " (:public agent) "\n"))
+    ;; serve refuses a token file its group or others can read
+    (fs/create-file token-file {:posix-file-permissions "rw-------"})
     (spit token-file token)
     ;; serve, with the pages and MCP on /mcp
     (let [server (run {:env (assoc env "KAJERO_PORT" (str port) "KAJERO_MCP_TOKEN_FILE" token-file

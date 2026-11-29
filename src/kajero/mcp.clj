@@ -354,22 +354,17 @@
 
 ;; ------------------------------------------------------------ over HTTP
 
-(defn- own-origin?
-  "Whether `origin` is the origin of this server on `port`."
-  [port origin]
-  (contains? #{(str "http://127.0.0.1:" port) (str "http://localhost:" port)} origin))
-
 (defn guard
   "The guard of /mcp: anything on this machine can reach 127.0.0.1, so a
    request needs the bearer `token` (401), and one carrying an Origin
-   other than this server's own is refused (403), which keeps a web page
-   from driving it through DNS rebinding."
+   other than this server's own on `port` is refused (403), which keeps a
+   web page from driving it through DNS rebinding. The Host is the page
+   server's to check (kajero.web/request-guard)."
   [token port]
-  (fn [{:keys [headers] :as request}]
-    (let [origin (get headers "origin")]
-      (if (and origin (not (own-origin? port origin)))
-        (:origin loopback/refusals)
-        (loopback/bearer-refusal token request)))))
+  (let [cfg (loopback/config {:host "127.0.0.1" :port port})]
+    (fn [request]
+      (or (loopback/origin-refusal cfg request)
+          (loopback/bearer-refusal token request)))))
 
 (defn whole-responder
   "A briko.mcp.http/Responder that answers in one piece, delivered to the

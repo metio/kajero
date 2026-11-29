@@ -99,3 +99,10 @@
   (is (java.util.Arrays/equals ^bytes (record/legacy-bytes namespaced)
                                ^bytes (record/legacy-bytes namespaced (record/->bytes namespaced))))
   (is (nil? (record/legacy-bytes (dissoc namespaced :data) (record/->bytes (dissoc namespaced :data))))))
+
+(deftest records-print-hidden-code-points-and-ratios-as-they-were-signed
+  (let [rec (assoc namespaced :body "a‍b" :data {:share 1/3})
+        text (String. (record/->bytes rec) "UTF-8")]
+    (is (str/includes? text "a‍b") "a zero-width joiner stays raw, as the record was hashed and signed")
+    (is (str/includes? text ":share 1/3") "a ratio briko.edn read prints")
+    (is (= rec (edn/read-string text)))))

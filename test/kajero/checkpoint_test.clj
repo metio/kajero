@@ -10,7 +10,6 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
-            [clojure.java.shell :as sh]
             [kajero.checkpoint :as checkpoint]
             [kajero.cli]
             [kajero.core :as k]
@@ -46,6 +45,7 @@
     [calls (fn [& args] (swap! calls inc) (apply verify/check-signature args))]))
 
 (defn- open
+  "The notebook of the setup `env`, with `opts` over its options."
   [{:keys [dir actors cfg]} & [opts]]
   (k/notebook (merge {:dir dir :actors actors :checkpoint cfg} opts)))
 
@@ -58,7 +58,9 @@
            (k/observe! nb entry {:outcome "held" :revision revision :evidence ["checked"] :actor "claude" :key key})
            entry))))
 
-(defn- records [{:keys [dir]}]
+(defn- records
+  "Every record of the flat-file store of the setup, as [kind record]."
+  [{:keys [dir]}]
   (:records (store/changes (store/files dir) nil)))
 
 (defn- verdicts
@@ -71,17 +73,25 @@
   [{:keys [actors] :as env}]
   (verdicts (verify/verifier actors) (records env)))
 
-(defn- checkpoint-files [{:keys [cfg]}]
+(defn- checkpoint-files
+  "The checkpoint files of the setup, oldest first."
+  [{:keys [cfg]}]
   (->> (.listFiles (io/file (:dir cfg)))
        (filter #(str/ends-with? (.getName ^File %) ".checkpoint"))
        (sort-by #(.getName ^File %))))
 
-(defn- latest-file ^File [env] (last (checkpoint-files env)))
+(defn- latest-file
+  "The newest checkpoint file of the setup."
+  ^File [env] (last (checkpoint-files env)))
 
-(defn- revision-file ^File [{:keys [dir]} entry]
+(defn- revision-file
+  "The file of the first revision of `entry`."
+  ^File [{:keys [dir]} entry]
   (io/file dir "entries" entry "revisions" "00000001.edn"))
 
-(defn- observation-file ^File [{:keys [dir]} entry]
+(defn- observation-file
+  "The file of an observation of `entry`."
+  ^File [{:keys [dir]} entry]
   (first (filter #(str/ends-with? (.getName ^File %) ".edn")
                  (.listFiles (io/file dir "entries" entry "observations")))))
 
@@ -384,12 +394,10 @@
 
 (deftest a-key-that-is-not-ed25519-is-refused
   (when-let [env (setup)]
-    (let [d (temp/temp-dir)
-          k (str d "/ecdsa")]
-      (when (zero? (:exit (sh/sh "ssh-keygen" "-q" "-t" "ecdsa" "-N" "" "-f" k)))
-        (let [status (k/checkpoint-status (open (assoc env :cfg (assoc (:cfg env) :key k :pubkey nil))))]
-          (is (false? (:enabled? status)))
-          (is (some #(str/includes? % "not an ed25519 key") (:warnings status))))))))
+    (let [k (:key-file (sign/generate-key! (temp/temp-dir) {:type :ecdsa}))
+          status (k/checkpoint-status (open (assoc env :cfg (assoc (:cfg env) :key k :pubkey nil))))]
+      (is (false? (:enabled? status)))
+      (is (some #(str/includes? % "not an ed25519 key") (:warnings status))))))
 
 ;; ---------------------------------------------------------- the history
 

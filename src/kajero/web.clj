@@ -670,69 +670,85 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                                        (when-let [c (:current (ex-data e))]
                                          (str " - someone revised it meanwhile; the current revision is " c)))))))
 
-(defn- own-origins
-  "The origins of this server on port."
-  [port]
-  #{(str "http://127.0.0.1:" port) (str "http://localhost:" port)})
-
-(defn request-guard
-  "A refusal for a request this server must not answer, else nil.
-
-   The server listens on 127.0.0.1, but a web page can still reach it by
-   making its own host name resolve to 127.0.0.1 (DNS rebinding); the
-   browser then treats the server as that page's origin and sends the page's
-   host name. So every request must name this server as its Host, and a
-   POST to the pages must carry this server's own Origin, which browsers
-   send with every form. A process of the same local user is not stopped by
-   this: it can read the signing key itself."
-  [port {:keys [host method path origin too-large? form]}]
-  (cond
-    too-large?
-    {:status 413 :headers {"Content-Type" "text/plain; charset=utf-8"} :body "the request body is too large"}
-
-    (= ::malformed form)
-    {:status 400 :headers {"Content-Type" "text/plain; charset=utf-8"} :body "the form body is not URL-encoded"}
-
-    (not (contains? #{(str "127.0.0.1:" port) (str "localhost:" port)} host))
-    {:status 421 :headers {"Content-Type" "text/plain; charset=utf-8"} :body "this server answers only to its own address"}
-
-    (and (= "POST" method) (not= "/mcp" path) (not (contains? (own-origins port) origin)))
-    {:status 403 :headers {"Content-Type" "text/plain; charset=utf-8"} :body "a form must come from this server's own pages"}))
-
 (def ^:private max-body
   "The largest request body read, in bytes; a larger one is refused before
    it is parsed. A body on /mcp is one JSON-RPC message, so the bound is
    the longest message kajero.mcp reads."
   mcp/max-message-bytes)
 
+(defn guard-config
+  "The briko.loopback configuration of this server on 127.0.0.1:`port`,
+   bounding a request body by `max-bytes`."
+  ([port] (guard-config port max-body))
+  ([port max-bytes]
+   (loopback/config {:host "127.0.0.1" :port port :max-body-bytes max-bytes})))
+
+(defn request-guard
+  "A refusal for a request this server must not answer, decided before its
+   body is read, else nil. `cfg` comes from `guard-config`.
+
+   The server listens on 127.0.0.1, but a web page can still reach it by
+   making its own host name resolve to 127.0.0.1 (DNS rebinding); the
+   browser then treats the server as that page's origin and sends the page's
+   host name. So every request must name this server as its Host (421), a
+   request carrying a foreign Origin is refused (403), and so is one whose
+   Content-Length exceeds the bound (413). A POST to the pages must also
+   carry this server's own Origin, which browsers send with every form. A
+   process of the same local user is not stopped by this: it can read the
+   signing key itself."
+  [cfg {:keys [method path] :as request}]
+  (or (loopback/guard cfg request)
+      (when (and (= "POST" method) (not= "/mcp" path))
+        (loopback/origin-refusal cfg request {:required? true}))))
+
+(def ^:private malformed-form
+  "The refusal of a form body that is not URL-encoded, which no browser sends."
+  {:status 400 :headers {"Content-Type" "text/plain; charset=utf-8"} :body "the form body is not URL-encoded"})
+
+(defn with-body
+  "`request` with its body read from the stream `in`, at most `max-bytes`
+   of it: the bytes as :raw, which /mcp reads so that a body that is not
+   UTF-8 is refused rather than read with replacement characters, the text
+   as :body, and the fields of a page's form as :form. nil when the body is
+   longer than `max-bytes`."
+  [request in max-bytes]
+  (when-let [raw (loopback/read-body in max-bytes)]
+    (let [body (String. ^bytes raw StandardCharsets/UTF_8)]
+      (assoc request
+             :raw raw
+             :body body
+             ;; Only the pages take form posts; /mcp carries JSON, in which
+             ;; a percent sign is just a character.
+             :form (when (not= "/mcp" (:path request)) (form-params body))))))
+
+(defn handle
+  "The response to `request`, whose body is the stream `in`, or nil for
+   404. `request-guard` under `cfg` decides first, without reading the
+   body; a POST's body is then read within `max-bytes` (413 beyond it),
+   and a form that is not URL-encoded is refused (400). Everything else
+   goes to `route`, a function of the request with its body."
+  [cfg max-bytes route {:keys [method] :as request} in]
+  (or (request-guard cfg request)
+      (if (= "POST" method)
+        (if-let [request (with-body request in max-bytes)]
+          (if (= ::malformed (:form request)) malformed-form (route request))
+          (:too-large loopback/refusals))
+        (route request))))
+
 (defn- exchange->request
-  "The request of `ex` as the handlers read it."
+  "The request of `ex` as the handlers read it, without its body."
   [^HttpExchange ex]
-  (let [method (.getRequestMethod ex)
-        uri (.getRequestURI ex)
-        headers (.getRequestHeaders ex)
-        raw (when (= "POST" method) (.readNBytes (.getRequestBody ex) (inc max-body)))
-        too-large? (and raw (> (alength ^bytes raw) max-body))
-        body (when (and raw (not too-large?)) (String. ^bytes raw StandardCharsets/UTF_8))]
-    {:method method
+  (let [uri (.getRequestURI ex)
+        headers (.getRequestHeaders ex)]
+    {:method (.getRequestMethod ex)
      :path (.getRawPath uri)
      :query (.getRawQuery uri)
-     :origin (.getFirst headers "Origin")
-     :host (.getFirst headers "Host")
      ;; every header by its lower-cased name, one value as a string and
-     ;; several as a vector, as briko.mcp.http takes them, so a modern
-     ;; MCP header sent twice is refused
+     ;; several as a vector, as briko.loopback and briko.mcp.http take
+     ;; them, so a header sent twice is refused
      :headers (into {} (for [[h vs] headers]
                          [(str/lower-case h) (if (= 1 (count vs)) (first vs) (vec vs))]))
-     :cross-site? (= "cross-site" (.getFirst headers "Sec-Fetch-Site"))
-     :too-large? too-large?
-     ;; /mcp reads the bytes, so a body that is not UTF-8 is refused
-     ;; rather than read with replacement characters
-     :raw (when-not too-large? raw)
-     :body body
-     ;; Only the pages take form posts; /mcp carries JSON, in which a
-     ;; percent sign is just a character.
-     :form (when (not= "/mcp" (.getRawPath uri)) (some-> body form-params))}))
+     :cross-site? (= "cross-site" (.getFirst headers "Sec-Fetch-Site"))}))
 
 (defn- send!
   "Sends the response map to `ex`."
@@ -779,14 +795,15 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
     (.printStackTrace t (java.io.PrintWriter. trace))
     (log! "internal error on" (.getRequestMethod ex) (.getRawPath (.getRequestURI ex)) "\n" (str trace))))
 
-(defn mcp-token
-  "The bearer token in the text of a token file. A short one is refused: the
-   token is all that stands between a local process and the MCP writer."
-  [text]
-  (try (loopback/token (str text))
-       (catch clojure.lang.ExceptionInfo _
-         (throw (ex-info (str "KAJERO_MCP_TOKEN_FILE must hold an RFC 6750 bearer token"
-                              " (letters, digits and -._~+/) of at least 32 characters") {})))))
+(defn mcp-config
+  "What /mcp serves with, from the environment `env` (a function of a
+   variable's name): the bearer token in the file KAJERO_MCP_TOKEN_FILE
+   names, read by briko.loopback/read-token-file, which refuses a file its
+   group or others can reach and a token shorter than 32 characters, and
+   the writer KAJERO_MCP_ACTOR and KAJERO_MCP_KEY name."
+  [env]
+  {:token (loopback/read-token-file (env "KAJERO_MCP_TOKEN_FILE"))
+   :writer {:actor (env "KAJERO_MCP_ACTOR") :key (env "KAJERO_MCP_KEY")}})
 
 (defn start!
   "Starts the server on 127.0.0.1:`port`; returns it, for `.stop`. With
@@ -795,6 +812,13 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
   ^HttpServer [nb writer port & [mcp pages?]]
   (let [token (.formatHex (HexFormat/of) (let [b (byte-array 24)] (.nextBytes (SecureRandom.) b) b))
         mcp-endpoint (when mcp (mcp/http-endpoint nb (assoc mcp :port port)))
+        cfg (guard-config port)
+        route (fn [request]
+                (cond
+                  (= "/mcp" (:path request)) (when mcp-endpoint
+                                               (mcp-endpoint (assoc request :body (:raw request))))
+                  (false? pages?) nil
+                  :else (respond nb writer token request)))
         server (HttpServer/create (InetSocketAddress. "127.0.0.1" (int port)) 0)]
     ;; One virtual thread per request, so a slow request - a full search,
     ;; a page citing many tik tickets - never holds up the others. The
@@ -805,13 +829,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                       (handle [_ ex]
                         (let [started (System/nanoTime)
                               status (try
-                                       (let [response (or (let [request (exchange->request ex)]
-                                                            (or (request-guard port request)
-                                                                (cond
-                                                                  (= "/mcp" (:path request)) (when mcp-endpoint
-                                                                                               (mcp-endpoint (assoc request :body (:raw request))))
-                                                                  (false? pages?) nil
-                                                                  :else (respond nb writer token request))))
+                                       (let [response (or (handle cfg max-body route (exchange->request ex) (.getRequestBody ex))
                                                           {:status 404 :body (layout {:title "Not found"} [:h1 "Not found"]
                                                                                      [:p.empty "No such page or entry."])})]
                                          (send! ex response)
@@ -844,9 +862,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                               :warm-up :background))
         token-file (env "KAJERO_MCP_TOKEN_FILE")
         offered (surfaces (env "KAJERO_SURFACES") (some? token-file))
-        mcp (when (offered "mcp")
-              {:token (mcp-token (slurp token-file))
-               :writer {:actor (env "KAJERO_MCP_ACTOR") :key (env "KAJERO_MCP_KEY")}})]
+        mcp (when (offered "mcp") (mcp-config env))]
     ;; A staged skill MCP cannot serve is a broken build: fail the start
     ;; instead of the first request.
     (when mcp @skills/served)
