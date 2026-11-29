@@ -11,11 +11,15 @@
             [briko.mcp.stdio :as stdio]
             [briko.mcp.stdio.fake :as stdio-fake]
             [cheshire.core :as json]
+            [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is use-fixtures]]
             [kajero.core :as k]
             [kajero.mcp :as mcp]
-            [kajero.test-temp :as temp]))
+            [kajero.skill-files :as files]
+            [kajero.skills :as skills]
+            [kajero.test-temp :as temp])
+  (:import (java.net URLClassLoader)))
 
 (use-fixtures :each temp/each)
 
@@ -70,3 +74,34 @@
       (is (not= ::timeout at-return) "serve-stdio returned once the answer was written")
       (is (= #{0 1} (set (keep answer-id (when (sequential? at-return) at-return))))
           "both answers were written when serve-stdio returned"))))
+
+(defn- staged-catalog
+  "The catalog a build stages, read through a class loader as the jar is."
+  []
+  (let [classes (temp/temp-dir)]
+    (files/stage! "skills" classes)
+    (skills/from-classpath (URLClassLoader. (into-array java.net.URL [(.toURL (.toURI (io/file classes)))]) nil))))
+
+(defn- slow-skills-list
+  "What serve-stdio, run with the options `-main` passes and `extra` over
+   them, writes for an initialize and a skills/list whose manifest
+   signing takes 1.5 s, when the input ends right after both requests."
+  [extra]
+  (let [nb (k/notebook {:path (str (temp/temp-dir) "/notes.db")})
+        real (mcp/manifest-signer writer)
+        opts (merge (mcp/options nb writer)
+                    {:catalog (staged-catalog)
+                     :sign (fn [entry] (Thread/sleep 1500) (real entry))}
+                    extra)
+        port (stdio-fake/port (input [(first requests) {:jsonrpc "2.0" :id 101 :method "skills/list" :params {}}]))]
+    (mcp/serve-stdio (assoc opts :port port))
+    (set (keep answer-id (stdio-fake/written port)))))
+
+(deftest a-request-running-past-a-second-after-the-input-ended-is-still-answered
+  (is (= #{0 101} (slow-skills-list nil))
+      "serve waits for running requests up to the in-flight registry's deadline"))
+
+(deftest a-shutdown-of-one-second-drops-the-slow-answer
+  ;; the positive control of the test above: briko's default of 1000 ms
+  ;; cancels the skills/list still signing when the input ended
+  (is (= #{0} (slow-skills-list {:shutdown-ms 1000}))))

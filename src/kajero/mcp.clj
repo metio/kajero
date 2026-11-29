@@ -343,14 +343,19 @@
    ends (see briko.mcp.stdio/serve): requests run side by side, and the
    connection is one session, so its searches and reads count together.
    With :inflight it returns once the answer of every request it started
-   is written, or once those still running a second after the input
-   ended are cancelled, so `-main` closes the notebook only after the
-   last answer went out.
+   is written, so `-main` closes the notebook only after the last answer
+   went out. A request still running when the input ends keeps running
+   for up to :shutdown-ms, by default the in-flight registry's own
+   deadline, so a client that closes stdin after its last request gets
+   every answer a request within that deadline produces; one still
+   running then is cancelled and answered nothing.
    `opts` as `options` returns them, plus :port, the stdio port (the
-   process's stdin and stdout unless given)."
-  [{:keys [inflight sessions port] :as opts}]
-  (stdio/serve (server opts) (cond-> {:max-message-bytes max-message-bytes :inflight inflight :sessions sessions}
-                               port (assoc :port port))))
+   process's stdin and stdout unless given), and :shutdown-ms."
+  [{:keys [inflight sessions port shutdown-ms] :as opts}]
+  (stdio/serve (server opts)
+               (cond-> {:max-message-bytes max-message-bytes :inflight inflight :sessions sessions}
+                 port (assoc :port port)
+                 (or shutdown-ms inflight) (assoc :shutdown-ms (or shutdown-ms (:deadline-ms inflight))))))
 
 ;; ------------------------------------------------------------ over HTTP
 
