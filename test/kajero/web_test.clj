@@ -56,6 +56,51 @@
     (is (not (str/includes? body "<img src=x")))
     (is (not (str/includes? body "href=\"javascript:")))))
 
+(defn- html
+  "The HTML the pages render for the Markdown s."
+  [s]
+  (str (web/markdown s)))
+
+(defn- inputs
+  "Every <input> tag in the HTML h."
+  [h]
+  (re-seq #"<input[^>]*>" h))
+
+(def ^:private unchecked "<input type=\"checkbox\" disabled=\"\">")
+(def ^:private checked "<input type=\"checkbox\" disabled=\"\" checked=\"\">")
+
+(deftest task-list-items-render-as-disabled-checkboxes
+  (testing "an open item"
+    (is (= [unchecked] (inputs (html "- [ ] drain the node")))))
+  (testing "a done item, in either case"
+    (is (= [checked] (inputs (html "- [x] drain the node"))))
+    (is (= [checked] (inputs (html "- [X] drain the node")))))
+  (testing "a nested list keeps each item's state"
+    (let [h (html "- [ ] upgrade\n  - [x] drain\n  - [ ] uncordon")]
+      (is (= [unchecked checked unchecked] (inputs h)))
+      (is (str/includes? h (str "<li>" unchecked " upgrade\n<ul>")) "the sublist sits inside its item")))
+  (testing "brackets elsewhere stay text"
+    (let [h (html "- drain [ ] the node\n\n[ ] not a list\n\n- [x]")]
+      (is (empty? (inputs h)))
+      (is (str/includes? h "<li>drain [ ] the node</li>"))
+      (is (str/includes? h "<p>[ ] not a list</p>")))))
+
+(deftest task-list-items-can-not-inject-markup
+  (let [h (html (str "- [ ] <img src=x onerror=alert(1)> [y](javascript:alert(1))\n"
+                     "- [x] \" onclick=\"alert(1)\n"
+                     "- [ ] <input type=checkbox checked>"))]
+    (is (= [unchecked checked unchecked] (inputs h)) "the only inputs are the disabled checkboxes")
+    (is (not (str/includes? h "<img src=x")))
+    (is (not (str/includes? h "href=\"javascript:")))
+    (is (str/includes? h "&quot; onclick=&quot;alert(1)"))
+    (is (str/includes? h "&lt;input type=checkbox checked&gt;"))))
+
+(deftest an-entry-page-renders-its-task-list
+  (let [nb (notebook)
+        {:keys [entry]} (k/write! nb {:title "Drain runbook" :body "- [x] cordon\n- [ ] drain"
+                                      :labels {"kind" "howto"} :actor "claude"})]
+    (is (= [checked unchecked] (filter #(str/includes? % "checkbox") (inputs (:body (get-page nb (str "/e/" entry)))))))))
+
 (deftest forms-write-as-the-local-human
   (let [nb (notebook)
         {:keys [status headers]} (post nb "/new" {"token" "t0ken" "title" "Velero runs at 02:00"

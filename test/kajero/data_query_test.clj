@@ -1,7 +1,9 @@
 ;; SPDX-FileCopyrightText: The kajero Authors
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 (ns kajero.data-query-test
-  (:require [clojure.test :refer [deftest is testing use-fixtures]]
+  (:require [clojure.edn :as edn]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [kajero.core :as k]
             [kajero.mcp :as mcp]
             [kajero.select :as select]
@@ -189,3 +191,29 @@
     (is (= :select/bad-term (refusal #(k/search nb "data:hosts..domain=x"))))
     (is (= :select/bad-term (refusal #(k/search nb "data:.domain"))))
     (is (= :select/bad-term (refusal #(k/search nb "data:hosts."))))))
+
+(defn- skill-checklist
+  "The example checklist and its schema, read from the Checklists section of
+   the kajero skill in the order the section shows them."
+  []
+  (let [skill (slurp "skills/kajero/SKILL.md")
+        section (second (re-find #"(?s)\n## Checklists\n(.*?)\n## " skill))
+        [example schema] (map (comp edn/read-string second)
+                              (re-seq #"(?s)```clojure\n(.*?)```" section))]
+    {:example example :schema schema}))
+
+(deftest the-skills-checklist-schema-finds-the-open-steps
+  (let [nb (notebook)
+        {:keys [example schema]} (skill-checklist)
+        {schema-id :entry} (k/write! nb {:title "Checklist" :labels {"kind" "schema"} :data schema :actor "claude"})
+        {:keys [entry]} (k/write! nb {:title "Drain w-1" :labels {"kind" "howto" "schema" schema-id}
+                                      :data example :actor "claude"})]
+    (is (some false? (map :done (:items example))) "the example has an open step")
+    (is (= [{:entry entry :rows (filterv (complement :done) (:items example))}]
+           (map #(select-keys % [:entry :rows]) (k/search nb "data:items.done=false"))))
+    (is (empty? (k/search nb "data:items.step=nothing data:items.done=false")))
+    (testing "a step without :done does not fit"
+      (is (= :kajero/bad-data
+             (refusal #(k/write! nb {:title "x" :labels {"kind" "howto" "schema" schema-id}
+                                     :data {:items [{:step "drain"}]} :actor "claude"})))))
+    (is (str/includes? (slurp "skills/kajero/SKILL.md") "data:items.done=false"))))
