@@ -1,7 +1,8 @@
 ;; SPDX-FileCopyrightText: The kajero Authors
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 (ns kajero.tik-test
-  (:require [clojure.test :refer [deftest is testing use-fixtures]]
+  (:require [briko.clock.fake :as fake]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [kajero.core :as k]
             [kajero.tik :as tik]
             [kajero.test-temp :as temp]))
@@ -59,21 +60,21 @@
 
 (deftest a-ticket-shown-is-asked-again-only-after-its-ttl
   (let [calls (atom 0)
-        now (atom 0)
-        lookup (tik/cached (counting-store (atom {known {:ticket known}}) calls) {:ttl-ms 60000 :clock #(deref now)})]
+        now (fake/clock)
+        lookup (tik/cached (counting-store (atom {known {:ticket known}}) calls) {:ttl-ms 60000 :clock now})]
     (dotimes [_ 5] (is (= {:ticket known} (tik/for-display lookup known))))
     (is (= 1 @calls) "one tik status for five pages")
-    (reset! now 59999)
+    (fake/advance! now 59999)
     (tik/for-display lookup known)
     (is (= 1 @calls))
-    (reset! now 60000)
+    (fake/advance! now 1)
     (tik/for-display lookup known)
     (is (= 2 @calls) "the answer expired")))
 
 (deftest a-missing-ticket-is-remembered-for-display-but-never-for-a-write
   (let [calls (atom 0)
         tickets (atom {})
-        lookup (tik/cached (counting-store tickets calls) {:clock (constantly 0)})]
+        lookup (tik/cached (counting-store tickets calls) {:clock (fake/clock)})]
     (is (nil? (tik/for-display lookup known)))
     (is (nil? (tik/for-display lookup known)))
     (is (= 1 @calls) "the page shows the ticket as missing from memory")
@@ -85,7 +86,7 @@
 
 (deftest a-write-citing-a-ticket-made-after-a-page-showed-it-missing-is-accepted
   (let [tickets (atom {})
-        nb (notebook {:tik-status (tik/cached (counting-store tickets (atom 0)) {:clock (constantly 0)})})
+        nb (notebook {:tik-status (tik/cached (counting-store tickets (atom 0)) {:clock (fake/clock)})})
         {e :entry} (k/write! nb entry)]
     (is (= :kajero/no-ticket (refusal #(k/observe! nb e {:outcome "held" :evidence [(str "tik:" known)] :actor "seb"}))))
     (swap! tickets assoc known {:ticket known :title "new"})
@@ -94,7 +95,7 @@
 
 (deftest the-ticket-cache-is-bounded
   (let [calls (atom 0)
-        lookup (tik/cached (fn [id] (swap! calls inc) {:ticket id}) {:bound 2 :clock (constantly 0)})]
+        lookup (tik/cached (fn [id] (swap! calls inc) {:ticket id}) {:bound 2 :clock (fake/clock)})]
     (doseq [id ["a" "b" "c"]] (tik/for-display lookup id))
     (is (= 3 @calls))
     (tik/for-display lookup "c")

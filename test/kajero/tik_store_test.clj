@@ -4,7 +4,8 @@
   "kajero.tik/store-lookup against tik stores built in the test with tik's
    own CLI, run in process: one file-backed, one SQLite-backed. No test
    here reads a store outside its temp directory or talks to a server."
-  (:require [clojure.edn :as edn]
+  (:require [briko.clock.fake :as fake]
+            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.java.shell :as sh]
             [clojure.string :as str]
@@ -170,19 +171,19 @@
 (deftest verdicts-are-reused-only-for-the-same-events
   (with-store :file (fn [{:keys [root key done]}]
                       (let [calls (atom 0)
-                            now (atom 0)
+                            now (fake/clock)
                             verify api/verify-ticket]
       ;; the original is called with its options, so its two-argument arity
       ;; does not come back through the redefined var
                         (with-redefs [api/verify-ticket (fn [store ref & [opts]] (swap! calls inc) (verify store ref (or opts {})))]
-                          (let [lookup (tik/store-lookup root {:clock #(deref now) :verify-ttl 1000})]
+                          (let [lookup (tik/store-lookup root {:clock now :verify-ttl 1000})]
                             (tik/for-display lookup done)
                             (tik/for-display lookup done)
                             (is (= 1 @calls) "the same events, the same trust files: verified once")
                             (apply tik! root "set" done "note=more" (signed key))
                             (is (= ["done"] (:current (tik/for-display lookup done))))
                             (is (= 2 @calls) "a new event is verified again")
-                            (reset! now 1000)
+                            (fake/advance! now 1000)
                             (tik/for-display lookup done)
                             (is (= 3 @calls) "the verdict expired")))))))
 
@@ -200,7 +201,7 @@
 (deftest a-store-unavailable-is-never-taken-from-memory-for-a-write
   (with-store :file (fn [{:keys [root done]}]
                       (let [missing (str root "-later")
-                            lookup (tik/cached (tik/store-lookup missing) {:clock (constantly 0)})]
+                            lookup (tik/cached (tik/store-lookup missing) {:clock (fake/clock)})]
                         (is (= [tik/unavailable] (:problems (tik/for-display lookup done))))
                         (is (= :kajero/tik-unavailable
                                (try (tik/for-write lookup done) nil

@@ -112,8 +112,8 @@
    Verification verdicts are remembered per ticket, keyed by the ids of its
    events and the digests of the trust files, for `verify-ttl-ms` at most,
    because tik.api/verify-ticket reads every ticket of the store to find
-   the identity registry. `clock` answers monotonic milliseconds (see
-   briko.lru/cache), for tests.
+   the identity registry. `clock` is the briko.clock Clock the verdicts
+   expire on (see briko.lru/cache), for tests.
 
    There is no timeout: a lookup runs no process, and every read is bounded
    by tik.api's limits (1 MiB per event, 20000 events, 64 MiB per ticket,
@@ -194,8 +194,8 @@
    remembered as missing, or a store remembered as unreadable, is asked
    again, so a ticket made a moment ago is never refused from memory. A
    ticket a write found is remembered for writes without expiry: a tik
-   store only grows. `clock` answers monotonic milliseconds (see
-   briko.lru/cache), for tests."
+   store only grows. `clock` is the briko.clock Clock the answers expire
+   on (see briko.lru/cache), for tests."
   [inner & [{:keys [ttl-ms bound clock] :or {ttl-ms display-ttl-ms bound cache-bound}}]]
   (let [c (lru/cache bound (cond-> {:ttl-ms ttl-ms} clock (assoc :clock clock)))
         written (lru/cache bound)
