@@ -429,10 +429,9 @@
 (deftest mcp-over-http-mints-the-session-it-counts-for
   (let [nb (sqlite)
         a (write! nb "CoreDNS caches answers")
-        ;; k/*now* is bound on this thread, and a request under the
-        ;; in-flight registry runs on a thread of its own, so the
-        ;; requests here run without one, on the calling thread
-        handler (tm/endpoint nb {:actor "claude"} {:inflight nil})
+        ;; k/*now* is bound on this thread; a request under the
+        ;; in-flight registry runs on a thread of its own and carries it
+        handler (tm/endpoint nb {:actor "claude"})
         call (fn [body & [sid]] (tm/post handler body (when sid {"mcp-session-id" sid})))]
     (binding [k/*now* t0]
       (let [init (call "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}")
