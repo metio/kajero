@@ -16,7 +16,8 @@
                      the pinned checkpoint key and where checkpoints live -
                      see kajero.checkpoint/settings; the command line reads
                      checkpoints and never signs one"
-  (:require [briko.json :as bj]
+  (:require [briko.cli :as cli]
+            [briko.json :as bj]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [kajero.checkpoint :as checkpoint]
@@ -26,58 +27,138 @@
             [kajero.skills :as skills])
   (:gen-class))
 
+(def ^:private option-specs
+  "Every option a command takes, as briko.cli options. A value of - for
+   --body, --data and the other single-valued text options is read from
+   stdin after parsing (`one`), so briko.cli sees it as an ordinary value."
+  {:body {:name :body :ref "B"}
+   :data {:name :data :ref "EDN"}
+   :label {:name :label :ref "K=V" :repeat? true}
+   :evidence {:name :evidence :ref "E" :repeat? true}
+   :base {:name :base :ref "REV"}
+   :title {:name :title :ref "T"}
+   :revision {:name :revision :ref "REV"}
+   :selector {:name :selector :ref "S"}
+   :reason {:name :reason :ref "R"}
+   ;; both land in a selector term, so they are held to its value
+   ;; grammar here: a day and a positive count, never selector text
+   :since {:name :since :ref "DAY" :coerce #(re-matches #"[0-9]{4}-[0-9]{2}-[0-9]{2}" %)}
+   :min {:name :min :ref "N" :coerce #(when (re-matches #"[1-9][0-9]{0,8}" %) (parse-long %))}
+   :root {:name :root :ref "DIR"}})
+
+(def ^:private commands
+  "The commands of the command line, in the order the usage lists them.
+   :path is the words that name the command, :args its positionals as the
+   usage shows them and :max-args how many it takes (nil: any number),
+   :options the keys of `option-specs` it reads. Parsing and the usage
+   text both come from this table, so neither can name an option the
+   other does not know."
+  [{:path ["search"] :args "[SELECTOR]" :max-args nil :options [] :desc "entries the selector picks"}
+   {:path ["get"] :args "ID" :max-args 1 :options [] :desc "one entry with its standing"}
+   {:path ["history"] :args "ID" :max-args 1 :options [] :desc "every record of an entry"}
+   {:path ["labels"] :max-args 0 :options [] :desc "labels in use, with counts"}
+   {:path ["write"] :args "TITLE" :max-args 1 :options [:body :data :label :evidence]
+    :desc "a new entry; it needs at least one --label"}
+   {:path ["revise"] :args "ID" :max-args 1 :options [:base :title :body :data :label :evidence]
+    :desc "a new revision of an entry; --base names its current revision"}
+   {:path ["observe"] :args "ID held|failed|missed" :max-args 2 :options [:revision :selector :evidence]
+    :desc "held or failed needs --evidence; missed needs --selector, the search that did not find the entry"}
+   {:path ["observe-many"] :args "[FILE]" :max-args 1 :options []
+    :desc "several observations, an EDN list of {:entry :outcome :evidence [...]}; - or none reads stdin"}
+   {:path ["retire"] :args "ID" :max-args 1 :options [:base :reason :evidence] :desc "hide an entry from search"}
+   {:path ["restore"] :args "ID" :max-args 1 :options [:base :evidence] :desc "lift a retirement"}
+   {:path ["link"] :args "SOURCE supersedes|see-also|contradicts TARGET" :max-args 3 :options []
+    :desc "link two entries"}
+   {:path ["migrate"] :args "MIGRATION-ID [dry-run]" :max-args 2 :options []
+    :desc "move entries onto the migration's schema"}
+   {:path ["usage"] :max-args 0 :options [:since :min]
+    :desc "entries no search returned (since DAY, YYYY-MM-DD) and entries returned at least N times (default 3) that nobody opened"}
+   {:path ["checkpoint"] :max-args 0 :options []
+    :desc "the latest signed checkpoint: its root, age, the records it covers and those now missing"}
+   {:path ["skill" "manifest"] :max-args 0 :options []
+    :desc "the skill entries the MCP server serves, signed as KAJERO_ACTOR with KAJERO_KEY when both are set"}
+   {:path ["skill" "verify"] :args "[FILE]" :max-args 1 :options [:root]
+    :desc (str "check the manifest signature of every skill entry in FILE (JSON or EDN: an entry, a skills/list"
+               " or skills/get result or response; - or none reads stdin) against KAJERO_ACTORS, and with DIR,"
+               " a directory of skill directories, each file's bytes; exits 1 unless every entry verifies")}])
+
+(defn- synopsis
+  "The usage line of command: its words, positionals and options."
+  [{:keys [path args options]}]
+  (str/join " " (concat path
+                        (when args [args])
+                        (for [k options
+                              :let [{option-name :name :keys [ref repeat?]} (option-specs k)]]
+                          (str "[--" (name option-name) " " ref (when repeat? "...") "]")))))
+
+(def ^:private spec
+  "The briko.cli spec the usage text is rendered from. A command's :name
+   is its words joined by a dot, which only keeps the names unique; the
+   usage shows each command's synopsis."
+  {:usage "kajero <command> [args]"
+   :commands (mapv (fn [c] {:name (str/join "." (:path c)) :usage (synopsis c) :desc (:desc c)}) commands)
+   :notes (str "A value of - for --body, --data or another text option reads it from stdin; a value"
+               " that starts with - is written --name=-value. Data is EDN; an entry labelled kind=schema holds"
+               " a malli schema, and schema=ID checks data against one. An entry labelled kind=migration holds"
+               " {:from SCHEMA :to SCHEMA :steps [...]}.")})
+
 (def ^:private usage
-  "Usage: kajero <command> [args]
+  "The usage text of the command line."
+  (cli/help spec))
 
-  search [SELECTOR]                       entries the selector picks
-  get ID                                  one entry with its standing
-  history ID                              every record of an entry
-  labels                                  labels in use, with counts
-  write TITLE [--body B] [--data EDN] --label K=V... [--evidence E...]
-  revise ID --base REV [--title T] [--body B] [--data EDN] [--label K=V...] [--evidence E...]
-  observe ID held|failed [--revision REV] --evidence E...
-  observe ID missed --selector S [--evidence E...]   a search for S did not find the entry
-  observe-many FILE                       several observations, an EDN list of
-                                          {:entry :outcome :evidence [...]}; - reads stdin
-  retire ID --base REV --reason R [--evidence E...]   hide an entry from search
-  restore ID --base REV [--evidence E...]              lift a retirement
-  link SOURCE supersedes|see-also|contradicts TARGET
-  migrate MIGRATION-ID [dry-run]          move entries onto the migration's schema
-  usage [--since DAY] [--min N]           entries no search returned (since DAY,
-                                          YYYY-MM-DD) and entries returned at least
-                                          N times (default 3) that nobody opened
-  checkpoint                              the latest signed checkpoint: its root, age,
-                                          the records it covers and those now missing
-  skill manifest                          the skill entries the MCP server serves, signed
-                                          as KAJERO_ACTOR with KAJERO_KEY when both are set
-  skill verify [FILE] [--root DIR]        check the manifest signature of every skill entry
-                                          in FILE (JSON or EDN: an entry, a skills/list or
-                                          skills/get result or response; - or none reads
-                                          stdin) against KAJERO_ACTORS, and with DIR, a
-                                          directory of skill directories, each file's bytes;
-                                          exits 1 unless every entry verifies
+(defn- usage-refusal
+  "An ex-info that prints as message followed by the usage text."
+  [message]
+  (ex-info (str message "\n\n" usage) {:reason :kajero/usage}))
 
-  A body or data of - reads it from stdin. Data is EDN; an entry labelled
-  kind=schema holds a malli schema, and schema=ID checks data against one.
-  An entry labelled kind=migration holds {:from SCHEMA :to SCHEMA :steps [...]}.")
+(defn- unknown-word
+  "The refusal message for word, which names none of words: briko.cli's,
+   which names the nearest of words and never echoes a control character."
+  [word words]
+  (try (cli/parse [word] {:commands (mapv (fn [w] {:name w}) words)})
+       (str "unknown command " (pr-str word))
+       (catch clojure.lang.ExceptionInfo e (ex-message e))))
+
+(defn- command-of
+  "[command remaining-args] for args whose first words name a command of
+   `commands`, else a usage refusal that names the unknown word and the
+   commands nearest to it."
+  [args]
+  (loop [prefix [] [word & more :as rest-args] args]
+    (let [candidates (filter #(= prefix (take (count prefix) (:path %))) commands)]
+      (if-let [c (first (filter #(= prefix (:path %)) candidates))]
+        [c rest-args]
+        (let [words (distinct (keep #(get (:path %) (count prefix)) candidates))]
+          (if (and word (some #{word} words))
+            (recur (conj prefix word) more)
+            (throw (usage-refusal
+                    (if (nil? word)
+                      (str "kajero " (str/join " " prefix) (when (seq prefix) " ") "needs a command")
+                      (unknown-word word words))))))))))
+
+(defn- parse
+  "[command positional {option value}] read from args, the command's
+   options parsed by briko.cli: an unknown option, a repeated one other
+   than --label and --evidence, one without a value and more positionals
+   than the command takes are refused with the command's usage line."
+  [args]
+  (let [[command more] (command-of args)
+        refuse #(throw (ex-info (str % "\nusage: kajero " (synopsis command)) {:reason :kajero/usage}))
+        {pos :args flags :opts} (try (cli/parse (vec more) {:options (mapv option-specs (:options command))})
+                                     (catch clojure.lang.ExceptionInfo e (refuse (ex-message e))))]
+    (when (and (:max-args command) (< (:max-args command) (count pos)))
+      (refuse (str "kajero " (str/join " " (:path command)) " takes at most " (:max-args command)
+                   " argument" (when (not= 1 (:max-args command)) "s"))))
+    [command pos flags]))
 
 (defn- env
   "The environment variable k, or nil when it is unset or empty."
   [k] (not-empty (System/getenv k)))
 
-(defn- options
-  "Positional args and repeatable --flags, as [positional {flag [values]}]."
-  [args]
-  (loop [[a & more] args pos [] flags {}]
-    (cond
-      (nil? a) [pos flags]
-      (str/starts-with? a "--") (recur (rest more) pos (update flags (keyword (subs a 2)) (fnil conj []) (first more)))
-      :else (recur more (conj pos a) flags))))
-
 (defn- one
-  "The last value of the flag k, read from stdin when it is -."
+  "The value of the option k, read from stdin when it is -."
   [flags k]
-  (let [v (last (get flags k))]
+  (let [v (get flags k)]
     (if (= "-" v) (slurp *in*) v)))
 
 (defn- labels-of
@@ -127,92 +208,105 @@
   (skill-entries (try (bj/parse-string text listing-options)
                       (catch Exception _ (data/read-edn text)))))
 
-(defn- skill-command
-  "The result of a skill command, with :kajero/exit 1 in its metadata when
-   an entry does not verify. `getenv` reads the environment, and `served`
-   derefs to the skill catalog `manifest` lists, the build's unless given."
-  ([getenv args] (skill-command getenv skills/served args))
-  ([getenv served [sub & args]]
-   (let [[pos flags] (options args)]
-     (case sub
-       "manifest" (let [catalog (or @served (throw (ex-info "this build serves no skill" {:reason :kajero/no-skills})))]
-                    (skills/signed-entries catalog {:actor (getenv "KAJERO_ACTOR") :key (getenv "KAJERO_KEY")}))
-       "verify" (let [f (first pos)
-                      entries (read-entries (if (or (nil? f) (= "-" f)) (slurp *in*) (slurp f)))
-                      root (one flags :root)
-                      results (vec (for [entry entries
-                                         :let [v (skills/verify-entry (getenv "KAJERO_ACTORS") entry)
-                                               e (try (bj/parse-string (bj/write-string entry) listing-options)
-                                                      (catch Exception _ nil))
-                                               skill (some->> (:uri e) (re-find #"^skill://([^/]+)/") second)
-                                               differ (when (and root skill)
-                                                        (skills/verify-files e (fn [p]
-                                                                                 (let [file (io/file root skill p)]
-                                                                                   (when (.isFile file)
-                                                                                     (java.nio.file.Files/readAllBytes (.toPath file)))))))]]
-                                     (cond-> (assoc v :uri (:uri e))
-                                       root (assoc :files-differ (vec differ)))))]
-                  (with-meta results
-                    {:kajero/exit (if (and (seq results)
-                                           (every? #(and (:verified? %) (empty? (:files-differ %))) results))
-                                    0 1)}))
-       (throw (ex-info usage {:reason :kajero/usage}))))))
+(defn- run-skill
+  "The result of the parsed skill command, with :kajero/exit 1 in its
+   metadata when an entry does not verify. `getenv` reads the environment,
+   and `served` derefs to the skill catalog `manifest` lists."
+  [getenv served [command pos flags]]
+  (case (second (:path command))
+    "manifest" (let [catalog (or @served (throw (ex-info "this build serves no skill" {:reason :kajero/no-skills})))]
+                 (skills/signed-entries catalog {:actor (getenv "KAJERO_ACTOR") :key (getenv "KAJERO_KEY")}))
+    "verify" (let [f (first pos)
+                   entries (read-entries (if (or (nil? f) (= "-" f)) (slurp *in*) (slurp f)))
+                   root (one flags :root)
+                   results (vec (for [entry entries
+                                      :let [v (skills/verify-entry (getenv "KAJERO_ACTORS") entry)
+                                            e (try (bj/parse-string (bj/write-string entry) listing-options)
+                                                   (catch Exception _ nil))
+                                            skill (some->> (:uri e) (re-find #"^skill://([^/]+)/") second)
+                                            differ (when (and root skill)
+                                                     (skills/verify-files e (fn [p]
+                                                                              (let [file (io/file root skill p)]
+                                                                                (when (.isFile file)
+                                                                                  (java.nio.file.Files/readAllBytes (.toPath file)))))))]]
+                                  (cond-> (assoc v :uri (:uri e))
+                                    root (assoc :files-differ (vec differ)))))]
+               (with-meta results
+                 {:kajero/exit (if (and (seq results)
+                                        (every? #(and (:verified? %) (empty? (:files-differ %))) results))
+                                 0 1)}))))
 
-(defn- run-command
-  "The result of the notebook command cmd with args on nb."
-  [nb [cmd & args]]
-  (let [[pos flags] (options args)]
-    (case cmd
-      "search" (k/search! nb nil (str/join " " pos))
-      "get" (k/open! nb nil (first pos))
-      "history" (k/history nb (first pos))
-      "labels" (k/labels nb)
-      "write" (k/write! nb (merge (writer) {:title (first pos) :body (one flags :body)
-                                            :labels (labels-of flags) :evidence (get flags :evidence)}
-                                  (data-of flags)))
-      "revise" (k/revise! nb (first pos) (merge (writer) {:base (one flags :base) :title (one flags :title)
-                                                          :body (one flags :body) :labels (labels-of flags)
-                                                          :evidence (get flags :evidence)}
-                                                (data-of flags)))
-      "observe" (k/observe! nb (first pos) (merge (writer) {:outcome (second pos) :revision (one flags :revision)
-                                                            :evidence (get flags :evidence)
-                                                            :selector (one flags :selector)}))
-      "observe-many" (let [f (first pos)
-                           items (data/read-edn (if (or (nil? f) (= "-" f)) (slurp *in*) (slurp f)))]
-                       (k/observe-many! nb (assoc (writer) :observations items)))
-      "retire" (k/retire! nb (first pos) (merge (writer) {:base (one flags :base) :reason (one flags :reason)
-                                                          :evidence (get flags :evidence)}))
-      "restore" (k/restore! nb (first pos) (merge (writer) {:base (one flags :base) :evidence (get flags :evidence)}))
-      "link" (let [[source type target] pos]
-               (k/link! nb (merge (writer) {:source source :type type :target target})))
-      "migrate" (k/migrate! nb (first pos) (assoc (writer) :dry-run? (= "dry-run" (second pos))))
-      "usage" (usage-report nb (one flags :since) (one flags :min))
-      "checkpoint" (k/checkpoint-status nb)
-      (throw (ex-info usage {:reason :kajero/usage})))))
+(defn skill-command
+  "The result of the skill command args (the words after `skill`), see
+   `run-skill`; the build's skill catalog unless `served` is given. `-main`
+   parses before it decides whether to open a notebook, so it calls
+   `run-skill` itself; this is the entry for callers holding raw args."
+  ([getenv args] (skill-command getenv skills/served args))
+  ([getenv served args] (run-skill getenv served (parse (cons "skill" args)))))
+
+(defn- run-notebook
+  "The result of the parsed notebook command on nb."
+  [nb [command pos flags]]
+  (case (first (:path command))
+    "search" (k/search! nb nil (str/join " " pos))
+    "get" (k/open! nb nil (first pos))
+    "history" (k/history nb (first pos))
+    "labels" (k/labels nb)
+    "write" (k/write! nb (merge (writer) {:title (first pos) :body (one flags :body)
+                                          :labels (labels-of flags) :evidence (get flags :evidence)}
+                                (data-of flags)))
+    "revise" (k/revise! nb (first pos) (merge (writer) {:base (one flags :base) :title (one flags :title)
+                                                        :body (one flags :body) :labels (labels-of flags)
+                                                        :evidence (get flags :evidence)}
+                                              (data-of flags)))
+    "observe" (k/observe! nb (first pos) (merge (writer) {:outcome (second pos) :revision (one flags :revision)
+                                                          :evidence (get flags :evidence)
+                                                          :selector (one flags :selector)}))
+    "observe-many" (let [f (first pos)
+                         items (data/read-edn (if (or (nil? f) (= "-" f)) (slurp *in*) (slurp f)))]
+                     (k/observe-many! nb (assoc (writer) :observations items)))
+    "retire" (k/retire! nb (first pos) (merge (writer) {:base (one flags :base) :reason (one flags :reason)
+                                                        :evidence (get flags :evidence)}))
+    "restore" (k/restore! nb (first pos) (merge (writer) {:base (one flags :base) :evidence (get flags :evidence)}))
+    "link" (let [[source type target] pos]
+             (k/link! nb (merge (writer) {:source source :type type :target target})))
+    "migrate" (k/migrate! nb (first pos) (assoc (writer) :dry-run? (= "dry-run" (second pos))))
+    "usage" (usage-report nb (get flags :since) (get flags :min))
+    "checkpoint" (k/checkpoint-status nb)))
+
+(defn run-command
+  "The result of the notebook command args (its words, positionals and
+   options) on nb, which a caller holding raw args opened itself; `-main`
+   parses before it opens a notebook and calls `run-notebook`."
+  [nb args]
+  (run-notebook nb (parse args)))
 
 (defn -main
   "kajero <command>: one command on the notebook, or a skill command, printed as EDN."
   [& args]
   (try
-    (if (= "skill" (first args))
-      ;; a skill command reads no notebook, so it opens none
-      (let [result (skill-command env (rest args))]
-        (print (kp/pretty result))
-        (flush)
-        (shutdown-agents)
-        (when (= 1 (:kajero/exit (meta result)))
-          (System/exit 1)))
-      (let [store {:dir (env "KAJERO_DIR") :path (or (env "KAJERO_DB") "notes.db")}
-            nb (k/notebook (assoc store
-                                  :signing (keyword (or (env "KAJERO_SIGNING") "optional"))
-                                  :actors (env "KAJERO_ACTORS")
-                                  :tik-root (env "KAJERO_TIK_ROOT")
-                                  ;; reading checkpoints needs no signing key
-                                  :checkpoint (some-> (checkpoint/settings env store) (dissoc :key))))]
-        (try (print (kp/pretty (run-command nb args)))
-             (flush)
-             (finally (k/close! nb)))
-        (shutdown-agents)))
+    ;; the arguments are read before any notebook is opened, so a mistyped
+    ;; command line never creates or touches one
+    (let [parsed (parse args)]
+      (if (= "skill" (first (:path (first parsed))))
+        ;; a skill command reads no notebook, so it opens none
+        (let [result (run-skill env skills/served parsed)]
+          (print (kp/pretty result))
+          (flush)
+          (shutdown-agents)
+          (when (= 1 (:kajero/exit (meta result)))
+            (System/exit 1)))
+        (let [store {:dir (env "KAJERO_DIR") :path (or (env "KAJERO_DB") "notes.db")}
+              nb (k/notebook (assoc store
+                                    :signing (keyword (or (env "KAJERO_SIGNING") "optional"))
+                                    :actors (env "KAJERO_ACTORS")
+                                    :tik-root (env "KAJERO_TIK_ROOT")
+                                    ;; reading checkpoints needs no signing key
+                                    :checkpoint (some-> (checkpoint/settings env store) (dissoc :key))))]
+          (try (print (kp/pretty (run-notebook nb parsed)))
+               (flush)
+               (finally (k/close! nb)))
+          (shutdown-agents))))
     (catch clojure.lang.ExceptionInfo e
       (binding [*out* *err*]
         (println (ex-message e))

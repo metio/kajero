@@ -498,6 +498,17 @@ the result lists the observation and new standing of each recorded item and
 the reason for each refused one, so a book can feed every entry it checked
 back in one call.
 
+Each command reads only its own options, and `kajero` with no command lists
+them all. An option the command does not read, a single-valued option given
+twice, an option without a value and more positional arguments than the
+command takes are refused before any notebook is opened. `--label` and
+`--evidence` repeat. A valued option never takes the next token as its value
+when that token starts with `-`, so a value such as a Markdown list item is
+written `--body='- item'`; a lone `-` reads the value from stdin. A lone `--`
+ends the options, so a title or other positional starting with `-` follows
+it: `kajero write --label kind=fact -- '-v is verbose'`. `--since`
+takes a day (`YYYY-MM-DD`) and `--min` a positive count.
+
 Every command prints EDN. A write whose labels nobody used before succeeds
 and warns, naming the labels already in use, so agents converge on one
 spelling.
@@ -617,3 +628,18 @@ search path.
 
 The toolchain comes from breto: `eval "$(breto env)"`, then `bb test` and
 `bb lint`.
+
+## Upgrading
+
+### 2026.11.30
+
+The command line refuses arguments it used to ignore or read loosely. An
+unknown option such as `--lable`, an option of another command, a
+single-valued option given twice (it used to keep the last), a trailing option
+without a value (it used to pass nil) and extra positional arguments now exit 1
+with the command's usage line, and nothing is written. A value that starts
+with `-`, such as `--body '- item'`, used to be taken as given and is now
+refused; write it as `--body='- item'`. A positional such as a title that
+starts with `-` is read as an option and refused; put it after `--`. `--since` must be a day `YYYY-MM-DD`
+and `--min` a positive whole number. Scripts that call `kajero` with any of
+these need the corrected arguments.
