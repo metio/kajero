@@ -468,3 +468,30 @@
           (is (not (realized? slow)) "the slow request is still waiting"))
         (.countDown release)
         (is (= 200 (:status (deref slow 30000 ::timeout))))))))
+
+(deftest every-page-carries-the-security-headers
+  (let [nb (notebook)]
+    (with-server [port nb]
+      (let [response (.send (java.net.http.HttpClient/newHttpClient)
+                            (.build (java.net.http.HttpRequest/newBuilder (java.net.URI. (str "http://127.0.0.1:" port "/"))))
+                            (java.net.http.HttpResponse$BodyHandlers/ofString))
+            header #(.orElse (.firstValue (.headers response) %) nil)]
+        (is (= 200 (.statusCode response)))
+        (is (= "nosniff" (header "X-Content-Type-Options")))
+        (is (= "no-referrer" (header "Referrer-Policy")))
+        (is (str/includes? (str (header "Content-Security-Policy")) "frame-ancestors 'none'"))
+        (is (str/includes? (str (header "Content-Security-Policy")) "form-action 'self'"))))))
+
+(deftest a-form-escape-that-is-not-utf-8-is-refused
+  (let [nb (notebook)]
+    (with-server [port nb]
+      (is (= 400 (:status (http-post port "/new" "title=%FF" [["Origin" (str "http://127.0.0.1:" port)]
+                                                              ["Content-Type" "application/x-www-form-urlencoded"]])))
+          "a decoder that substitutes U+FFFD would have written the entry")
+      (is (empty? (k/search nb "")) "nothing was written"))))
+
+(deftest a-query-that-is-not-url-encoded-answers-400
+  (let [nb (notebook)]
+    (doseq [query ["selector=%zz" "selector=%FF" "selector=%ED%A0%80"]]
+      (is (= 400 (:status (get-page nb "/view" query))) query))
+    (is (= 200 (:status (get-page nb "/view" "selector=label%3Akind%3Dfact"))) "the positive control")))

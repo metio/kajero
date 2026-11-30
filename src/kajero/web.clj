@@ -10,7 +10,8 @@
    human like any other. Every form carries a token minted when the server
    starts, and a request a browser marks as cross-site is refused, so another
    web page can not write into the notebook through the visitor's browser."
-  (:require [briko.loopback :as loopback]
+  (:require [briko.http.server :as server]
+            [briko.loopback :as loopback]
             [clojure.string :as str]
             [hiccup2.core :as h]
             [kajero.checkpoint :as checkpoint]
@@ -544,19 +545,22 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
   [s] (URLDecoder/decode (str s) StandardCharsets/UTF_8))
 
 (defn- params
-  "The URL-encoded pairs of s as a map of decoded names to decoded values."
-  [s]
-  (reduce (fn [m pair]
-            (let [[k v] (str/split pair #"=" 2)]
-              (if (str/blank? k) m (assoc m (decode k) (decode (or v ""))))))
-          {}
-          (str/split (or s "") #"&")))
+  "The URL-encoded pairs of s as a map of each decoded name to its last
+   decoded value, read by briko.http.server/parse-query within `opts`
+   (its bounds). A malformed escape, bytes that are not UTF-8 or more than
+   the bounds is a refusal (an ex-info), which `respond` answers with 400."
+  ([s] (params s nil))
+  ([s opts]
+   (update-vals (server/parse-query s opts) peek)))
 
 (defn- form-params
-  "The fields of a form body, or ::malformed when it holds an escape that is
-   not one, which no browser sends."
-  [s]
-  (try (params s) (catch IllegalArgumentException _ ::malformed)))
+  "The fields of a form body of at most `max-chars` characters, or
+   ::malformed when parse-query refuses it, which no browser's form
+   causes."
+  [s max-chars]
+  (try (params s {:max-chars max-chars})
+       (catch clojure.lang.ExceptionInfo e
+         (if (server/refusal? e) ::malformed (throw e)))))
 
 (defn- label-lines
   "The labels of a form field holding key=value lines, or nil for none."
@@ -718,7 +722,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
              :body body
              ;; Only the pages take form posts; /mcp carries JSON, in which
              ;; a percent sign is just a character.
-             :form (when (not= "/mcp" (:path request)) (form-params body))))))
+             :form (when (not= "/mcp" (:path request)) (form-params body max-bytes))))))
 
 (defn handle
   "The response to `request`, whose body is the stream `in`, or nil for
@@ -749,14 +753,22 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                          [(str/lower-case h) (if (= 1 (count vs)) (first vs) (vec vs))]))
      :cross-site? (= "cross-site" (.getFirst headers "Sec-Fetch-Site"))}))
 
+(def ^:private page-headers
+  "The headers every response carries unless it names them itself:
+   X-Content-Type-Options nosniff, Referrer-Policy no-referrer and a CSP
+   that lets the pages run their own inline styles and scripts, show
+   images, and post forms only to this server, and that no page may
+   frame."
+  (server/security-headers
+   {:csp "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' https: data:; form-action 'self'; frame-ancestors 'none'"}))
+
 (defn- send!
   "Sends the response map to `ex`."
   [^HttpExchange ex {:keys [status headers body]}]
   (let [bytes (.getBytes (str body) StandardCharsets/UTF_8)
         hs (.getResponseHeaders ex)]
     (.set hs "Content-Type" (get headers "Content-Type" "text/html; charset=utf-8"))
-    (.set hs "X-Content-Type-Options" "nosniff")
-    (.set hs "Content-Security-Policy" "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' https: data:; form-action 'self'; frame-ancestors 'none'")
+    (doseq [[k v] page-headers] (.set hs k v))
     (doseq [[k v] headers] (.set hs k v))
     (.sendResponseHeaders ex status (if (empty? bytes) -1 (alength bytes)))
     (with-open [out (.getResponseBody ex)] (.write out bytes))))

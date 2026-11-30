@@ -481,3 +481,16 @@
         r (mcp/handle nb {} "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/list\"}")]
     (is (= -32601 (get-in r [:error :code])))
     (is (= 3 (:id r)))))
+
+(deftest modern-clients-may-send-the-same-id-at-once-over-http
+  (let [nb (notebook)
+        handler (tm/endpoint nb {:actor "claude"})
+        msg (modern-message {:jsonrpc "2.0" :id 1 :method "tools/call" :params {:name "kajero_labels" :arguments {}}})
+        headers (update-vals (mirrored-headers msg) first)
+        calls (doall (repeatedly 8 #(future (tm/post handler (json/generate-string msg) headers))))]
+    (doseq [f calls]
+      (let [{:keys [status body]} (deref f 10000 {:status ::timeout})
+            answer (json/parse-string body true)]
+        (is (= 200 status))
+        (is (= 1 (:id answer)))
+        (is (contains? answer :result) "no request is refused as a duplicate of another client's")))))
