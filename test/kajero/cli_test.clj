@@ -2,6 +2,7 @@
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 (ns kajero.cli-test
   (:require [cheshire.core :as json]
+            [clojure.java.shell :as sh]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [kajero.cli :as cli]
@@ -88,3 +89,94 @@
       (is (= :kajero/bad-edn
              (try (verify "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"skills\":[]},\"result\":{\"skills\":[]}}")
                   (catch clojure.lang.ExceptionInfo e (:reason (ex-data e)))))))))
+
+;; ------------------------------------------------------------ argv parsing
+
+(defn- refusal
+  "The message of the refusal (f), or nil when it returns."
+  [f]
+  (try (f) nil (catch clojure.lang.ExceptionInfo e (ex-message e))))
+
+(deftest repeated-label-and-evidence-are-collected
+  (let [nb (notebook)
+        {:keys [entry]} (with-redefs [cli/writer (constantly {:actor "seb"})]
+                          (#'cli/run-command nb ["write" "two labels" "--label" "kind=fact" "--label=system=calico"
+                                                 "--evidence" "one" "--evidence" "two"]))
+        e (k/entry nb entry)]
+    (is (= {"kind" "fact" "system" "calico"} (:labels e)))
+    (is (= ["one" "two"] (:evidence e)))))
+
+(deftest a-value-starting-with-a-dash-is-written-with-equals
+  (let [nb (notebook)
+        {:keys [entry]} (with-redefs [cli/writer (constantly {:actor "seb"})]
+                          (#'cli/run-command nb ["write" "a list" "--body=- item" "--label" "kind=fact"]))]
+    (is (= "- item" (:body (k/entry nb entry))))
+    (testing "the next token is not taken as the value"
+      (is (str/starts-with? (refusal #(#'cli/run-command nb ["write" "a list" "--body" "- item" "--label" "kind=fact"]))
+                            "--body needs a value; write --body=VALUE")))))
+
+(deftest a-positional-starting-with-a-dash-follows-the-double-dash
+  (let [nb (notebook)
+        title "-Dorg.sqlite.lib.path=/nonexistent"
+        {:keys [entry]} (with-redefs [cli/writer (constantly {:actor "seb"})]
+                          (#'cli/run-command nb ["write" "--label" "kind=fact" "--" title]))]
+    (is (= title (:title (k/entry nb entry))))
+    (is (str/starts-with? (refusal #(#'cli/run-command nb ["write" title "--label" "kind=fact"]))
+                          "unknown option -Dorg.sqlite.lib.path"))))
+
+(deftest a-lone-dash-reads-the-value-from-stdin
+  (let [nb (notebook)
+        {:keys [entry]} (with-redefs [cli/writer (constantly {:actor "seb"})]
+                          (with-in-str "from stdin"
+                            (#'cli/run-command nb ["write" "stdin" "--body" "-" "--label" "kind=fact"])))]
+    (is (= "from stdin" (:body (k/entry nb entry))))))
+
+(deftest the-command-line-refuses-what-no-command-reads
+  (let [nb (notebook)
+        run #(refusal (fn [] (#'cli/run-command nb %)))]
+    (testing "an unknown option, naming the command's usage"
+      (let [m (run ["write" "t" "--lable" "kind=fact"])]
+        (is (str/starts-with? m "unknown option --lable; did you mean --label?"))
+        (is (str/includes? m "usage: kajero write TITLE [--body B]"))))
+    (testing "an option of another command"
+      (is (str/starts-with? (run ["write" "t" "--base" "r" "--label" "kind=fact"]) "unknown option --base")))
+    (testing "a repeated single option"
+      (is (str/starts-with? (run ["revise" "x" "--base" "a" "--base" "b"]) "--base may be given only once")))
+    (testing "a trailing option without a value"
+      (is (str/starts-with? (run ["revise" "x" "--base"]) "--base needs a value")))
+    (testing "more positionals than the command takes"
+      (is (str/starts-with? (run ["get" "a" "b"]) "kajero get takes at most 1 argument"))
+      (is (str/starts-with? (run ["labels" "x"]) "kajero labels takes at most 0 arguments")))
+    (testing "an unknown command names the nearest and lists the usage"
+      (let [m (run ["serch" "x"])]
+        (is (str/starts-with? m "unknown command serch; did you mean search?"))
+        (is (str/includes? m "Commands:"))))
+    (testing "no command"
+      (is (str/starts-with? (run []) "kajero needs a command")))
+    (testing "an unknown or missing skill command"
+      (is (str/starts-with? (refusal #(#'cli/skill-command {} ["verfy"])) "unknown command verfy; did you mean verify?"))
+      (is (str/starts-with? (refusal #(#'cli/skill-command {} [])) "kajero skill needs a command")))
+    (testing "an unknown word is shown printable"
+      (is (not (str/includes? (run ["se\u001b[2Jrch"]) "\u001b"))))
+    (testing "--since and --min are held to a day and a count, never selector text"
+      (is (str/starts-with? (run ["usage" "--since" "2026-11-01 label:x"]) "--since does not accept the value"))
+      (is (str/starts-with? (run ["usage" "--min" "0"]) "--min does not accept the value"))
+      (is (str/starts-with? (run ["usage" "--min" "3 x"]) "--min does not accept the value")))
+    (testing "no refusal echoes an option value"
+      (is (not (str/includes? (run ["usage" "--since" "s3cret-value"]) "s3cret"))))))
+
+(deftest a-refused-command-line-opens-no-notebook
+  (let [dir (temp/temp-dir)
+        {:keys [exit err]} (sh/sh "java" "-cp" (System/getProperty "java.class.path")
+                                  "clojure.main" "-m" "kajero.cli" "write" "t" "--lable" "kind=fact"
+                                  :env (assoc (into {} (System/getenv)) "KAJERO_DIR" (str dir "/nb")))]
+    (is (= 1 exit))
+    (is (str/includes? err "unknown option --lable"))
+    (is (not (.exists (java.io.File. (str dir "/nb")))))))
+
+(deftest the-usage-names-every-command-and-option-the-parser-reads
+  (let [usage @#'cli/usage]
+    (doseq [{:keys [path options]} @#'cli/commands]
+      (is (str/includes? usage (str "  " (str/join " " path))) (pr-str path))
+      (doseq [o options]
+        (is (str/includes? usage (str "[--" (name o) " ")) (pr-str [path o]))))))
