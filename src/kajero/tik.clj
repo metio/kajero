@@ -14,8 +14,8 @@
    :problems, and without :current, so a page never presents a stage as if
    it held."
   (:require [briko.digest :as digest]
+            [briko.lru :as lru]
             [clojure.java.io :as io]
-            [kajero.lru :as lru]
             [tik.api :as api]
             ;; tik.api resolves the SQLite driver of a tik.db store at run
             ;; time; requiring it here loads it when the native image is
@@ -112,28 +112,26 @@
    Verification verdicts are remembered per ticket, keyed by the ids of its
    events and the digests of the trust files, for `verify-ttl-ms` at most,
    because tik.api/verify-ticket reads every ticket of the store to find
-   the identity registry.
+   the identity registry. `clock` answers monotonic milliseconds (see
+   briko.lru/cache), for tests.
 
    There is no timeout: a lookup runs no process, and every read is bounded
    by tik.api's limits (1 MiB per event, 20000 events, 64 MiB per ticket,
    4 MiB per configuration or definition file), refused before reading."
   [tik-root & [{:keys [clock bound verify-ttl] :or {bound 1024 verify-ttl verify-ttl-ms}}]]
-  (let [clock (or clock #(System/currentTimeMillis))
-        handle (atom nil)
+  (let [handle (atom nil)
         store! (fn []
                  (or @handle
                      (let [h (api/open-store (str tik-root))]
                        (reset! handle h)
                        h)))
-        verdicts (lru/cache bound)
+        verdicts (lru/cache bound (cond-> {:ttl-ms verify-ttl} clock (assoc :clock clock)))
         verified (fn [store id]
-                   (let [k [(mapv :event/id (api/ticket store id)) (config-digest tik-root)]
-                         now (clock)]
-                     (or (when-let [[{:keys [at key ok]}] (lru/lookup verdicts id)]
-                           (when (and (= key k) (< (- (long now) (long at)) (long verify-ttl)))
-                             [ok]))
+                   (let [k [(mapv :event/id (api/ticket store id)) (config-digest tik-root)]]
+                     (or (when-let [[{:keys [key ok]}] (lru/lookup verdicts id)]
+                           (when (= key k) [ok]))
                          (let [ok (verified? (api/verify-ticket store id))]
-                           (lru/put! verdicts id {:at now :key k :ok ok})
+                           (lru/put! verdicts id {:key k :ok ok})
                            [ok]))))]
     (reify Lookup
       (for-write [_ id]
@@ -196,15 +194,13 @@
    remembered as missing, or a store remembered as unreadable, is asked
    again, so a ticket made a moment ago is never refused from memory. A
    ticket a write found is remembered for writes without expiry: a tik
-   store only grows. `clock` answers milliseconds, for tests."
+   store only grows. `clock` answers monotonic milliseconds (see
+   briko.lru/cache), for tests."
   [inner & [{:keys [ttl-ms bound clock] :or {ttl-ms display-ttl-ms bound cache-bound}}]]
-  (let [c (lru/cache bound)
+  (let [c (lru/cache bound (cond-> {:ttl-ms ttl-ms} clock (assoc :clock clock)))
         written (lru/cache bound)
-        clock (or clock #(System/currentTimeMillis))
-        remembered (fn [id]
-                     (when-let [[{:keys [at ticket]}] (lru/lookup c id)]
-                       (when (< (- (long (clock)) (long at)) (long ttl-ms)) [ticket])))
-        ask! (fn [id] (let [at (clock) t (for-display inner id)] (lru/put! c id {:at at :ticket t}) t))]
+        remembered (fn [id] (lru/lookup c id))
+        ask! (fn [id] (lru/put! c id (for-display inner id)))]
     (reify Lookup
       (for-display [_ id]
         (if-let [[t] (remembered id)] t (ask! id)))

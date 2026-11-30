@@ -16,7 +16,14 @@
    the usage counts use. write-string writes every hidden code point as
    \\uXXXX and refuses a ratio, which briko.edn reads: a record holding a
    zero-width joiner would hash and verify as other bytes than it was
-   signed as, and data holding a ratio could not be printed at all.")
+   signed as, and data holding a ratio could not be printed at all.
+
+   What kajero shows a person - the CLI's answers, data on the pages - goes
+   through `pretty`, which escapes those code points instead, because a
+   bidirectional override in a title or a value must not reorder what the
+   reader sees."
+  (:require [briko.edn :as bedn]
+            [briko.text :as text]))
 
 (def settings
   "The print settings of every EDN text kajero hashes, signs or stores.
@@ -38,3 +45,24 @@
              *print-dup* false
              *print-readably* true]
      (pr-str x))))
+
+(def pretty-options
+  "The briko.edn options `pretty` writes with: the width clojure.pprint
+   breaks at, ratios as written, records as maps."
+  {:width 72 :ratios? true :records :as-maps})
+
+(defn pretty
+  "`x` as EDN for a person to read: laid out over lines by
+   briko.edn/write-pretty under `pretty-options`, the same whatever print
+   vars the caller binds, with every hidden code point written as \\uXXXX,
+   and ending in a newline. A value briko.edn refuses to write (##NaN, a
+   symbol that does not read back, an object) is shown as one line of
+   `edn-str` made printable by briko.text/printable, so it is still shown
+   and its hidden code points are still visible."
+  [x]
+  (try
+    (bedn/write-pretty x pretty-options)
+    (catch clojure.lang.ExceptionInfo e
+      (if (bedn/refusal? e)
+        (str (text/printable (edn-str x)) "\n")
+        (throw e)))))

@@ -14,7 +14,7 @@
    (see `warm-revision!`); a revision another process wrote has them
    computed by the first read that needs them."
   (:require [clojure.string :as str]
-            [kajero.lru :as lru]
+            [briko.lru :as lru]
             [kajero.paths :as paths]
             [kajero.record :as record]))
 
