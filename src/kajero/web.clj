@@ -11,7 +11,6 @@
    starts, and a request a browser marks as cross-site is refused, so another
    web page can not write into the notebook through the visitor's browser."
   (:require [briko.loopback :as loopback]
-            [clojure.pprint :as pp]
             [clojure.string :as str]
             [hiccup2.core :as h]
             [kajero.checkpoint :as checkpoint]
@@ -241,8 +240,8 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
   (cond (keyword? v) (name v) (string? v) v (nil? v) "" :else (pr-str v)))
 
 (defn- pretty
-  "x pretty-printed."
-  [x] (with-out-str (pp/pprint x)))
+  "x as EDN for a person to read (see kajero.print/pretty)."
+  [x] (kp/pretty x))
 
 (defn- schema-form
   "The malli form of the schema the entry names, or nil."

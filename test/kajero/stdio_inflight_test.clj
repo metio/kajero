@@ -16,7 +16,7 @@
             [clojure.test :refer [deftest is use-fixtures]]
             [kajero.core :as k]
             [kajero.mcp :as mcp]
-            [kajero.skill-files :as files]
+            [briko.skill-catalog.tree :as tree]
             [kajero.skills :as skills]
             [kajero.test-temp :as temp])
   (:import (java.net URLClassLoader)))
@@ -79,7 +79,7 @@
   "The catalog a build stages, read through a class loader as the jar is."
   []
   (let [classes (temp/temp-dir)]
-    (files/stage! "skills" classes)
+    (tree/stage! "skills" classes skills/resource-root)
     (skills/from-classpath (URLClassLoader. (into-array java.net.URL [(.toURL (.toURI (io/file classes)))]) nil))))
 
 (defn- slow-skills-list

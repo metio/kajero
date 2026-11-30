@@ -16,13 +16,21 @@
    manifest's canonical bytes under the namespace kajero-skill-manifest,
    made with the key of the actor the server writes as, and carried in the
    entry's _meta under wtf.metio/skill-manifest. A server without a key
-   says so there."
+   says so there.
+
+   The build stages skills/<name>/... onto the classpath as
+   kajero-skills/<name>/... with an index naming every file
+   (briko.skill-catalog.tree/stage!), because neither a jar nor a native
+   image can list a directory of resources. The server reads only the
+   files the index names, so what it serves is exactly what the build
+   staged. A skill holding a symbolic link, anything but regular files and
+   directories, or a path briko.skill-manifest/valid-relative-path?
+   refuses fails the build."
   (:require [briko.skill-catalog :as sc]
+            [briko.skill-catalog.tree :as tree]
             [briko.skill-manifest :as sm]
             [clojure.java.io :as io]
-            [clojure.string :as str]
-            [kajero.skill-files :as files])
-  (:import (java.nio.charset StandardCharsets)))
+            [clojure.string :as str]))
 
 (def meta-key
   "The _meta key of the manifest signature on a skill entry."
@@ -32,6 +40,11 @@
   "The ssh-keygen -Y namespace of manifest signatures, so a manifest
    signature never passes as a record, checkpoint or tik signature."
   "kajero-skill-manifest")
+
+(def resource-root
+  "The classpath directory the build stages the skills in; build.clj
+   names the same directory."
+  "kajero-skills")
 
 (def max-file-bytes
   "Claude Code loads a skill only while every text file is at most 100 KB."
@@ -46,11 +59,6 @@
    per-file and per-skill sizes, and at most 256 files."
   {:max-files 256 :max-file-bytes max-file-bytes :max-skill-bytes max-skill-bytes})
 
-(defn- refuse!
-  "Throws the refusal of a skill the build staged wrongly."
-  [message data]
-  (throw (ex-info message (merge {:reason :kajero/bad-skill} data))))
-
 ;; ------------------------------------------------------------ the catalog
 
 (defn catalog
@@ -59,34 +67,26 @@
   [skills]
   (sc/catalog skills limits))
 
+(def ^:private read-bounds
+  "The bounds files are read under: no file larger than a skill may
+   serve."
+  {:max-file-bytes max-file-bytes})
+
 (defn from-directory
   "The catalog of a skills/ directory of the repository."
   [skills-dir]
-  (catalog (into {} (for [[skill paths] (files/skills skills-dir)]
-                      [skill (into {} (for [p paths]
-                                        [p (java.nio.file.Files/readAllBytes (.toPath (io/file skills-dir skill p)))]))]))))
-
-(defn- resource-bytes
-  "The bytes of the resource `path` of `loader`, or nil."
-  ^bytes [^ClassLoader loader path]
-  (when-let [u (.getResource loader path)]
-    (with-open [in (io/input-stream u)]
-      (.readAllBytes in))))
+  (catalog (tree/read-tree skills-dir read-bounds)))
 
 (defn from-classpath
   "The catalog the build staged onto the classpath of `loader` (the
    context class loader by default), or nil when the classpath holds
-   none, as in a checkout run without the build."
+   none, as in a checkout run without the build. An index naming a file
+   the classpath does not hold is refused."
   ([] (from-classpath (.getContextClassLoader (Thread/currentThread))))
   ([^ClassLoader loader]
-   (when-let [index (some-> (resource-bytes loader files/index-resource)
-                            (String. StandardCharsets/UTF_8)
-                            files/read-index)]
-     (catalog (into {} (for [[skill paths] (:skills index)]
-                         [skill (into {} (for [p paths]
-                                           [p (or (resource-bytes loader (str files/resource-root "/" skill "/" p))
-                                                  (refuse! (str "the skill index names " skill "/" p
-                                                                " but the classpath does not hold it") {}))]))]))))))
+   (let [read-resource (tree/classpath-reader loader read-bounds)]
+     (when-let [index (tree/read-staged-index resource-root read-resource)]
+       (catalog (tree/read-staged index resource-root read-resource))))))
 
 (def served
   "The catalog of the classpath, read on first use: at run time, so the
@@ -177,7 +177,7 @@
         root (subs uri 0 (inc (str/last-index-of uri "/")))]
     (vec (for [{r-uri :uri :keys [digest size]} resources
                :let [path (when (str/starts-with? r-uri root) (subs r-uri (count root)))
-                     ^bytes b (when (files/safe-path? path) (read-bytes path))]
+                     ^bytes b (when (sm/valid-relative-path? path) (read-bytes path))]
                :when (not (and b (= size (alength b)) (= digest (sm/digest b))))]
            {:uri r-uri :reason (if b :mismatch :missing)}))))
 

@@ -8,12 +8,11 @@
    hash and a signature that verifies wherever the bytes are read. The
    text is printed by kajero.print under fixed print settings, so the
    bytes do not depend on the thread or process that prints them."
-  (:require [briko.ssh-sign :as sign]
+  (:require [briko.digest :as digest]
+            [briko.ssh-sign :as sign]
             [clojure.string :as str]
             [kajero.print :as kp])
-  (:import (java.nio.charset StandardCharsets)
-           (java.security MessageDigest)
-           (java.util HexFormat)))
+  (:import (java.nio.charset StandardCharsets)))
 
 (def signature-namespace
   "The ssh-keygen -Y namespace of kajero signatures, so a kajero signature
@@ -53,7 +52,7 @@
 (defn sha256
   "The sha256 of `b`, as `sha256-<hex>`."
   [^bytes b]
-  (str "sha256-" (.formatHex (HexFormat/of) (.digest (MessageDigest/getInstance "SHA-256") b))))
+  (str "sha256-" (digest/sha256-hex b)))
 
 (defn bytes+hash
   "[canonical bytes, hash] of the record, rendering it once."

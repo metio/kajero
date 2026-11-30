@@ -7,7 +7,7 @@
    under kajero-skills/, which the MCP server serves (kajero.skills), and
    resources/, whose native-image metadata registers them for the binary."
   (:require [clojure.tools.build.api :as b]
-            [kajero.skill-files :as skill-files]))
+            [briko.skill-catalog.tree :as tree]))
 
 (def ^:private class-dir "target/classes")
 (def ^:private uber-file "target/kajero.jar")
@@ -16,7 +16,7 @@
   (let [basis (b/create-basis {:project "deps.edn" :aliases [:native]})]
     (b/delete {:path "target"})
     (b/copy-dir {:src-dirs ["src" "resources"] :target-dir class-dir})
-    (skill-files/stage! "skills" class-dir)
+    (tree/stage! "skills" class-dir "kajero-skills")
     (b/compile-clj {:basis basis
                     :ns-compile '[kajero.main]
                     :class-dir class-dir})

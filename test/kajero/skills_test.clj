@@ -10,7 +10,7 @@
             [clojure.test :refer [deftest is testing use-fixtures]]
             [kajero.core :as k]
             [kajero.mcp :as mcp]
-            [kajero.skill-files :as files]
+            [briko.skill-catalog.tree :as tree]
             [kajero.skills :as skills]
             [kajero.test-keys :as tk]
             [kajero.test-temp :as temp])
@@ -25,7 +25,7 @@
    filled from the repository's skills/."
   []
   (let [classes (temp/temp-dir)]
-    (files/stage! "skills" classes)
+    (tree/stage! "skills" classes skills/resource-root)
     (URLClassLoader. (into-array java.net.URL [(.toURL (.toURI (io/file classes)))]) nil)))
 
 (defn- repo-files
@@ -68,7 +68,7 @@
 
 (deftest the-native-image-registers-the-staged-resources
   (let [meta (json/parse-string (slurp "resources/META-INF/native-image/io.github.metio/kajero/reachability-metadata.json") true)]
-    (is (= [{:glob (str files/resource-root "/**")}] (:resources meta)))))
+    (is (= [{:glob (str skills/resource-root "/**")}] (:resources meta)))))
 
 (deftest every-file-fits-claude-codes-limits
   (let [sizes (skills/sizes (skills/from-directory "skills"))]
@@ -244,40 +244,63 @@
   "A fresh temporary directory."
   [] (temp/temp-dir))
 
+(defn- refusal
+  "The :type of the refusal `f` throws, or nil when it returns."
+  [f]
+  (try (f) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+
 (deftest staging-refuses-a-symlink-and-unsafe-names
   (let [skills-dir (dir!)
         skill (io/file skills-dir "demo")]
     (.mkdirs (io/file skill "references"))
     (io/copy md (io/file skill "SKILL.md"))
-    (is (= {"demo" ["SKILL.md"]} (files/skills skills-dir)))
+    (is (= {"demo" ["SKILL.md"]} (tree/skills skills-dir)))
     (testing "a symbolic link to a file outside the skill"
       (let [link (.toPath (io/file skill "references" "passwd"))]
         (Files/createSymbolicLink link (.toPath (io/file "/etc/passwd")) (make-array FileAttribute 0))
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"symbolic link" (files/stage! skills-dir (dir!))))
+        (is (= ::tree/symbolic-link (refusal #(tree/stage! skills-dir (dir!) skills/resource-root))))
+        (is (= ::tree/symbolic-link (refusal #(skills/from-directory skills-dir))))
         (Files/delete link)))
     (testing "a symbolic link to a directory"
       (let [link (.toPath (io/file skill "linked"))]
         (Files/createSymbolicLink link (.toPath (io/file "/etc")) (make-array FileAttribute 0))
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"symbolic link" (files/skills skills-dir)))
+        (is (= ::tree/symbolic-link (refusal #(tree/skills skills-dir))))
         (Files/delete link)))
     (testing "a skill directory that is itself a symbolic link"
       (let [other (dir!)
             link (.toPath (io/file other "demo"))]
         (Files/createSymbolicLink link (.toPath skill) (make-array FileAttribute 0))
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"symbolic link" (files/skills other)))))
+        (is (= ::tree/symbolic-link (refusal #(tree/skills other))))))
     (testing "a file name a URI would need to escape"
       (let [f (io/file skill "references" "a b.md")]
         (spit f "x")
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"name a skill may not serve" (files/skills skills-dir)))
+        (is (= ::tree/unsafe-name (refusal #(tree/skills skills-dir))))
         (.delete f)))
-    (is (= {"demo" ["SKILL.md"]} (files/skills skills-dir)))))
+    (testing "a file larger than a skill may serve"
+      (let [f (io/file skill "references" "big.md")]
+        (spit f (str/join (repeat (inc skills/max-file-bytes) "x")))
+        (is (= ::tree/too-large (refusal #(skills/from-directory skills-dir))))
+        (.delete f)))
+    (is (= {"demo" ["SKILL.md"]} (tree/skills skills-dir)))))
 
 (deftest an-index-naming-an-unsafe-path-is-refused
-  (doseq [bad [{:skills {"demo" ["../etc/passwd"]}}
-               {:skills {"demo" ["/etc/passwd"]}}
-               {:skills {"demo" ["a//b"]}}
+  (doseq [bad [{:skills {"demo" ["../etc/passwd" "SKILL.md"]}}
+               {:skills {"demo" ["/etc/passwd" "SKILL.md"]}}
+               {:skills {"demo" ["a//b" "SKILL.md"]}}
                {:skills {"../x" ["SKILL.md"]}}]]
-    (is (thrown? clojure.lang.ExceptionInfo (files/read-index (pr-str bad))) (pr-str bad))))
+    (is (= ::tree/invalid-index (refusal #(tree/read-index (pr-str bad)))) (pr-str bad))))
+
+(deftest an-index-naming-a-file-the-classpath-lacks-is-refused
+  (let [classes (temp/temp-dir)
+        index (io/file classes skills/resource-root "index.edn")]
+    (tree/stage! "skills" classes skills/resource-root)
+    (spit index (pr-str (update-in (tree/read-index (slurp index)) [:skills "kajero"] conj "references/gone.md")))
+    (is (= ::tree/missing
+           (refusal #(skills/from-classpath (URLClassLoader. (into-array java.net.URL [(.toURL (.toURI (io/file classes)))]) nil)))))))
+
+(deftest an-index-written-by-the-previous-staging-reads-back
+  (let [text (pr-str {:skills {"kajero" ["SKILL.md" "references/a.md"]}})]
+    (is (= {:skills {"kajero" ["SKILL.md" "references/a.md"]}} (tree/read-index text)))))
 
 (deftest the-instructions-name-the-skill-md-uri
   (is (str/includes? (skills/instructions (skills/from-directory "skills")) "skill://kajero/SKILL.md")))

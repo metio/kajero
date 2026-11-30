@@ -147,3 +147,37 @@
   (is (zero? (merkle/size nil)))
   (testing "and it differs from a tree of one leaf"
     (is (not= (merkle/digest nil) (merkle/digest (merkle/build (leaves 1 1)))))))
+
+(defn- vector-hash
+  "The record hash of the i-th leaf of the vectors below."
+  [i]
+  (str "sha256-" (.formatHex (HexFormat/of)
+                             (.digest (java.security.MessageDigest/getInstance "SHA-256")
+                                      (.getBytes (str "leaf-" i) "UTF-8")))))
+
+(defn- vector-leaf
+  "The i-th leaf of the vectors below: signed or not, both kinds, zero to
+   three entries."
+  [i]
+  {:hash (vector-hash i) :sig (when (even? i) (vector-hash (+ 1000 i)))
+   :verdict (if (even? i) "verified" "unsigned") :kind (if (zero? (mod i 3)) :entry :link)
+   :entries (mapv #(str "e" %) (range (mod i 4)))})
+
+(deftest digests-keep-the-bytes-of-format-1
+  ;; Signed checkpoints carry these digests, so format 1 fixes them; they
+  ;; were computed by the tree of commit 6f82a3c.
+  (let [forty (merkle/build (map vector-leaf (range 40)))]
+    (is (= "sha256-57ab4fff2f9e60d07a93e41a8c635e41fd416df69554ec549b0f570ebe39c40d" (merkle/digest nil)))
+    (is (= "sha256-5d422b2d5fde9aab597e8ef013d0bec1648bce821047b89e4ce08a9e0c8e5d08"
+           (merkle/digest (merkle/build [(vector-leaf 1)]))))
+    (is (= "sha256-960ecd6f9fb703308f3cd18f48bee6682482a8316b64381ede5e5040dffc8ce7" (merkle/digest forty)))
+    (is (= "6cad65cede929cab265787704aefa83b8c6b68f7d17cc1f19e2aa786ab1e6da0"
+           (.formatHex (HexFormat/of) (merkle/leaf-digest (vector-leaf 7)))))
+    (is (= "ff8df9c16b4ddc557a0da6fd09b3768344fd24054c73a2be7186437be343d299"
+           (.formatHex (HexFormat/of)
+                       (merkle/leaf-digest {:hash (str "sha256-" (str/join (repeat 64 "0")))
+                                            :sig nil :verdict nil :kind nil :entries []}))))
+    (is (= "sha256-f519f46a45c85a46ecbd6d7180101e447494125ccbf5ef8af9b4bec8368153a4"
+           (merkle/root 1 (vector-hash 99) (merkle/digest forty))))
+    (is (= "sha256-a389a78f2a9010e097a8b20bc2d58e4755c1efbfd9d5a79a5bf22588b85fbede"
+           (merkle/root 1 nil (merkle/digest forty))))))

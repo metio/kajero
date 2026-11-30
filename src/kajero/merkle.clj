@@ -22,10 +22,13 @@
 
    Every digest is domain-separated and length-framed, so no leaf, bucket,
    inner node or root can be read as another, and no two field lists frame
-   to the same bytes."
+   to the same bytes: a framed string is its UTF-8 length as 4 bytes
+   big-endian, then its bytes (briko.digest/sha256-framed with
+   :length-bytes 4)."
+  (:require [briko.digest :as digest])
   (:import (java.nio.charset StandardCharsets)
            (java.security MessageDigest)
-           (java.util Arrays HexFormat)))
+           (java.util Arrays)))
 
 (def format-version
   "The version of the tree and the root formula. A checkpoint of another
@@ -41,6 +44,9 @@
   64)
 
 (defn- frame!
+  "Adds the string `s` to `md` framed as briko.digest/sha256-framed frames
+   a part at :length-bytes 4, for the nodes that follow one framed tag
+   with raw child digests."
   [^MessageDigest md ^String s]
   (let [b (.getBytes (or s "") StandardCharsets/UTF_8)
         n (alength b)]
@@ -49,13 +55,10 @@
     (.update md b)))
 
 (defn- framed
-  "The sha256 of the length-framed strings `fields`."
+  "The sha256 of the length-framed strings `fields`, nil framed as the
+   empty string."
   ^bytes [fields]
-  (let [md (MessageDigest/getInstance "SHA-256")]
-    (doseq [f fields] (frame! md f))
-    (.digest md)))
-
-(defn- hex [^bytes b] (.formatHex (HexFormat/of) b))
+  (digest/sha256-framed (mapv #(or % "") fields) {:length-bytes 4}))
 
 (def ^:private empty-digest (framed ["kajero-merkle-empty/1"]))
 
@@ -174,7 +177,7 @@
   "The digest of the tree as sha256-<hex>, the same for the same set of
    leaves whatever order they were added in."
   [tree]
-  (str "sha256-" (hex (if tree (:digest tree) empty-digest))))
+  (str "sha256-" (digest/hex (if tree (:digest tree) empty-digest))))
 
 (defn lookup
   "The leaf whose record hash is `k`, or nil."
@@ -199,4 +202,4 @@
    digest of the actors file the verdicts were judged under (nil without
    one) and the tree's digest."
   [format-v actors tree-digest]
-  (str "sha256-" (hex (framed ["kajero-checkpoint-root" (str format-v) (or actors "") tree-digest]))))
+  (str "sha256-" (digest/hex (framed ["kajero-checkpoint-root" (str format-v) (or actors "") tree-digest]))))

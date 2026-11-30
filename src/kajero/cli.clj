@@ -18,11 +18,11 @@
                      checkpoints and never signs one"
   (:require [briko.json :as bj]
             [clojure.java.io :as io]
-            [clojure.pprint :as pp]
             [clojure.string :as str]
             [kajero.checkpoint :as checkpoint]
             [kajero.core :as k]
             [kajero.data :as data]
+            [kajero.print :as kp]
             [kajero.skills :as skills])
   (:gen-class))
 
@@ -197,7 +197,8 @@
     (if (= "skill" (first args))
       ;; a skill command reads no notebook, so it opens none
       (let [result (skill-command env (rest args))]
-        (pp/pprint result)
+        (print (kp/pretty result))
+        (flush)
         (shutdown-agents)
         (when (= 1 (:kajero/exit (meta result)))
           (System/exit 1)))
@@ -208,7 +209,8 @@
                                   :tik-root (env "KAJERO_TIK_ROOT")
                                   ;; reading checkpoints needs no signing key
                                   :checkpoint (some-> (checkpoint/settings env store) (dissoc :key))))]
-        (try (pp/pprint (run-command nb args))
+        (try (print (kp/pretty (run-command nb args)))
+             (flush)
              (finally (k/close! nb)))
         (shutdown-agents)))
     (catch clojure.lang.ExceptionInfo e
