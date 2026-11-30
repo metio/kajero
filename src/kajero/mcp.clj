@@ -28,7 +28,6 @@
    answers -32700 naming the rule in data.rule, and every hidden code point
    in an answer is written as \\uXXXX."
   (:require [briko.json :as bj]
-            [briko.loopback :as loopback]
             [briko.mcp :as rpc]
             [briko.mcp.http :as http]
             [briko.mcp.inflight :as inflight]
@@ -359,57 +358,37 @@
 
 ;; ------------------------------------------------------------ over HTTP
 
-(defn guard
-  "The guard of /mcp: anything on this machine can reach 127.0.0.1, so a
-   request needs the bearer `token` (401), and one carrying an Origin
-   other than this server's own on `port` is refused (403), which keeps a
-   web page from driving it through DNS rebinding. The Host is the page
-   server's to check (kajero.web/request-guard)."
-  [token port]
-  (let [cfg (loopback/config {:host "127.0.0.1" :port port})]
-    (fn [request]
-      (or (loopback/origin-refusal cfg request)
-          (loopback/bearer-refusal token request)))))
-
-(defn whole-responder
-  "A briko.mcp.http/Responder that answers in one piece, delivered to the
-   promise `result` as a response map: a stream of events becomes one
-   text/event-stream body, the notifications of the request and then its
-   response."
-  [result]
-  (let [events (StringBuilder.)
-        headers (volatile! nil)]
-    (reify http/Responder
-      (respond! [_ response] (deliver result response))
-      (open-stream! [_ hs] (vreset! headers hs))
-      (send-event! [_ data] (.append events (str "data: " data "\n\n")) true)
-      (close-stream! [_] (deliver result {:status 200 :headers @headers :body (str events)})))))
-
 (defn http-endpoint
   "The handler of /mcp, MCP's Streamable HTTP transport through
-   briko.mcp.http/serve!: a function from `{:method :headers :body}`,
-   headers lower-cased, to the response map, answered whole (see
-   `whole-responder`) on the thread that calls it. Writes are made as the
-   MCP `writer`, never as the writer of the pages. `token` is the bearer
-   token, refused unless it is an RFC 6750 token of at least 32
-   characters; `port` the port served. A legacy initialize opens a
-   session, whose id later requests must name in Mcp-Session-Id;
-   `overrides` replaces any of `options`, for tests."
+   briko.mcp.http/handler: a function from `{:method :headers :body}`,
+   headers lower-cased, to the response map, answered whole on the thread
+   that calls it. Writes are made as the MCP `writer`, never as the writer
+   of the pages. `token` is the bearer token, refused unless it is an RFC
+   6750 token of at least 32 characters; `port` the port served. A legacy
+   initialize opens a session, whose id later requests must name in
+   Mcp-Session-Id; `overrides` replaces any of `options`, for tests.
+
+   Anything on this machine can reach 127.0.0.1, so
+   briko.mcp.http/loopback-guard refuses a request carrying an Origin
+   other than this server's own (403), which keeps a web page from
+   driving it through DNS rebinding, and then one without the token
+   (401). The Host is the page server's to check
+   (kajero.web/request-guard).
+
+   Requests run under the in-flight registry of `options`: at most its
+   :max-requests at once (503 beyond), each answered with an error past
+   its deadline. A request of a legacy session is cancelled by
+   `notifications/cancelled` on that session; a request without a session
+   runs in a scope of its own, so two clients sending the same id neither
+   collide nor cancel each other."
   ([nb cfg] (http-endpoint nb cfg nil))
   ([nb {:keys [token writer port]} overrides]
-   (let [token (loopback/token token)
-         ;; No :inflight: briko keys a running request by its session and
-         ;; id, and a modern request has no session, so two clients'
-         ;; concurrent requests with one id would refuse each other.
-         opts (dissoc (merge (options nb writer) overrides) :inflight)
-         srv (server opts)
-         serve-opts {:guard (guard token port)
-                     :max-message-bytes max-message-bytes
-                     :sessions (:sessions opts)}]
-     (fn [request]
-       (let [result (promise)]
-         (http/serve! srv request (whole-responder result) serve-opts)
-         @result)))))
+   (let [{:keys [sessions inflight] :as opts} (merge (options nb writer) overrides)]
+     (http/handler (server opts)
+                   (cond-> {:guard (http/loopback-guard {:port port :token token})
+                            :max-message-bytes max-message-bytes
+                            :sessions sessions}
+                     inflight (assoc :inflight inflight))))))
 
 (defn -main
   "kajero mcp: the MCP server over stdio for the notebook KAJERO_DIR or

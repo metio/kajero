@@ -179,6 +179,13 @@ A request is held to the JSON-RPC and MCP rules before any tool runs:
   the server writes the answer of every request still running before it
   exits. A request still running five minutes later, the deadline every
   request runs under, is cancelled and answered nothing.
+- On `/mcp` at most 64 requests run at once and one more answers 503. A
+  request still running five minutes later is answered with -32603 and
+  `data.reason` `deadline`. A request of a legacy session is stopped by
+  `notifications/cancelled` on that session; a 2026-07-28 request has no
+  session, so two clients may send the same id at once, and it cannot be
+  cancelled, since its answer is written whole and a client that goes away
+  is not noticed before the request ends.
 - An unknown method answers -32601 in both eras.
 - Text that is not exactly one JSON value of at most 16 MiB answers -32700
   with the rule it broke in `data.rule` (`malformed`, `no-value`,
