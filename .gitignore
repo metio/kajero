@@ -1,11 +1,17 @@
 # SPDX-FileCopyrightText: The kajero Authors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.project
+.classpath
+.DS_Store
+.claude/settings.local.json
+.breto.local.edn
 .cpcache/
 .clj-kondo/.cache/
-.lsp/
-target/
-*.db
-/.eastwood
-# the SQLite-backed tik store the smoke run cites
-!/dev/smoke-tik/sqlite/tik.db
+.lsp/.cache/
+.nrepl-port
