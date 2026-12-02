@@ -13,6 +13,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+# The import leaves no __pycache__ beside the script.
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import ci_changes  # noqa: E402
