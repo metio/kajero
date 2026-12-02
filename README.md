@@ -241,6 +241,17 @@ a failure of tik itself. A verdict is reused for at most ten minutes, and
 only while the ticket's events and the store's trust files (`actors`, `pq-signers`, `signatures.edn`, `oidc.edn`,
 `roles.edn`, `delegation.edn`) are unchanged.
 
+Verifying reads the tik store's whole trust base and can take seconds, so
+no read waits for it. A cited ticket without a fresh verdict comes back at
+once with `verification` `pending`, its title and no stage, and one
+background thread verifies the pending tickets in batches through
+`tik.api/verify-tickets`; a later read shows `verified` with the stage, or
+`failed` with the reason under `problems`. The pages show a pending ticket
+as "verifying". The command line answers `kajero get` the same way, since
+a one-shot command has no later read; `kajero get --verify ID` waits for
+the verdicts instead. A citation in a write is checked for existence only
+and never waits for verification.
+
 ## Storage
 
 A notebook lives in one SQLite database (`KAJERO_DB`, default `notes.db`),

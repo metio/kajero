@@ -9,7 +9,7 @@
                                :git/sha "d18ed142c408e63036a571324c2c99c3631bf455"}
         ;; kajero.tik derives and verifies cited tickets in process through
         ;; tik.api; kajero.tik-store-test builds its tik stores with tik.cli
-        io.github.metio/tik {:git/sha "06d283472acc790c43eecc191b1aa297ac3343d9"}
+        io.github.metio/tik {:git/sha "063a0711706576c4f1619bda1f6d54612f8a65f3"}
         ;; briko.json and briko.mcp read and write JSON with it; cheshire
         ;; and jackson-core at the versions briko's tests declare, so
         ;; kajero runs briko on what briko tested

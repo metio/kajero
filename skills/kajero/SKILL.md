@@ -218,7 +218,10 @@ few seconds instead of reading the refusal as "none".
   verification), `definition-mismatch` (it no longer derives under the
   process definition it pinned), `tik-unavailable`, or the reason tik
   could not read it. Check such a ticket with tik itself before you rely
-  on it.
+  on it. Each ticket carries `verification`: `verified`, `failed`, or
+  `pending` while the notebook has not yet verified it. A pending ticket
+  shows no `current` yet; read the entry again a few seconds later
+  rather than taking the missing stage as a problem.
 - `kajero_write` returns `similar` entries with the same title or labels.
   When one of them covers your finding, revise it and leave the new entry
   unused, or link the two.

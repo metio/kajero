@@ -364,8 +364,13 @@
             (let [{:keys [out err]} @(run {:env sqlite :out :string :err :string} "get" id)
                   got (edn/read-string out)]
               (check! (= :verified (keyword (name (:signature got)))) "it reads from SQLite as verified" what err)
-              (check! (= [{:ticket known :title "Smoke ticket" :current ["done"] :process "citation"}] (:tickets got))
-                      "the entry shows the ticket's title and the stage tik derives, verified" what (pr-str (:tickets got)))))
+              (check! (= [{:ticket known :title "Smoke ticket" :process "citation" :verification :pending}] (:tickets got))
+                      "a plain get shows the ticket's title at once, pending, with no stage" what (pr-str (:tickets got))))
+            (let [{:keys [out err]} @(run {:env sqlite :out :string :err :string} "get" id "--verify")
+                  got (edn/read-string out)]
+              (check! (= [{:ticket known :title "Smoke ticket" :current ["done"] :process "citation" :verification :verified}]
+                         (:tickets got))
+                      "get --verify shows the stage tik derives, verified" what (str (pr-str (:tickets got)) err))))
           (let [{:keys [exit err]} (write unknown)]
             (check! (and (= 1 exit) (str/includes? err unknown)) "a citation of a ticket tik does not know is refused" what))))
         ;; a revision changed after it was signed
