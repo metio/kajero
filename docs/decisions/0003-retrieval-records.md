@@ -121,3 +121,4 @@ Three facts of the current design decide where such records can live:
 - Should ranking use usage after all, and if so only as a tie-break?
 - Is 180 days the right retention?
 - Should page views count as opens, or only MCP and CLI reads?
+
