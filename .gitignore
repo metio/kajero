@@ -15,3 +15,9 @@
 .clj-kondo/.cache/
 .lsp/.cache/
 .nrepl-port
+.lsp/
+target/
+*.db
+/.eastwood
+# the SQLite-backed tik store the smoke run cites
+!/dev/smoke-tik/sqlite/tik.db
