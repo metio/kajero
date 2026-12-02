@@ -12,7 +12,14 @@
    grants) and its pinned process definition is the one it derives under.
    Otherwise the ticket is shown with its title and the reasons under
    :problems, and without :current, so a page never presents a stage as if
-   it held."
+   it held.
+
+   Verification reads the store's whole trust base and can take seconds,
+   so a read never waits for it: a ticket without a fresh verdict is shown
+   as :verification :pending, with its title and without :current, while
+   one background thread verifies the pending tickets in batches through
+   tik.api/verify-tickets. :verification is :verified once the verdict
+   holds, and :failed when it does not, with the reason under :problems."
   (:require [briko.digest :as digest]
             [briko.lru :as lru]
             [clojure.java.io :as io]
@@ -37,12 +44,17 @@
     "The ticket `id` to show beside an entry, or nil when there is none.")
   (for-write [lookup id]
     "The ticket `id` when it exists, for checking a citation before it is
-     written, or nil when it does not."))
+     written, or nil when it does not.")
+  (prefetch! [lookup ids]
+    "Prepares the verdicts of `ids` before they are shown one by one: a
+     lookup that verifies in the calling thread verifies them together,
+     one that verifies in the background queues them together."))
 
 (extend-protocol Lookup
   clojure.lang.IFn
   (for-display [f id] (f id))
-  (for-write [f id] (f id)))
+  (for-write [f id] (f id))
+  (prefetch! [_ _] nil))
 
 (defn- api-type
   "The tik.api refusal type of `e`, or nil when `e` is no tik.api refusal."
@@ -86,6 +98,37 @@
    other tickets, so a change there is seen at the latest after this long."
   600000)
 
+(def batch-bound
+  "The most tickets one tik.api/verify-tickets call verifies."
+  256)
+
+(def queue-bound
+  "The most tickets waiting for the background verifier. A ticket that
+   finds the queue full stays pending and is queued again when it is read
+   again."
+  4096)
+
+(defn- refusal-problem
+  "The problem shown for a tik.api refusal type."
+  [t]
+  (case t
+    (:tik.api/not-a-store :tik.api/ambiguous-store :tik.api/backend-unavailable) unavailable
+    (name t)))
+
+(defn- daemon-executor
+  "One worker thread, which ends after a minute without work, so an idle
+   lookup holds no thread and a forgotten one never keeps the JVM alive."
+  ^java.util.concurrent.ThreadPoolExecutor []
+  (let [n (java.util.concurrent.atomic.AtomicLong.)
+        factory (reify java.util.concurrent.ThreadFactory
+                  (newThread [_ r]
+                    (doto (Thread. ^Runnable r (str "kajero-tik-verify-" (.incrementAndGet n)))
+                      (.setDaemon true))))]
+    (doto (java.util.concurrent.ThreadPoolExecutor.
+           1 1 60 java.util.concurrent.TimeUnit/SECONDS
+           (java.util.concurrent.LinkedBlockingQueue.) factory)
+      (.allowCoreThreadTimeOut true))))
+
 (defn store-lookup
   "The lookup of the tik store at `tik-root` (the directory holding
    tickets/ or tik.db), read in process through tik.api.
@@ -98,27 +141,37 @@
 
    - for-write answers {:ticket id} when the store holds the ticket, nil
      when it does not, and throws :kajero/tik-unavailable when the store
-     cannot be read.
-   - for-display answers {:ticket :title :process :current} for a ticket
-     whose stage can be trusted (see the namespace docstring), the same
-     without :current and with :problems for one whose stage cannot, and
-     nil for a ticket the store does not hold. A problem is
-     \"definition-mismatch\", \"unverified\", `unavailable`, or the name of
-     the tik.api refusal (too-large, unreadable, definition-missing,
-     malformed-roles, underivable). An exception that is no tik.api
-     refusal is a bug in tik; for display it shows as \"tik-error\", so
-     one ticket cannot fail every page citing it.
+     cannot be read. It needs only the ticket's existence and never
+     verifies.
+   - for-display answers {:ticket :title :process :verification} and
+     :current for a ticket whose stage can be trusted (see the namespace
+     docstring), the same without :current and with :problems for one
+     whose stage cannot, and nil for a ticket the store does not hold.
+     :verification is :verified, :failed, or :pending while no fresh
+     verdict exists. A problem is \"definition-mismatch\", \"unverified\",
+     `unavailable`, or the name of the tik.api refusal (too-large,
+     unreadable, definition-missing, malformed-roles, underivable). An
+     exception that is no tik.api refusal is a bug in tik; for display it
+     shows as \"tik-error\", so one ticket cannot fail every page citing it.
 
-   Verification verdicts are remembered per ticket, keyed by the ids of its
-   events and the digests of the trust files, for `verify-ttl-ms` at most,
-   because tik.api/verify-ticket reads every ticket of the store to find
-   the identity registry. `clock` is the briko.clock Clock the verdicts
-   expire on (see briko.lru/cache), for tests.
+   A verdict is remembered per ticket, keyed by the ids of the events it
+   judged and the digests of the trust files, for `verify-ttl-ms` at most,
+   because identity bindings and delegations live in other tickets. With
+   :verify :background (the default) a ticket without a fresh verdict is
+   queued, de-duplicated and bounded by `queue-bound`, for one worker
+   thread that verifies up to `batch-bound` tickets per
+   tik.api/verify-tickets call; with :verify :sync, for a one-shot command
+   that has no later read, for-display and prefetch! verify in the calling
+   thread. `verify-batch` replaces tik.api/verify-tickets (store, ids ->
+   results), and `clock` the briko.clock Clock the verdicts expire on (see
+   briko.lru/cache), for tests.
 
    There is no timeout: a lookup runs no process, and every read is bounded
    by tik.api's limits (1 MiB per event, 20000 events, 64 MiB per ticket,
    4 MiB per configuration or definition file), refused before reading."
-  [tik-root & [{:keys [clock bound verify-ttl] :or {bound 1024 verify-ttl verify-ttl-ms}}]]
+  [tik-root & [{:keys [clock bound verify-ttl verify verify-batch]
+                :or {bound 1024 verify-ttl verify-ttl-ms verify :background
+                     verify-batch api/verify-tickets}}]]
   (let [handle (atom nil)
         store! (fn []
                  (or @handle
@@ -126,13 +179,63 @@
                        (reset! handle h)
                        h)))
         verdicts (lru/cache bound (cond-> {:ttl-ms verify-ttl} clock (assoc :clock clock)))
-        verified (fn [store id]
-                   (let [k [(mapv :event/id (api/ticket store id)) (config-digest tik-root)]]
-                     (or (when-let [[{:keys [key ok]}] (lru/lookup verdicts id)]
-                           (when (= key k) [ok]))
-                         (let [ok (verified? (api/verify-ticket store id))]
-                           (lru/put! verdicts id {:key k :ok ok})
-                           [ok]))))]
+        events-key (fn [store id] (set (map :event/id (api/ticket store id))))
+        fresh (fn [store id]
+                (when-let [[{:keys [events config] :as v}] (lru/lookup verdicts id)]
+                  (when (and (= config (config-digest tik-root)) (= events (events-key store id)))
+                    v)))
+        verify-now! (fn [ids]
+                      (when (seq ids)
+                        (let [store (store!)
+                              config (config-digest tik-root)
+                              results (try (verify-batch store (vec ids))
+                                           (catch ExceptionInfo e
+                                             (let [p (if-let [t (api-type e)] (refusal-problem t) "tik-error")]
+                                               (mapv (fn [id] {:ref id :refused {:problem p}}) ids)))
+                                           (catch Exception _
+                                             (mapv (fn [id] {:ref id :refused {:problem "tik-error"}}) ids)))]
+                          (doseq [[id r] (map vector ids results)]
+                            (lru/put! verdicts id
+                                      (if-let [{:keys [type problem]} (:refused r)]
+                                        ;; keyed like a verdict, so a refusal is not
+                                        ;; asked again until the ticket changes
+                                        {:events (try (events-key store id) (catch Exception _ nil))
+                                         :config config :ok false
+                                         :problem (or problem (refusal-problem type))}
+                                        {:events (set (map :event (:events r))) :config config
+                                         :ok (verified? r)}))))))
+        queue (atom {:ids [] :queued #{} :running? false})
+        executor (delay (daemon-executor))
+        drain (fn drain []
+                (let [[{waiting :ids}] (swap-vals! queue update :ids #(vec (drop batch-bound %)))
+                      batch (vec (take batch-bound waiting))]
+                  (try (verify-now! batch)
+                       (catch Exception _ nil))
+                  ;; a ticket stays queued while it is verified, so a read
+                  ;; meanwhile does not queue it twice; the worker stops only
+                  ;; when nothing arrived meanwhile, so none is left waiting
+                  (when (:running? (swap! queue (fn [q] (-> q
+                                                            (update :queued #(reduce disj % batch))
+                                                            (assoc :running? (boolean (seq (:ids q))))))))
+                    (recur))))
+        enqueue! (fn [ids]
+                   (let [[before after] (swap-vals! queue
+                                                    (fn [q]
+                                                      (let [new (->> ids
+                                                                     (remove (:queued q))
+                                                                     distinct
+                                                                     (take (max 0 (- queue-bound (count (:queued q))))))]
+                                                        (-> q
+                                                            (update :ids into new)
+                                                            (update :queued into new)
+                                                            (assoc :running? (or (:running? q) (boolean (seq new))))))))]
+                     (when (and (:running? after) (not (:running? before)))
+                       (.execute ^java.util.concurrent.Executor @executor ^Runnable drain))))
+        ;; a ticket that cannot be read is left to for-display, which
+        ;; derives it first and shows the refusal
+        unverified (fn [store ids] (into [] (comp (distinct)
+                                                  (remove #(try (fresh store %) (catch Exception _ true))))
+                                         ids))]
     (reify Lookup
       (for-write [_ id]
         (try
@@ -146,6 +249,14 @@
               (throw (ex-info (str "the tik store cannot be read: " (ex-message e))
                               {:reason :kajero/tik-unavailable :ticket id} e))
               (throw e)))))
+      (prefetch! [_ ids]
+        (try
+          (let [store (store!)
+                ids (filterv #(re-matches uuid-pattern (str %)) ids)
+                todo (unverified store ids)]
+            (if (= :sync verify) (verify-now! todo) (enqueue! todo)))
+          ;; for-display names what went wrong, ticket by ticket
+          (catch Exception _ nil)))
       (for-display [_ id]
         (try
           (when-not (re-matches uuid-pattern (str id))
@@ -153,13 +264,19 @@
           (let [store (store!)
                 d (api/derive store id {:allow-unpinned-definition true})
                 {:keys [pinned derived-under]} (:definition d)
+                v (or (fresh store id)
+                      (if (= :sync verify)
+                        (do (verify-now! [id]) (fresh store id))
+                        (do (enqueue! [id]) nil)))
                 problems (cond-> []
                            (not= pinned derived-under) (conj "definition-mismatch")
-                           (not (first (verified store id))) (conj "unverified"))]
+                           (and v (:problem v)) (conj (:problem v))
+                           (and v (not (:problem v)) (not (:ok v))) (conj "unverified"))]
             (cond-> {:ticket id
                      :title (:title d)
-                     :process (some-> (get-in d [:rules :process]) name)}
-              (empty? problems) (assoc :current (mapv name (:current d)))
+                     :process (some-> (get-in d [:rules :process]) name)
+                     :verification (cond (nil? v) :pending (:ok v) :verified :else :failed)}
+              (and v (:ok v) (empty? problems)) (assoc :current (mapv name (:current d)))
               (seq problems) (assoc :problems problems)))
           (catch ExceptionInfo e
             (case (api-type e)
@@ -200,8 +317,14 @@
   (let [c (lru/cache bound (cond-> {:ttl-ms ttl-ms} clock (assoc :clock clock)))
         written (lru/cache bound)
         remembered (fn [id] (lru/lookup c id))
-        ask! (fn [id] (lru/put! c id (for-display inner id)))]
+        ask! (fn [id]
+               (let [t (for-display inner id)]
+                 ;; a pending ticket is asked again on the next read, which
+                 ;; finds the verdict as soon as the worker has it
+                 (if (= :pending (:verification t)) t (lru/put! c id t))))]
     (reify Lookup
+      (prefetch! [_ ids]
+        (prefetch! inner (remove remembered ids)))
       (for-display [_ id]
         (if-let [[t] (remembered id)] t (ask! id)))
       (for-write [_ id]

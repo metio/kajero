@@ -178,5 +178,15 @@
   (let [usage @#'cli/usage]
     (doseq [{:keys [path options]} @#'cli/commands]
       (is (str/includes? usage (str "  " (str/join " " path))) (pr-str path))
-      (doseq [o options]
-        (is (str/includes? usage (str "[--" (name o) " ")) (pr-str [path o]))))))
+      (doseq [o options
+              :let [switch? (= :boolean (:coerce (get @#'cli/option-specs o)))]]
+        (is (str/includes? usage (str "[--" (name o) (if switch? "]" " "))) (pr-str [path o]))))))
+
+(deftest get-takes-verify-as-a-switch
+  (let [nb (notebook)
+        {:keys [entry]} (with-redefs [cli/writer (constantly {:actor "seb"})]
+                          (#'cli/run-command nb ["write" "t" "--label" "kind=fact"]))]
+    (is (= entry (:entry (#'cli/run-command nb ["get" "--verify" entry]))))
+    (is (= entry (:entry (#'cli/run-command nb ["get" entry]))))
+    (is (= [true] (mapv #(get (nth (#'cli/parse %) 2) :verify) [["get" "--verify" "x"]])))
+    (is (not (get (nth (#'cli/parse ["get" "x"]) 2) :verify)))))

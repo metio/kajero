@@ -103,6 +103,10 @@
    :signing :optional|:required, :actors \"allowed_signers\", and :tik-root, the
    tik store whose tickets evidence may cite as tik:<id>. :tik-status replaces
    the lookup of a ticket, and :check the signature check, for tests.
+   :tik-verify is :background (the default: a read shows a cited ticket
+   pending until a background thread has verified it) or :sync (a read
+   waits for the verdicts, for a one-shot command) - see
+   kajero.tik/store-lookup.
 
    The store sits behind an in-memory index - see kajero.index - whose
    :refresh-ms says how old it may get before a read picks up what other
@@ -121,7 +125,8 @@
    the notebook - see kajero.usage: in the database's usage tables, or in
    <dir>.usage.edn next to a flat-file notebook. The counts are held in
    memory until flush! or close! writes them."
-  [{:keys [signing actors tik-root tik-status dir refresh-ms index? check checkpoint warm-up] :or {signing :optional index? true} :as opts}]
+  [{:keys [signing actors tik-root tik-status tik-verify dir refresh-ms index? check checkpoint warm-up]
+    :or {signing :optional index? true tik-verify :background} :as opts}]
   (let [s (store/open opts)
         verifier (verify/verifier actors (cond-> {} check (assoc :check check)))
         ck (when (and checkpoint index?) (prepare-checkpoints checkpoint verifier))
@@ -141,7 +146,7 @@
             :checkpoints ck
             :citations (atom nil)
             :usage (usage/recorder (if dir (usage/file-log (usage/beside dir)) (usage/sqlite-log (:conn s))))
-            :tik-status (or tik-status (when tik-root (tik/cached (tik/store-lookup tik-root))))}]
+            :tik-status (or tik-status (when tik-root (tik/cached (tik/store-lookup tik-root {:verify tik-verify}))))}]
     (when-not (= :background warm-up) (warm-up! nb))
     nb))
 
@@ -181,8 +186,10 @@
   "The tickets an entry's records cite, with their title and current stages
    when the notebook is bound to a tik store."
   [{:keys [tik-status]} records]
-  (vec (for [id (distinct (mapcat (comp tik/ticket-ids :evidence) records))]
-         (or (when tik-status (tik/for-display tik-status id)) {:ticket id}))))
+  (let [ids (distinct (mapcat (comp tik/ticket-ids :evidence) records))]
+    (when tik-status (tik/prefetch! tik-status ids))
+    (vec (for [id ids]
+           (or (when tik-status (tik/for-display tik-status id)) {:ticket id})))))
 
 (defn- refuse!
   [reason message data]
