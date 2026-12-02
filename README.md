@@ -643,3 +643,7 @@ refused; write it as `--body='- item'`. A positional such as a title that
 starts with `-` is read as an option and refused; put it after `--`. `--since` must be a day `YYYY-MM-DD`
 and `--min` a positive whole number. Scripts that call `kajero` with any of
 these need the corrected arguments.
+
+## License
+
+[AGPL-3.0-or-later](LICENSES/AGPL-3.0-or-later.txt).
