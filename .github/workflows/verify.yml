@@ -42,7 +42,7 @@ jobs:
     # toolchain .breto.edn names. Pinned to a release SHA, which Renovate
     # bumps through the version comment.
     name: Clojure
-    uses: metio/ci/.github/workflows/clojure.yml@bcc4e29d2a3b858820c7eab6d4a7cbf39a0b351d # 2026.11.30072115
+    uses: metio/ci/.github/workflows/clojure.yml@5a98471e629a47fe630ab51db4effe06c2675643 # 2026.12.4221721
     with:
       kondo-paths: src test
   native:
