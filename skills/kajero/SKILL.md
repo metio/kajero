@@ -222,6 +222,15 @@ few seconds instead of reading the refusal as "none".
   `pending` while the notebook has not yet verified it. A pending ticket
   shows no `current` yet; read the entry again a few seconds later
   rather than taking the missing stage as a problem.
+- Never write a credential. A write whose title, body, labels, data or
+  evidence carries one - a private key block, an access token (GitHub,
+  GitLab, Cloudflare, Slack, AWS, a JWT, ...), an age secret key or a
+  password in a URL - is refused with `secret`, naming the `field`, the
+  `rule` and, in `findings`, where each one sits (a line, an evidence
+  item, a data path), never the value. Replace the value with a
+  placeholder such as `<redacted>` or `$TOKEN` and write again; there is
+  no override. Observations, retirements and pages are checked the same
+  way.
 - `kajero_write` returns `similar` entries with the same title or labels.
   When one of them covers your finding, revise it and leave the new entry
   unused, or link the two.

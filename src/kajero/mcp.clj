@@ -74,13 +74,13 @@
     :description "Every label in use with its count. Read it before writing, to reuse the labels others chose."
     :inputSchema {:type "object" :properties {}}}
    {:name "kajero_write"
-    :description "Write a new entry about one topic. Returns its id, warnings for labels nobody used before, and existing entries that look the same - revise one of those instead of keeping a duplicate. After a survey, write a kind=coverage entry with the subject's labels whose data names :question, :population, :method and :asked (YYYY-MM-DD), even when it found nothing."
+    :description "Write a new entry about one topic. Returns its id, warnings for labels nobody used before, and existing entries that look the same - revise one of those instead of keeping a duplicate. After a survey, write a kind=coverage entry with the subject's labels whose data names :question, :population, :method and :asked (YYYY-MM-DD), even when it found nothing. A write carrying a credential (a private key, an access token, a password in a URL) in its title, body, labels, data or evidence is refused as secret, naming the field and rule but never the value; replace it with a placeholder."
     :inputSchema {:type "object"
                   :properties (merge {:title {:type "string"} :body {:type "string" :description "Markdown"}}
                                      labels-arg evidence-arg data-arg)
                   :required ["title" "labels"]}}
    {:name "kajero_revise"
-    :description "Write a new revision of an entry. base must be its current revision; a stale base is refused with the current one, so re-read and retry. What is left out stays as it was."
+    :description "Write a new revision of an entry. base must be its current revision; a stale base is refused with the current one, so re-read and retry. What is left out stays as it was. A revision is refused as secret when what it changes carries a credential."
     :inputSchema {:type "object"
                   :properties (merge entry-arg
                                      {:base {:type "string"} :title {:type "string"} :body {:type "string"}}
@@ -212,13 +212,15 @@
    (call-checked nb writer session tool (resolve-ids nb args))))
 
 (defn- refusal
-  "A refusal as a tool error carries it: its reason, its message and, for
-   a stale base, the current revision. briko's refusals of arguments carry
-   their reason too, such as unknown-parameter."
+  "A refusal as a tool error carries it: its reason, its message, for a
+   stale base the current revision, and for a secret the field, rule and
+   findings that name where it sits without its text. briko's refusals of
+   arguments carry their reason too, such as unknown-parameter."
   [e]
   (let [{:keys [reason current]} (ex-data e)]
     (cond-> {:refused (some-> reason name) :message (ex-message e)}
-      current (assoc :current current))))
+      current (assoc :current current)
+      (= :kajero/secret reason) (merge (select-keys (ex-data e) [:field :rule :findings])))))
 
 (defn- refusal-text
   "The JSON text of `refusal`."
