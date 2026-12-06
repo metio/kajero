@@ -40,6 +40,23 @@
                      "a host with a scheme" (assoc-in valid [:url :hosts] #{"https://github.com"})}]
     (is (= :kajero/bad-evidence-config (refusal #(config/config c))) label)))
 
+(def ^:private github {:token-file "/etc/kajero/github-token" :owners #{"metio"} :max-bytes 1048576 :reserve 100})
+
+(deftest a-github-configuration-is-closed
+  (is (= {:github github} (config/config {:github github})))
+  (doseq [[label c] {"a relative token file" (assoc github :token-file "github-token")
+                     "a token in the file itself" (assoc github :token "x")
+                     "another API host" (assoc github :api "https://evil.example")
+                     "turning off the public-address check" (assoc github :public-only? false)
+                     "no token file" (dissoc github :token-file)
+                     "an owner that is a path" (assoc github :owners #{"metio/kajero"})
+                     "an empty owner set" (assoc github :owners #{})
+                     "a body limit over 4 MiB" (assoc github :max-bytes 4194305)
+                     "a lifetime under a minute" (assoc github :ttl-ms 59999)
+                     "requests closer than 100 ms" (assoc github :min-interval-ms 99)
+                     "a reserve over 5000" (assoc github :reserve 5001)}]
+    (is (= :kajero/bad-evidence-config (refusal #(config/config {:github c}))) label)))
+
 (deftest a-configuration-file-is-read-as-edn
   (let [dir (temp/temp-dir)
         f (str dir "/evidence.edn")]
