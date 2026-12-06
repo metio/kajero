@@ -4,8 +4,8 @@
 # The runtime image of kajero. kajero itself is built outside this file: the
 # workflows compile the GraalVM native binary with the toolchain .breto.edn
 # names (sh dev/build-native.sh, as developers do) and this file only
-# packages target/kajero, so the image holds no build tooling and the binary
-# is the one the smoke tests ran.
+# packages target/kajero and the SQLite library of its uberjar, so the image
+# holds no build tooling and the binary is the one the smoke tests ran.
 #
 # The binary links glibc dynamically and everything else statically
 # (--static-nolibc), so its base is distroless/base: glibc, libcrypto, CA
@@ -47,6 +47,12 @@ COPY --from=tools /out/ /
 # Owned by root and writable by nobody else, so the service cannot replace
 # the programs it runs.
 COPY --chown=0:0 --chmod=0755 target/kajero /usr/local/bin/kajero
+# The SQLite library sqlite-jdbc loads. The binary carries it too and
+# writes it to /tmp to load it from there, which fails where /tmp is
+# mounted noexec, as docker's --tmpfs is by default; sqlite-jdbc then loads
+# this copy from the library path. The workflows take it from the uberjar
+# the binary was built from, so both are the same sqlite-jdbc release.
+COPY --chown=0:0 --chmod=0644 target/libsqlitejdbc.so /usr/lib/libsqlitejdbc.so
 # The notebook's directory, owned by the service user and closed to
 # everybody else. A named volume mounted here starts with this owner and
 # mode; any other volume must give the service user the same.

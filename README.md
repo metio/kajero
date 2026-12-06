@@ -541,7 +541,9 @@ container's arguments. Run it with a read-only root file system:
   and must be writable by uid 65532. A new named volume takes the directory's
   owner and mode (`0700`) from the image; other volumes need them set.
 - `/tmp` must be writable (a `tmpfs`): `ssh-keygen` hands its output back
-  through named pipes made there.
+  through named pipes made there. It may be mounted `noexec`, as docker's
+  `--tmpfs` is by default: SQLite's library then loads from `/usr/lib` in
+  the image, after a logged failure to load the copy it wrote to `/tmp`.
 - Keys, the actors file, the token store, token files, the users file, the
   OIDC client secret and the TLS key are files the variables name. kajero
   refuses the secret ones unless uid 65532 owns them and nobody else can read
@@ -560,7 +562,8 @@ machine, run it in the host's network namespace and let agents connect to
 ```sh
 docker volume create kajero
 docker run --detach --name kajero --network host \
-  --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+  --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev \
+  --cap-drop ALL --security-opt no-new-privileges \
   --volume kajero:/var/lib/kajero \
   --volume /srv/kajero/etc:/etc/kajero:ro \
   --env KAJERO_ACTORS=/etc/kajero/allowed_signers \

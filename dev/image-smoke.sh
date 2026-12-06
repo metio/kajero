@@ -6,8 +6,8 @@
 #
 # CONTAINER_ENGINE names the engine, docker by default (podman works too).
 # Every container runs the way the README tells operators to run it: a
-# read-only root file system with a tmpfs on /tmp, every capability dropped
-# and no new privileges. It checks that
+# read-only root file system with a tmpfs on /tmp that executes nothing,
+# every capability dropped and no new privileges. It checks that
 #
 # - the image runs as 65532:65532 and carries no shell;
 # - serve starts on a fresh named volume, which takes the owner and mode
@@ -52,7 +52,7 @@ hardened() {
 	if [ "$engine" = podman ]; then
 		set -- --userns=host "$@"
 	fi
-	"$engine" run --rm --read-only --tmpfs /tmp --cap-drop ALL \
+	"$engine" run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev --cap-drop ALL \
 		--security-opt no-new-privileges "$@"
 }
 
@@ -67,7 +67,7 @@ ok "the image carries no shell"
 
 "$engine" volume create "$volume" >/dev/null
 
-set -- --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges
+set -- --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev --cap-drop ALL --security-opt no-new-privileges
 if [ "$engine" = podman ]; then
 	set -- --userns=host "$@"
 fi

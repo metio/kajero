@@ -66,6 +66,7 @@ jobs:
         run: bb dev/smoke.clj java --enable-native-access=ALL-UNNAMED -jar target/kajero.jar
       - name: Smoke-test the container image
         run: |
+          unzip -p target/kajero.jar org/sqlite/native/Linux/x86_64/libsqlitejdbc.so > target/libsqlitejdbc.so
           docker build --tag kajero:release --file Containerfile .
           sh dev/image-smoke.sh kajero:release
       - name: Assemble the release artifacts
@@ -107,11 +108,12 @@ jobs:
         with:
           name: dist
           path: dist
-      - name: Check the binary against its checksum and put it where the Containerfile reads it
+      - name: Check the binary and uberjar against their checksums and put them where the Containerfile reads them
         run: |
-          ( cd dist && sha256sum --check --strict --ignore-missing SHA256SUMS )
+          ( cd dist && sha256sum --check --strict SHA256SUMS )
           mkdir -p target
           install -m 0755 dist/kajero-linux-amd64-glibc target/kajero
+          unzip -p dist/kajero.jar org/sqlite/native/Linux/x86_64/libsqlitejdbc.so > target/libsqlitejdbc.so
       - id: image
         name: Build, push and sign the container image
         # Builds the Containerfile with buildx, pushes <image>:<version> and
