@@ -985,7 +985,7 @@ deletes an object.
 The endpoints follow the forms the providers document and were not tested
 against the services themselves; kajero's tests run against an in-process
 S3 fake, and a backup and restore of a copy of a real notebook was
-rehearsed against MinIO. A Hetzner Storage Box speaks SFTP,
+rehearsed against rclone's `serve s3` server. A Hetzner Storage Box speaks SFTP,
 SMB and WebDAV, not S3; it can hold a backup as a directory notebook
 (`kajero sync ~/notes /mnt/storage-box/notes` on a mounted box).
 
