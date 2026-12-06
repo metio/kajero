@@ -3,15 +3,16 @@
 (ns kajero.evidence
   "Evidence that kajero checks. An evidence item is a string; a resolver
    recognises the items of one kind - tik tickets, Git commits,
-   digest-pinned URLs - and says what they cite and whether that holds. An
-   item no configured resolver recognises stays opaque text, shown as it
-   was written and checked by nobody.
+   digest-pinned URLs, GitHub pull requests and issues - and says what
+   they cite and whether that holds. An item no configured resolver
+   recognises stays opaque text, shown as it was written and checked by
+   nobody.
 
    A resolver is one small value with five operations (`Resolver`), so a
    kind of evidence is added by writing one and listing it in the
    notebook's resolvers, without touching the others:
 
-   - `kind` names it (\"tik\", \"git\", \"url\");
+   - `kind` names it (\"tik\", \"git\", \"url\", \"github\");
    - `cites` reads one evidence item into the reference it cites, or nil
      when the item is not of this kind. It is pure and fast: it runs on
      every read and write;
@@ -114,12 +115,16 @@
    - :verify, :background (the default: a reference without a fresh result
      is :pending and queued for one daemon thread) or :sync (the check runs
      in the calling thread, for a one-shot command with no later read);
-   - :clock, the briko.clock Clock results expire on, for tests.
+   - :clock, the briko.clock Clock results expire on, for tests;
+   - :ttl-of, a function of a result to how long that result is reused
+     in milliseconds, a positive int, or nil for :ttl-ms, for a kind
+     whose results age at different rates (a merged pull request stays
+     merged; a refusal under a rate limit should end with the limit).
 
    A check that throws gives :unverifiable with the reason \"internal
    error\", so one reference cannot fail every read citing it. A result
    never carries more than `check` returned, :evidence and :kind."
-  [{kind-name :kind read-ref :cites key-of :key :keys [check ttl-ms bound verify clock]
+  [{kind-name :kind read-ref :cites key-of :key :keys [check ttl-ms ttl-of bound verify clock]
     :or {key-of identity bound default-bound verify :background}}]
   (let [results (lru/cache bound (cond-> {:ttl-ms ttl-ms} clock (assoc :clock clock)))
         shown (fn [ref r] (merge r {:evidence (:evidence ref) :kind kind-name}))
@@ -127,7 +132,8 @@
                  (let [r (try (check ref)
                               (catch Exception _
                                 {:verification :unverifiable :reason "internal error"}))]
-                   (lru/put! results (key-of ref) r)))
+                   (lru/put! results (key-of ref) r
+                             (when-let [t (when ttl-of (ttl-of r))] {:ttl-ms t}))))
         queue (atom {:refs [] :queued #{} :running? false})
         executor (delay (daemon-executor (str "kajero-evidence-" kind-name)))
         drain (fn drain []
