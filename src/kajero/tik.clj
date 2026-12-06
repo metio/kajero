@@ -23,6 +23,7 @@
   (:require [briko.digest :as digest]
             [briko.lru :as lru]
             [clojure.java.io :as io]
+            [kajero.evidence :as ev]
             [tik.api :as api]
             ;; tik.api resolves the SQLite driver of a tik.db store at run
             ;; time; requiring it here loads it when the native image is
@@ -34,10 +35,15 @@
 
 (def ^:private ref-pattern (re-pattern (str "^tik:(" uuid-pattern ")$")))
 
+(defn- cited-id
+  "The ticket id the evidence string `item` cites, or nil."
+  [item]
+  (second (re-matches ref-pattern item)))
+
 (defn ticket-ids
   "The ticket ids an evidence list cites, in order."
   [evidence]
-  (into [] (comp (keep #(second (re-matches ref-pattern (str %)))) (distinct)) evidence))
+  (into [] (comp (keep #(cited-id (str %))) (distinct)) evidence))
 
 (defprotocol Lookup
   (for-display [lookup id]
@@ -335,3 +341,24 @@
             :else (let [t (for-write inner id)]
                     (when t (lru/put! written id t))
                     t)))))))
+
+(defn resolver
+  "tik tickets as a kind of evidence (see kajero.evidence): an item
+   tik:<full ticket id> cites the ticket. `lookup` is the Lookup of the
+   bound store, or nil for a notebook bound to none.
+
+   With a lookup, a write citing a ticket the store does not hold is
+   refused with :kajero/no-ticket, and a ticket is shown as `for-display`
+   answers it. Without one, a write takes every citation unchecked and a
+   ticket is shown as {:ticket id} alone."
+  [lookup]
+  (reify ev/Resolver
+    (kind [_] "tik")
+    (cites [_ item] (cited-id item))
+    (admit! [_ id]
+      (when (and lookup (not (for-write lookup id)))
+        (throw (ex-info (str "the tik store holds no ticket " id) {:reason :kajero/no-ticket :ticket id}))))
+    (prefetch! [_ ids]
+      (when lookup (prefetch! lookup ids)))
+    (resolve-ref [_ id]
+      (or (when lookup (for-display lookup id)) {:ticket id}))))

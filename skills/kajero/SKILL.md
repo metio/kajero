@@ -233,6 +233,25 @@ few seconds instead of reading the refusal as "none".
   `pending` while the notebook has not yet verified it. A pending ticket
   shows no `current` yet; read the entry again a few seconds later
   rather than taking the missing stage as a problem.
+- Cite a commit or a fetched page in a form the notebook can check, as
+  its own evidence item:
+  - `git:<owner>/<repo>@<full commit id>`, such as
+    `git:metio/kajero@6b5fe5ebe842ae3c0ae209e8ca2725132b1ac406`. Use the
+    40-character id (`git rev-parse HEAD`); an abbreviated id stays plain
+    text. `<owner>/<repo>@<full id>` alone as the item is read the same
+    way for a repository the server knows.
+  - `url:<https URL>#sha256=<hex digest of the body>`, for a page or file
+    whose exact bytes back the claim (`curl -sL <url> | sha256sum`). The
+    fragment is the pin and never reaches the server.
+
+  Where the server is configured for them, `kajero_get` lists these under
+  `evidence-checks`, each with `verification` - `verified`, `failed` (the
+  commit is missing or off the default branch, or the page now serves
+  other bytes), `unverifiable` (the server could not check it) or
+  `pending` - and a `reason`. The checks are advisory: a write is never
+  refused for them, and other evidence stays as you wrote it. Keep the
+  prose around a commit (what it changed, which pull request) in the
+  body, so a reader without the check still understands it.
 - Never write a credential. A write whose title, body, labels, data or
   evidence carries one - a private key block, an access token (GitHub,
   GitLab, Cloudflare, Slack, AWS, a JWT, ...), an age secret key or a

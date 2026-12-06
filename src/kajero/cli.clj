@@ -14,6 +14,10 @@
      KAJERO_TIK_ROOT the tik store whose tickets evidence cites as tik:<id>;
                      `get` shows a cited ticket as :verification :pending
                      unless --verify makes it wait for the verdicts
+     KAJERO_EVIDENCE the EDN file configuring the resolvers that check Git
+                     commits and digest-pinned URLs cited as evidence (see
+                     kajero.evidence.config); `get` shows their results
+                     pending unless --verify waits for them too
      KAJERO_CHECKPOINT_PUBKEY, KAJERO_CHECKPOINT_DIR
                      the pinned checkpoint key and where checkpoints live -
                      see kajero.checkpoint/settings; the command line reads
@@ -66,7 +70,7 @@
    text both come from this table, so neither can name an option the
    other does not know."
   [{:path ["search"] :args "[SELECTOR]" :max-args nil :options [] :desc "entries the selector picks"}
-   {:path ["get"] :args "ID" :max-args 1 :options [:verify] :desc "one entry with its standing (--verify: wait for tik verdicts)"}
+   {:path ["get"] :args "ID" :max-args 1 :options [:verify] :desc "one entry with its standing (--verify: wait for tik verdicts and evidence checks)"}
    {:path ["history"] :args "ID" :max-args 1 :options [] :desc "every record of an entry"}
    {:path ["labels"] :max-args 0 :options [] :desc "labels in use, with counts"}
    {:path ["write"] :args "TITLE" :max-args 1 :options [:body :data :label :evidence]
@@ -357,6 +361,7 @@
                                     :signing (keyword (or (env "KAJERO_SIGNING") "optional"))
                                     :actors (env "KAJERO_ACTORS")
                                     :tik-root (env "KAJERO_TIK_ROOT")
+                                    :evidence-config (env "KAJERO_EVIDENCE")
                                     ;; a one-shot command has no later read to show a
                                     ;; verdict in, so only --verify waits for one
                                     :tik-verify (if (get (nth parsed 2) :verify) :sync :background)

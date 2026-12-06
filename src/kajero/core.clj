@@ -15,6 +15,8 @@
             [kajero.data :as data]
             [kajero.data-query :as dq]
             [kajero.derived :as derived]
+            [kajero.evidence :as evidence]
+            [kajero.evidence.config :as evidence-config]
             [kajero.index :as index]
             [kajero.merkle :as merkle]
             [kajero.migrate :as migrate]
@@ -110,6 +112,12 @@
    waits for the verdicts, for a one-shot command) - see
    kajero.tik/store-lookup.
 
+   :evidence-config names the resolvers that check the other kinds of
+   evidence - Git commits, digest-pinned URLs - as a map or the path of an
+   EDN file (see kajero.evidence.config); :tik-verify :sync makes them
+   check in the calling thread too. :resolvers replaces the resolvers it
+   builds, for tests.
+
    The store sits behind an in-memory index - see kajero.index - whose
    :refresh-ms says how old it may get before a read picks up what other
    processes wrote; :index? false reads the store directly.
@@ -127,9 +135,12 @@
    the notebook - see kajero.usage: in the database's usage tables, or in
    <dir>.usage.edn next to a flat-file notebook. The counts are held in
    memory until flush! or close! writes them."
-  [{:keys [signing actors tik-root tik-status tik-verify dir refresh-ms index? check checkpoint warm-up]
+  [{:keys [signing actors tik-root tik-status tik-verify dir refresh-ms index? check checkpoint warm-up
+           evidence-config resolvers]
     :or {signing :optional index? true tik-verify :background} :as opts}]
-  (let [s (store/open opts)
+  (let [resolvers (or resolvers (evidence-config/resolvers (evidence-config/config evidence-config)
+                                                           {:verify tik-verify}))
+        s (store/open opts)
         verifier (verify/verifier actors (cond-> {} check (assoc :check check)))
         ck (when (and checkpoint index?) (prepare-checkpoints checkpoint verifier))
         trees? (boolean (and ck (:config @ck)))
@@ -148,7 +159,8 @@
             :checkpoints ck
             :citations (atom nil)
             :usage (usage/recorder (if dir (usage/file-log (usage/beside dir)) (usage/sqlite-log (:conn s))))
-            :tik-status (or tik-status (when tik-root (tik/cached (tik/store-lookup tik-root {:verify tik-verify}))))}]
+            :tik-status (or tik-status (when tik-root (tik/cached (tik/store-lookup tik-root {:verify tik-verify}))))
+            :resolvers (vec resolvers)}]
     (when-not (= :background warm-up) (warm-up! nb))
     nb))
 
@@ -175,23 +187,32 @@
   (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable (fn [] (close! nb))))
   nb)
 
-(defn- check-tickets!
-  "Refuses evidence citing a ticket the bound tik store does not hold. A
-   notebook bound to no store takes citations unchecked."
-  [{:keys [tik-status]} evidence]
-  (when tik-status
-    (doseq [id (tik/ticket-ids evidence)]
-      (when-not (tik/for-write tik-status id)
-        (throw (ex-info (str "the tik store holds no ticket " id) {:reason :kajero/no-ticket :ticket id}))))))
+(defn- tik-resolver
+  "The resolver of tik citations, over the notebook's tik lookup."
+  [{:keys [tik-status]}]
+  (tik/resolver tik-status))
+
+(defn- check-evidence!
+  "Runs every resolver's admission check over a write's evidence: tik
+   refuses a citation of a ticket the bound store does not hold (a
+   notebook bound to no store takes citations unchecked); the other kinds
+   are advisory and admit everything."
+  [nb evidence]
+  (evidence/admit-all! (cons (tik-resolver nb) (:resolvers nb)) evidence))
 
 (defn tickets
   "The tickets an entry's records cite, with their title and current stages
    when the notebook is bound to a tik store."
-  [{:keys [tik-status]} records]
-  (let [ids (distinct (mapcat (comp tik/ticket-ids :evidence) records))]
-    (when tik-status (tik/prefetch! tik-status ids))
-    (vec (for [id ids]
-           (or (when tik-status (tik/for-display tik-status id)) {:ticket id})))))
+  [nb records]
+  (evidence/results (tik-resolver nb) (mapcat :evidence records)))
+
+(defn evidence-checks
+  "What the notebook's resolvers other than tik's say about the evidence
+   of an entry's records - see kajero.evidence: one result per cited
+   reference, kind by kind in the order the resolvers are configured."
+  [{:keys [resolvers]} records]
+  (let [items (vec (mapcat :evidence records))]
+    (into [] (mapcat #(evidence/results % items)) resolvers)))
 
 (defn- refuse!
   [reason message data]
@@ -621,8 +642,11 @@
    records cite, or nil."
   [nb id]
   (when-let [e (page-entry nb (registry nb) id)]
-    (assoc e :tickets (tickets nb (cons {:evidence (:evidence (store/authorship (:store nb) id))}
-                                        (observations-of nb id))))))
+    (let [records (cons {:evidence (:evidence (store/authorship (:store nb) id))}
+                        (observations-of nb id))
+          checks (evidence-checks nb records)]
+      (cond-> (assoc e :tickets (tickets nb records))
+        (seq checks) (assoc :evidence-checks checks)))))
 
 (defn entries
   "The entries of `ids` as entry reads them, without the tickets their
@@ -1062,7 +1086,7 @@
   (check-actor! actor)
   (secrets/check! {"title" title "body" body "labels" labels "data" (:data opts) "evidence" (evidence-list evidence)})
   (check-content! {:title title :labels labels})
-  (check-tickets! nb (evidence-list evidence))
+  (check-evidence! nb (evidence-list evidence))
   (let [id (str (random-uuid))
         base-rec (cond-> {:entry id :seq 1 :base nil :title title :body (or body "") :labels labels
                           :evidence (evidence-list evidence) :actor actor :at (str (now))}
@@ -1081,7 +1105,7 @@
    current revision, so two writers can not overwrite each other unseen."
   [nb id {:keys [base title body labels evidence actor key] :as opts}]
   (check-actor! actor)
-  (check-tickets! nb (evidence-list evidence))
+  (check-evidence! nb (evidence-list evidence))
   (let [cur (or (current nb id) (refuse! :kajero/no-entry (str "no entry " id) {:entry id}))
         cur-hash (record/hash-of cur)]
     (when (not= base cur-hash)
@@ -1115,7 +1139,7 @@
   [nb id {:keys [base evidence actor key]} retired]
   (check-actor! actor)
   (secrets/check! {"reason" (:reason retired) "evidence" (evidence-list evidence)})
-  (check-tickets! nb (evidence-list evidence))
+  (check-evidence! nb (evidence-list evidence))
   (let [cur (or (current nb id) (refuse! :kajero/no-entry (str "no entry " id) {:entry id}))
         cur-hash (record/hash-of cur)]
     (when (not= base cur-hash)
@@ -1195,7 +1219,7 @@
       (refuse! :kajero/bad-selector "only a missed observation carries a selector" {:outcome outcome})))
   (when (and (or (= "failed" outcome) corrects) (empty? (evidence-list evidence)))
     (refuse! :kajero/no-evidence (if corrects "a correction needs evidence" "a failed observation needs evidence") {}))
-  (check-tickets! nb (evidence-list evidence))
+  (check-evidence! nb (evidence-list evidence))
   (let [revs (into {} (map (juxt record/hash-of identity)) (revisions-of nb id))
         cur (current nb id)
         earlier (when corrects (corrected! nb id corrects))
