@@ -275,3 +275,34 @@
       (is (some #(= "/view" (get % "path")) json-lines) "the path without its query"))
     (doseq [t [token-a token-b unknown]]
       (is (not-any? #(str/includes? % t) @lines) "no line holds a token, a header or a query"))))
+
+(deftest the-operator-listener-serves-health-and-metrics-and-nothing-else
+  (let [token (hex-token)
+        port (free-port)
+        ops {:metrics (metrics/registry (constantly {})) :metrics-token token}
+        server (web/start-ops! {:bind "127.0.0.1" :port port}
+                               [["notebook" (constantly true)] ["tokens" #(throw (ex-info "/secret/path" {}))]]
+                               ops nil)]
+    (try
+      (is (= {:status 200 :body "ok\n"} (select-keys (request port "GET" "/healthz") [:status :body])))
+      (let [r (request port "GET" "/readyz")]
+        (is (= 503 (:status r)))
+        (is (= "notebook ok\ntokens failed\n" (:body r))))
+      (testing "no Host check: a probe names the pod's address, not the server's"
+        (with-open [sock (java.net.Socket. "127.0.0.1" (int port))]
+          (let [out (.getOutputStream sock)]
+            (.write out (.getBytes "GET /healthz HTTP/1.1\r\nHost: 10.1.2.3:7271\r\nConnection: close\r\n\r\n" "US-ASCII"))
+            (.flush out)
+            (is (str/starts-with? (slurp (.getInputStream sock)) "HTTP/1.1 200")))))
+      (is (= 401 (:status (request port "GET" "/metrics"))))
+      (let [r (request port "GET" "/metrics" [["Authorization" (str "Bearer " token)]])]
+        (is (= 200 (:status r)))
+        (is (some (fn [[n l]] (and (= "kajero_http_requests_total" n) (= "{route=\"healthz\",status=\"200\"}" l)))
+                  (mt/parse (:body r)))
+            "its requests are counted"))
+      (testing "the pages, entries, EDN reads and MCP are not served"
+        (doseq [path ["/" "/view" "/labels" "/e/x.edn" "/mcp"]]
+          (is (= 404 (:status (request port "GET" path))) path))
+        (is (= 404 (:status (request port "POST" "/mcp" [["Content-Type" "application/json"]] "{}")))))
+      (is (= 405 (:status (request port "DELETE" "/healthz"))))
+      (finally (.stop server 0)))))

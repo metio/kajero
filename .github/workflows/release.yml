@@ -29,12 +29,13 @@ jobs:
           fetch-depth: 0 # needs-release reads the tags and the history
           persist-credentials: false
       - id: gate
-        # Release only when something that ends up in the jar or the binary
-        # moved since the last tag: the code, the skill it serves over MCP,
-        # its dependencies, the build and the toolchain that compiles it.
+        # Release only when something that ends up in the jar, the binary or
+        # the image moved since the last tag: the code, the skill it serves
+        # over MCP, its dependencies, the build, the toolchain that compiles
+        # it and the files that package the image.
         uses: metio/ci/needs-release@4ffe6343c7dad75502de503165b853f1959afc8c # 2026.11.21090200
         with:
-          paths: deps.edn build.clj src resources skills dev/build-native.sh .breto.edn
+          paths: deps.edn build.clj src resources skills dev/build-native.sh .breto.edn Containerfile .dockerignore container
       - id: version
         if: steps.gate.outputs.needed == 'true'
         # Calendar version (YYYY.M.D + UTC time of day), shared across every metio artifact.
@@ -63,6 +64,10 @@ jobs:
         run: bb dev/smoke.clj target/kajero
       - name: Smoke-test the uberjar
         run: bb dev/smoke.clj java --enable-native-access=ALL-UNNAMED -jar target/kajero.jar
+      - name: Smoke-test the container image
+        run: |
+          docker build --tag kajero:release --file Containerfile .
+          sh dev/image-smoke.sh kajero:release
       - name: Assemble the release artifacts
         # The uberjar runs on any OS with a JDK 25; the native binary is
         # named for the one platform it runs on, since GraalVM cannot
@@ -79,9 +84,51 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  image:
+    name: Image
+    needs: [prepare, build]
+    if: needs.prepare.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    # Packages the native binary the build job made and smoke-tested into
+    # the image, pushes it to GHCR and signs it with cosign keyless. Only
+    # this job may write packages, and it runs no build of its own.
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write # push ghcr.io/metio/kajero
+      id-token: write # cosign keyless signing of the image via Fulcio OIDC
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dist
+          path: dist
+      - name: Check the binary against its checksum and put it where the Containerfile reads it
+        run: |
+          ( cd dist && sha256sum --check --strict --ignore-missing SHA256SUMS )
+          mkdir -p target
+          install -m 0755 dist/kajero-linux-amd64-glibc target/kajero
+      - id: image
+        name: Build, push and sign the container image
+        # Builds the Containerfile with buildx, pushes <image>:<version> and
+        # :latest with SBOM and provenance, and signs the digest with cosign
+        # keyless. linux/amd64 only, since the binary is a single-platform
+        # native image.
+        uses: metio/ci/container-release@4ffe6343c7dad75502de503165b853f1959afc8c # 2026.11.21090200
+        with:
+          image: ghcr.io/${{ github.repository }}
+          version: ${{ needs.prepare.outputs.version }}
+          file: ./Containerfile
+          platforms: linux/amd64
+
   publish:
     name: Publish
-    needs: [prepare, build]
+    # After the image, so a release never names an image that failed to push.
+    needs: [prepare, build, image]
     if: needs.prepare.outputs.needed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15

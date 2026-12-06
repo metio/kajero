@@ -448,6 +448,18 @@ staged skill loads) and `tokens` (the token store reads, when one is
 configured). The answer names checks, never why one failed; the log says why.
 Neither needs a token.
 
+`KAJERO_OPS_PORT` opens a second listener, on `KAJERO_OPS_BIND` (an IP
+address, default `127.0.0.1`), that serves `/healthz`, `/readyz` and `/metrics`
+and answers 404 to every other path. Orchestrators and scrapers reach it where
+the pages cannot be reached: on a server that listens on loopback, or one that
+answers only its reverse proxy. It may listen on any address without a login,
+since it serves no entry, and it checks neither `Host` nor `Origin`; `/metrics`
+keeps its token there. It speaks TLS when the server has its own
+(`KAJERO_TLS_CERT`), and plain HTTP otherwise, so a metrics token sent to it
+travels in clear on that network. Its requests are counted in the metrics but
+not logged, so probes do not fill the log. The main port keeps serving the
+same three endpoints.
+
 ### Metrics
 
 With `KAJERO_METRICS_TOKEN_FILE`, `GET /metrics` answers the Prometheus text
@@ -488,6 +500,196 @@ writes each line as one JSON object with `ts`, `level`, `event`, `msg` and the
 event's fields (`method`, `path`, `route`, `status`, `ms`, `actor`, `reason`,
 `token-id`); kajero's own warnings become events named `message`. No line
 holds a token, a header, a query, a request body or an entry's content.
+
+## Self-hosting
+
+kajero runs as one process with its notebook on local disk, either from the
+container image or as the native binary under systemd. Both keep the pages and
+`/mcp` on loopback until an OIDC login and TLS or a trusted reverse proxy are
+configured (see [Logins and network access](#logins-and-network-access)), and
+both can open the operator listener for health checks and metrics (see
+[Health](#health)).
+
+### Container image
+
+Each release pushes `ghcr.io/metio/kajero:<version>` and `:latest` for
+linux/amd64, with an SBOM and a provenance attestation, and signs the image
+with cosign keyless. Check the signature before running a version:
+
+```sh
+cosign verify ghcr.io/metio/kajero:<version> \
+  --certificate-identity-regexp '^https://github.com/metio/kajero/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+The image holds the native binary on `gcr.io/distroless/base-debian13`: glibc,
+CA certificates, `ssh-keygen` and `mkfifo` (which kajero runs to sign and
+verify), and no shell or package manager. It runs as uid and gid 65532 and sets
+these defaults:
+
+| Variable | Default in the image |
+|---|---|
+| `KAJERO_DB` | `/var/lib/kajero/notes.db` |
+| `KAJERO_PORT` | `7270` (pages and `/mcp`) |
+| `KAJERO_OPS_BIND`, `KAJERO_OPS_PORT` | `0.0.0.0`, `7271` (`/healthz`, `/readyz`, `/metrics`) |
+| `KAJERO_LOG_FORMAT` | `json` |
+
+The command is `serve`; any other command of the binary works as the
+container's arguments. Run it with a read-only root file system:
+
+- `/var/lib/kajero` holds the notebook, its checkpoints and its usage counts,
+  and must be writable by uid 65532. A new named volume takes the directory's
+  owner and mode (`0700`) from the image; other volumes need them set.
+- `/tmp` must be writable (a `tmpfs`): `ssh-keygen` hands its output back
+  through named pipes made there.
+- Keys, the actors file, the token store, token files, the users file, the
+  OIDC client secret and the TLS key are files the variables name. kajero
+  refuses the secret ones unless uid 65532 owns them and nobody else can read
+  them, so mount them with that owner and mode `0600`.
+- Run the container as uid 65532, the uid its `/etc/passwd` names.
+  `ssh-keygen` refuses to run as a uid without an entry there, so an
+  orchestrator that assigns an arbitrary uid breaks signing.
+- The image carries no `git`, so `git:` evidence reads as `unverifiable`
+  inside it; run the binary under systemd where commits must be checked.
+
+Inside a container, loopback is the container's own, so a server without an
+OIDC login is reachable only from the same network namespace. On a single
+machine, run it in the host's network namespace and let agents connect to
+`127.0.0.1:7270` as they would to the systemd service:
+
+```sh
+docker volume create kajero
+docker run --detach --name kajero --network host \
+  --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+  --volume kajero:/var/lib/kajero \
+  --volume /srv/kajero/etc:/etc/kajero:ro \
+  --env KAJERO_ACTORS=/etc/kajero/allowed_signers \
+  --env KAJERO_MCP_TOKENS=/etc/kajero/mcp-tokens.edn \
+  --env KAJERO_OPS_BIND=127.0.0.1 \
+  ghcr.io/metio/kajero:<version>
+```
+
+In the host's network namespace the operator listener would otherwise answer
+on every address of the machine, hence `KAJERO_OPS_BIND=127.0.0.1`.
+
+To serve people on the network, configure an OIDC login, set
+`KAJERO_BIND=0.0.0.0` and give the server a certificate of its own or name the
+reverse proxy in `KAJERO_TRUSTED_PROXIES`; it refuses to start on `0.0.0.0`
+otherwise. Point liveness and readiness probes at `/healthz` and `/readyz` on
+port 7271. Run one replica per notebook, and replace it rather than run two
+side by side during a rollout, since the notebook's SQLite file belongs on one
+volume of one node.
+
+### systemd
+
+`contrib/systemd/kajero.service` runs the native binary as the system user
+`kajero` in a sandbox: no capabilities, no new privileges, a read-only view of
+the system apart from `/var/lib/kajero`, private `/tmp` and devices, a system
+call filter and no writable executable memory. `systemd-analyze security`
+rates it 1.4 (OK) on systemd 259.
+
+```sh
+install -m 0755 kajero-linux-amd64-glibc /usr/local/bin/kajero
+useradd --system --home-dir /var/lib/kajero --shell /usr/sbin/nologin kajero
+install -m 0644 contrib/systemd/kajero.service /etc/systemd/system/kajero.service
+systemctl daemon-reload
+systemctl enable --now kajero
+```
+
+systemd creates `/var/lib/kajero` and `/etc/kajero` owned by `kajero` with mode
+`0700`. The service reads its variables from `/etc/kajero/kajero.env`, one
+`VARIABLE=value` per line; files kajero insists on owning, such as keys and the
+token store, belong in `/etc/kajero`, owned by `kajero`. Issue agent tokens as
+that user, so the store stays its own:
+
+```sh
+sudo -u kajero env KAJERO_MCP_TOKENS=/etc/kajero/mcp-tokens.edn \
+  KAJERO_ACTORS=/etc/kajero/allowed_signers \
+  kajero token issue claude-ci --key /etc/kajero/keys/claude-ci \
+  --token-file /etc/kajero/claude-ci.token
+```
+
+The unit runs the native binary. The uberjar's JVM writes executable code at
+run time, which `MemoryDenyWriteExecute=yes` forbids; remove that line for a
+`java -jar kajero.jar serve` service.
+
+### Behind Caddy
+
+Caddy terminates TLS, obtains and renews the certificate, and forwards the
+client's address in `X-Forwarded-For` and the public host in
+`X-Forwarded-Host`, which kajero reads from a trusted proxy only. With Caddy and
+kajero on the same machine, kajero stays on loopback:
+
+```
+kajero.example.org {
+	reverse_proxy 127.0.0.1:7270
+}
+```
+
+```sh
+KAJERO_TRUSTED_PROXIES=127.0.0.1
+KAJERO_PUBLIC_URL=https://kajero.example.org
+KAJERO_OIDC_ISSUER=https://id.example.org/realms/main
+KAJERO_OIDC_CLIENT_ID=kajero
+KAJERO_OIDC_CLIENT_SECRET_FILE=/etc/kajero/oidc-client-secret
+KAJERO_OIDC_USERS=/etc/kajero/users.edn
+KAJERO_ACTOR=kajero-pages
+KAJERO_KEY=/etc/kajero/keys/kajero-pages
+```
+
+With Caddy elsewhere, for example in another container, set
+`KAJERO_BIND=0.0.0.0` and name Caddy's address or network in
+`KAJERO_TRUSTED_PROXIES`; kajero then answers nobody else on that port. Agents
+reach `/mcp` through Caddy at `https://kajero.example.org/mcp` with their
+bearer tokens. Without an OIDC login, kajero answers only requests naming
+`127.0.0.1` or `localhost` as their host, so Caddy forwarding the public name
+gets 421 and the pages stay off the network. Keep `/metrics` on the operator
+listener rather than routing it through Caddy.
+
+### Environment
+
+Every variable kajero reads, and where it is described:
+
+| Variable | Default | Described in |
+|---|---|---|
+| `KAJERO_DB` | `notes.db` | [Storage](#storage) |
+| `KAJERO_DIR` | | [Storage](#storage) (flat files, for local testing) |
+| `KAJERO_ACTOR`, `KAJERO_KEY` | | [Pages](#pages), [Command line](#command-line) |
+| `KAJERO_ACTORS` | | [Per-agent tokens](#per-agent-tokens) |
+| `KAJERO_SIGNING` | `optional` | [Entries, revisions and observations](#entries-revisions-and-observations) |
+| `KAJERO_PORT` | `7270` | [Pages](#pages) |
+| `KAJERO_BIND` | `127.0.0.1` | [Logins and network access](#logins-and-network-access) |
+| `KAJERO_TLS_CERT`, `KAJERO_TLS_KEY` | | [Logins and network access](#logins-and-network-access) |
+| `KAJERO_TRUSTED_PROXIES` | | [Logins and network access](#logins-and-network-access) |
+| `KAJERO_PUBLIC_URL` | | [Logins and network access](#logins-and-network-access) |
+| `KAJERO_OIDC_ISSUER`, `KAJERO_OIDC_CLIENT_ID`, `KAJERO_OIDC_CLIENT_SECRET_FILE`, `KAJERO_OIDC_USERS`, `KAJERO_OIDC_ALGS` | | [Logins and network access](#logins-and-network-access) |
+| `KAJERO_SESSION_IDLE`, `KAJERO_SESSION_MAX` | `30m`, `12h` | [Logins and network access](#logins-and-network-access) |
+| `KAJERO_SURFACES` | `http`, plus `mcp` with tokens | [Requests](#requests) |
+| `KAJERO_MCP_TOKENS` | | [Per-agent tokens](#per-agent-tokens) |
+| `KAJERO_MCP_TOKEN_FILE`, `KAJERO_MCP_ACTOR`, `KAJERO_MCP_KEY` | | [The single token file](#the-single-token-file) |
+| `KAJERO_RATE_MCP_REQUESTS`, `KAJERO_RATE_MCP_WRITES`, `KAJERO_RATE_PAGES` | `600/m,burst=120`, `60/m,burst=30`, `600/m,burst=120` | [Rate limits](#rate-limits) |
+| `KAJERO_OPS_BIND`, `KAJERO_OPS_PORT` | `127.0.0.1`, none | [Health](#health) |
+| `KAJERO_METRICS_TOKEN_FILE` | | [Metrics](#metrics) |
+| `KAJERO_LOG_FORMAT` | `text` | [Log](#log) |
+| `KAJERO_TIK_ROOT` | | [tik tickets as evidence](#tik-tickets-as-evidence) |
+| `KAJERO_EVIDENCE` | | [Git commits and digest-pinned URLs as evidence](#git-commits-and-digest-pinned-urls-as-evidence) |
+| `KAJERO_CHECKPOINT_KEY`, `KAJERO_CHECKPOINT_PUBKEY`, `KAJERO_CHECKPOINT_DIR`, `KAJERO_CHECKPOINT_INTERVAL`, `KAJERO_CHECKPOINT_WRITES`, `KAJERO_CHECKPOINT_KEEP` | | [Signed checkpoints](#signed-checkpoints) |
+
+### Upgrades
+
+Versions are calendar versions (`YYYY.M.D` and the UTC time of the release
+run), and the image tags carry the same version as the GitHub release. To move
+a server to a new version:
+
+1. Read the [Upgrading](#upgrading) notes of every version since the running
+   one; a version that needs operator action has an entry there.
+2. Stop the server and copy `/var/lib/kajero` (the notebook, its checkpoints
+   and usage counts) and the configuration directory aside. A rollback
+   restores that copy along with the old version.
+3. Verify the new binary's checksums or the new image's signature, and pin the
+   image by digest where the orchestrator allows it.
+4. Start the new version and wait for `/readyz`. People log in again, since
+   sessions live in memory; agent tokens, keys and the notebook carry over.
 
 ## Reading the notebook from tools
 
@@ -1018,7 +1220,8 @@ signature no reader could judge fails as `unchecked`.
 Each release on GitHub carries a native binary for Linux on amd64 with
 glibc (`kajero-linux-amd64-glibc`), an uberjar for any platform with a JDK
 25 (`kajero.jar`), and a `SHA256SUMS` file signed with cosign keyless
-(`SHA256SUMS.bundle`). Check a download before running it:
+(`SHA256SUMS.bundle`); the same binary goes into the container image (see
+[Container image](#container-image)). Check a download before running it:
 
 ```sh
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.bundle \

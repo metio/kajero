@@ -64,6 +64,14 @@ RULES: tuple[tuple[str, frozenset[str]], ...] = (
     # The native build. The smoke test and the tik stores it reads belong to
     # both jobs, since smoke_test runs dev/smoke.clj against a stub.
     ("dev/build-native.sh", frozenset({"native"})),
+    # The container image around the native binary, built and smoke-tested
+    # by the native job.
+    ("Containerfile", frozenset({"native"})),
+    (".dockerignore", frozenset({"native"})),
+    ("container/*", frozenset({"native"})),
+    ("dev/image-smoke.sh", frozenset({"native"})),
+    # Examples for operators, which nothing builds.
+    ("contrib/*", frozenset()),
     ("dev/smoke.clj", EVERY_JOB),
     ("dev/smoke-tik/*", EVERY_JOB),
     # Prose, licences and lint configuration, which only the Baseline

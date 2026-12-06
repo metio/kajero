@@ -1,0 +1,84 @@
+# SPDX-FileCopyrightText: The kajero Authors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# kajero serve as a hardened system service, running the native binary
+# (kajero-linux-amd64-glibc of a release) installed as /usr/local/bin/kajero.
+#
+# It runs as the dedicated system user kajero, which ssh-keygen needs to
+# find in /etc/passwd and which owns the key, token and users files kajero
+# insists are its own:
+#
+#   useradd --system --home-dir /var/lib/kajero --shell /usr/sbin/nologin kajero
+#
+# systemd creates /var/lib/kajero (the notebook) and /etc/kajero (keys,
+# actors, token store, users file) owned by kajero with mode 0700. The
+# environment comes from /etc/kajero/kajero.env, one VARIABLE=value per
+# line; the README lists every variable. Secrets stay in files the
+# variables name, never in the environment file itself.
+#
+# Without an OIDC login the server listens on 127.0.0.1, as the default
+# KAJERO_BIND does; put a reverse proxy such as Caddy in front of it and
+# name it in KAJERO_TRUSTED_PROXIES (see the README's "Self-hosting").
+#
+# The sandbox below suits the native binary. The uberjar's JVM compiles
+# code at run time, which MemoryDenyWriteExecute=yes forbids: remove that
+# line when ExecStart runs java -jar kajero.jar.
+
+[Unit]
+Description=kajero notebook server
+Documentation=https://github.com/metio/kajero#self-hosting
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=kajero
+Group=kajero
+ExecStart=/usr/local/bin/kajero serve
+EnvironmentFile=-/etc/kajero/kajero.env
+Environment=KAJERO_DB=/var/lib/kajero/notes.db
+WorkingDirectory=/var/lib/kajero
+StateDirectory=kajero
+StateDirectoryMode=0700
+ConfigurationDirectory=kajero
+ConfigurationDirectoryMode=0700
+UMask=0077
+
+# kajero ends with 143 on SIGTERM, once its shutdown hooks signed a last
+# checkpoint and flushed the usage counts.
+KillSignal=SIGTERM
+SuccessExitStatus=143
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+DevicePolicy=closed
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
