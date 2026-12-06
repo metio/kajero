@@ -120,12 +120,13 @@ jobs:
         # :latest with SBOM and provenance, and signs the digest with cosign
         # keyless. linux/amd64 only, since the binary is a single-platform
         # native image.
-        uses: metio/ci/container-release@4ffe6343c7dad75502de503165b853f1959afc8c # 2026.11.21090200
+        uses: metio/ci/container-release@ca68d4ecc3737498d4c1dba01bc18d92ecf5f627 # 2026.12.6061309
         with:
           image: ghcr.io/${{ github.repository }}
           version: ${{ needs.prepare.outputs.version }}
           file: ./Containerfile
           platforms: linux/amd64
+          licenses: AGPL-3.0-or-later
 
   publish:
     name: Publish
