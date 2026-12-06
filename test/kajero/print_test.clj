@@ -74,9 +74,9 @@
 
 (deftest flat-files-hold-namespaced-maps-in-full
   (let [dir (str (temp/temp-dir) "/notes")
-        s (store/files dir)]
-    (binding [*print-namespace-maps* true] (store/append! s :revision namespaced nil))
-    (is (re-find #"\{:a/x 1, :a/y 2\}" (slurp (io/file dir "entries" "e-1" "revisions" "00000001.edn"))))))
+        s (store/files dir)
+        h (binding [*print-namespace-maps* true] (store/append! s :revision namespaced nil))]
+    (is (re-find #"\{:a/x 1, :a/y 2\}" (slurp (io/file dir "entries" "e-1" "revisions" (str h ".edn")))))))
 
 (deftest a-notebook-written-on-either-thread-reads-the-same-revision
   (let [nb (k/notebook {:dir (str (temp/temp-dir) "/notes")})

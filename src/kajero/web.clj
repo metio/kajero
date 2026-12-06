@@ -231,14 +231,15 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
     nil))
 
 (defn- standing
-  "An entry's standing as badges: held and failed observations, disputed, stale, and its signature."
-  [{:keys [held failed last-held disputed? stale?]} signature]
+  "An entry's standing as badges: held and failed observations, disputed, stale, forked, and its signature."
+  [{:keys [held failed last-held disputed? stale? forked?]} signature]
   [:div.standing
    [:span.badge.held {:title (str "independent held observations" (when last-held (str ", last " (when-str last-held))))}
     "held " held]
    (when (pos? failed) [:span.badge.failed "failed " failed])
    (when disputed? [:span.badge.disputed "disputed"])
    (when stale? [:span.badge.stale "stale"])
+   (when forked? [:span.badge.disputed {:title "several revisions build on the same history without seeing each other"} "forked"])
    (signature-badge signature)])
 
 (defn- layout
@@ -497,7 +498,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
 (defn- entry-page
   "The page of entry id, with its forms carrying token, or nil when there is no such entry."
   [nb id token]
-  (when-let [{:keys [title body labels standing evidence links revision actor at signature tickets retired] for-actor :for checks :evidence-checks :as e} (k/open! nb nil id)]
+  (when-let [{:keys [title body labels standing evidence links revision actor at signature tickets retired heads] for-actor :for checks :evidence-checks :as e} (k/open! nb nil id)]
     (layout {:title title}
             [:article.sheet
              [:h1 title]
@@ -506,6 +507,12 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
              (when retired
                [:p.retired [:span.badge.retired "retired"] " " (:reason retired)
                 " - left out of searches until it is restored"])
+             (when (seq heads)
+               [:div.meta
+                [:p "This entry is forked: these revisions were written on the same history by copies of the notebook"
+                 " that had not seen each other. The page shows the first of them; the history holds every one. A"
+                 " revision that names all of them as its bases joins them again."]
+                [:ul (for [h heads] [:li [:span.selector h]])]])
              [:div.body (markdown body)]
              (data-view nb e)
              (when (seq evidence) [:p.meta "evidence: " (str/join "; " evidence)])

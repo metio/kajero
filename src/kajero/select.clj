@@ -15,6 +15,9 @@
      schema-revision=<hash>     the data was checked against that schema revision
      outdated-schema            the data was checked against an older schema revision
      disputed | stale | superseded | retired
+     forked                     the entry has several heads: revisions that
+                                build on one history without seeing each
+                                other - see kajero.revisions
      unsigned                   the current revision carries no signature
      bad-signature              it carries one that does not verify against
                                 the actors file - see kajero.verify
@@ -55,7 +58,7 @@
    `compile` returns a predicate over a row
      {:labels {\"kind\" \"gotcha\"} :actors #{\"seb\"} :links #{[\"see-also\" id]} :haystack \"...\" :data ...
       :disputed? bool :stale? bool :missed? bool :unsigned? bool :bad-signature? bool
-      :unverified? bool :superseded? bool :missing-records? bool}
+      :unverified? bool :superseded? bool :forked? bool :missing-records? bool}
    or throws ex-info {:reason :select/bad-term}. `reads` names the keys of
    the row the predicate reads, so a caller computes only those."
   (:refer-clojure :exclude [compile])
@@ -162,7 +165,7 @@
   "The terms that read one boolean of the row, by the key they read."
   {"disputed" :disputed? "stale" :stale? "unsigned" :unsigned? "bad-signature" :bad-signature?
    "unverified" :unverified? "superseded" :superseded? "retired" :retired? "missed" :missed?
-   "outdated-schema" :outdated-schema? "missing-records" :missing-records?})
+   "outdated-schema" :outdated-schema? "missing-records" :missing-records? "forked" :forked?})
 
 (defn- term-pred
   [term]
@@ -237,7 +240,7 @@
   (and (boolean (seq (terms selector))) (not (reads-usage? selector))))
 
 (defn- text-term? [t]
-  (and (not (contains? #{"not" "disputed" "stale" "unsigned" "bad-signature" "unverified" "superseded" "retired" "outdated-schema" "coverage" "missed" "missing-records"} t))
+  (and (not (contains? #{"not" "disputed" "stale" "unsigned" "bad-signature" "unverified" "superseded" "forked" "retired" "outdated-schema" "coverage" "missed" "missing-records"} t))
        (not (usage-term t))
        (not (str/includes? t "="))
        (not (str/starts-with? t "label:"))

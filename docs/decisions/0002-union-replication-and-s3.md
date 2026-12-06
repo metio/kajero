@@ -95,3 +95,46 @@ that to revisions is the smallest change that makes a notebook mergeable.
   notebook on S3 wants the local cache before it is pleasant to use.
 - Access control per organization (who may read a notebook) is a separate
   decision; replication by union assumes every copy may hold every record.
+
+## Implementation
+
+Points 1 to 5 are implemented in `kajero.revisions` (heads, forks and the
+current head), `kajero.store` (layouts, the write lock, `put!` and
+`listing`), `kajero.layout` (`kajero store migrate` and `store verify`)
+and `kajero.replica` (`kajero sync`). Point 6, the S3 store, is not. The
+choices the decision left open:
+
+- **Layouts.** A flat-file notebook names its layout in `layout.edn`
+  (`{:layout 2}`); one without it that holds `entries/` is of layout 1. A
+  SQLite notebook is of layout 2 once `PRAGMA user_version` is 2. Both
+  layouts are read, and both names of one revision read as one record. A
+  layout-1 notebook keeps writing revisions by `:seq` until it is migrated,
+  so a kajero that predates this change and still runs against it keeps
+  its unique-depth guarantee. Only a layout-2 notebook receives a sync.
+- **The migration** is explicit: `kajero store migrate` is a dry run, and
+  `--apply` renames by hard link then unlink (flat files) or rebuilds the
+  revisions table with its rowids in one transaction (SQLite). It refuses
+  a notebook with a record whose name does not fit it, and compares the
+  set of [kind hash signature-digest] before and after. Signatures and
+  checkpoint leaves cover neither file names nor rowids, so the latest
+  checkpoint covers the migrated notebook unchanged and the next one has
+  the same root: re-anchoring is the identity.
+- **Local writes** (point 4) hold a write lock - an OS lock on
+  `.kajero.lock` plus a monitor per directory, or a SQLite transaction -
+  and land only when their bases are exactly the entry's heads as the store
+  holds them then.
+- **The current revision of a forked entry** is, for display only, the
+  deepest head by `:seq` and then the smallest hash, so every copy shows
+  the same head first. A write to a forked entry is refused until it names
+  every head in `:bases`; it then also carries that head as `:base`.
+- **A sync** checks every record of the source before writing any: file
+  name or stored hash against the content, and the signature against the
+  receiving side's actors file, unsigned records refused unless allowed.
+  One failure refuses the whole sync.
+- **ADR 0005.** Revision files are named by the hash of the record a
+  signature covers. Under the proposed envelope and payload split that
+  record is the envelope, so `entries/<entry>/revisions/<hash>.edn` keeps
+  its meaning, payloads would go to `payloads/<hash>.edn` beside it as a
+  layout 3, `put!` would gain a delete for payload keys only, and the
+  sync's order of kinds (revisions, observations, links, pages) would put
+  erasure records first.
