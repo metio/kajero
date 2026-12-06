@@ -23,7 +23,10 @@
 
   serve       the pages on http://127.0.0.1:7270 (KAJERO_PORT), and MCP on
               /mcp when KAJERO_MCP_TOKENS names a token store or
-              KAJERO_MCP_TOKEN_FILE a token file
+              KAJERO_MCP_TOKEN_FILE a token file; /healthz and /readyz,
+              /metrics with KAJERO_METRICS_TOKEN_FILE, rate limits from
+              KAJERO_RATE_MCP_REQUESTS, KAJERO_RATE_MCP_WRITES and
+              KAJERO_RATE_PAGES, JSON log lines with KAJERO_LOG_FORMAT=json
   mcp         the MCP server over stdio
   help        this text
 

@@ -216,7 +216,9 @@
         token-file (str (fs/path tmp "mcp-token"))
         token-store (str (fs/path tmp "mcp-tokens.edn"))
         courier-file (str (fs/path tmp "courier.token"))
+        metrics-file (str (fs/path tmp "metrics-token"))
         token (apply str (repeatedly 48 #(rand-nth "0123456789abcdef")))
+        metrics-token (apply str (repeatedly 48 #(rand-nth "0123456789abcdef")))
         port (free-port)
         base (str "http://127.0.0.1:" port)
         env (merge (into {} (System/getenv))
@@ -237,9 +239,12 @@
     ;; serve refuses a token file its group or others can read
     (fs/create-file token-file {:posix-file-permissions "rw-------"})
     (spit token-file token)
+    (fs/create-file metrics-file {:posix-file-permissions "rw-------"})
+    (spit metrics-file metrics-token)
     ;; serve, with the pages and MCP on /mcp
     (let [server (run {:env (assoc env "KAJERO_PORT" (str port) "KAJERO_MCP_TOKEN_FILE" token-file
                                    "KAJERO_MCP_TOKENS" token-store
+                                   "KAJERO_METRICS_TOKEN_FILE" metrics-file
                                    "KAJERO_MCP_ACTOR" (:actor agent) "KAJERO_MCP_KEY" (:key agent)
                                    "KAJERO_CHECKPOINT_KEY" (:key verifier))
                        :out :inherit :err :inherit}
@@ -307,6 +312,22 @@
                               (pr-str status))
                       (check! (= "ready" (get-in status [:warm-up :state])) "the checkpoint warm-up ended"
                               (pr-str status)))
+                    (let [health (http/get (str base "/healthz") {:throw false})
+                          ready (http/get (str base "/readyz") {:throw false})
+                          unauthorized (http/get (str base "/metrics") {:throw false})
+                          scraped (http/get (str base "/metrics") {:throw false
+                                                                   :headers {"Authorization" (str "Bearer " metrics-token)}})]
+                      (check! (= [200 "ok\n"] [(:status health) (:body health)]) "GET /healthz answers ok")
+                      (check! (and (= 200 (:status ready)) (str/includes? (:body ready) "tokens ok"))
+                              "GET /readyz answers ready with the token store read" (:body ready))
+                      (check! (= 401 (:status unauthorized)) "GET /metrics without its token is refused with 401")
+                      (check! (and (= 200 (:status scraped))
+                                   (str/includes? (:body scraped) (str "kajero_mcp_requests_total{actor=\"" (:actor agent) "\"}"))
+                                   (str/includes? (:body scraped) "kajero_mcp_tool_calls_total{tool=\"kajero_write\",outcome=\"ok\"}")
+                                   (str/includes? (:body scraped) "kajero_auth_refusals_total{reason=\"unknown\"} 1"))
+                              "GET /metrics with its token counts requests by actor, tool calls and token refusals")
+                      (check! (not-any? #(str/includes? (:body scraped) %) ["Smoke test entry" "Courier entry" token metrics-token])
+                              "the metrics hold no title and no token"))
                     id))
           ;; a check that failed above leaves serve to the cleanup
           _ (p/destroy server)

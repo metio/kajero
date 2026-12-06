@@ -13,6 +13,7 @@
             [kajero.checkpoint :as checkpoint]
             [kajero.cite :as cite]
             [kajero.data :as data]
+            [kajero.log :as log]
             [kajero.data-query :as dq]
             [kajero.derived :as derived]
             [kajero.index :as index]
@@ -67,8 +68,7 @@
 
 (defn- log!
   [& xs]
-  (binding [*out* *err*]
-    (apply println "kajero:" xs)))
+  (apply log/message! "warning" xs))
 
 (defn- prepare-checkpoints
   "The checkpoint state of a notebook whose settings are `cfg` - see
@@ -305,9 +305,8 @@
                              (try (warm-up! nb)
                                   (verify-current! nb)
                                   (catch Exception e
-                                    (binding [*out* *err*]
-                                      (println "kajero: verifying signatures in the background failed:"
-                                               (or (ex-message e) (.getName (class e))))))))
+                                    (log/message! "error" "verifying signatures in the background failed:"
+                                                  (or (ex-message e) (.getName (class e)))))))
                  "kajero-verify")
     (.setDaemon true)
     (.start)))

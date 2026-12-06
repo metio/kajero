@@ -248,9 +248,12 @@
       (is (= ["mcp: refused a bearer token: unknown"
               "mcp: refused a bearer token: no-token"
               (str "mcp: refused a bearer token: revoked (token " (:id a) " of agent-a)")]
-             @logged))
+             (map :msg @logged)))
+      (is (= [["unknown" nil nil] ["no-token" nil nil] ["revoked" (:id a) "agent-a"]]
+             (map (juxt :reason :token-id :actor) @logged))
+          "the event's fields carry the reason, token id and actor")
       (doseq [t [unknown (:token a)]]
-        (is (not-any? #(str/includes? % t) @logged))
+        (is (not-any? #(str/includes? (pr-str %) t) @logged))
         (is (not (str/includes? (str err) t)))
         (is (not-any? #(str/includes? (str (:body %)) t) answers)))
       (is (empty? (k/search nb "label:kind=fact"))))))

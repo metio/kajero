@@ -6,6 +6,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [kajero.core :as k]
+            [kajero.log :as log]
             [kajero.mcp :as mcp]
             [kajero.record :as record]
             [kajero.store :as store]
@@ -366,7 +367,7 @@
 (deftest every-request-and-every-internal-error-reaches-the-log
   (let [nb (notebook)
         lines (atom [])]
-    (with-redefs [web/log! (fn [& parts] (swap! lines conj (str/join " " parts)))]
+    (with-redefs [log/write-line! (fn [line] (swap! lines conj line))]
       (with-server [port nb]
         (http-post port "/new" "title=%zz" [["Origin" (str "http://127.0.0.1:" port)]])
         (with-redefs [web/respond (fn [& _] (throw (ex-info "boom" {})))]

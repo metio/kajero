@@ -41,6 +41,7 @@
    the signed copy of a record. Adding a record twice therefore changes
    nothing, and the order the leaves arrive in does not change the tree."
   (:require [kajero.derived :as derived]
+            [kajero.log :as log]
             [kajero.merkle :as merkle]
             [kajero.store :as store])
   (:import (java.util.concurrent.locks ReentrantLock)))
@@ -163,8 +164,7 @@
   (when (tree-ready? @state)
     (try (leaves-of idx records)
          (catch Exception e
-           (binding [*out* *err*]
-             (println "kajero: the Merkle leaves of new records not computed -" (ex-message e)))
+           (log/message! "warning" "the Merkle leaves of new records not computed -" (ex-message e))
            ::failed))))
 
 (defn- into-tree
@@ -187,8 +187,7 @@
   (when (and (:tree after) (seq records) (nil? computed) (tree-ready? after))
     (let [late (try (leaves-of idx records)
                     (catch Exception e
-                      (binding [*out* *err*]
-                        (println "kajero: the Merkle leaves of new records not computed -" (ex-message e)))
+                      (log/message! "warning" "the Merkle leaves of new records not computed -" (ex-message e))
                       ::failed))]
       (swap! state #(if (= ::failed late) (assoc-in % [:tree :stale?] true) (add-leaves % late))))))
 
@@ -253,8 +252,7 @@
           ;; write as failed; what it would have computed is computed on read
           (try (on-append kind held)
                (catch Exception e
-                 (binding [*out* *err*]
-                   (println "kajero: values of a written record not computed -" (ex-message e)))))))
+                 (log/message! "warning" "values of a written record not computed -" (ex-message e))))))
       h))
   store/Generation
   (generation [this] (:generation (held this)))
