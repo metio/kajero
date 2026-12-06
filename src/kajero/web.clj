@@ -5,29 +5,40 @@
    any selector, entries with their standing and history, the labels in use,
    and forms to write, revise and observe.
 
-   The server listens on 127.0.0.1 only and writes as KAJERO_ACTOR, signed
-   with KAJERO_KEY, so an edit made in the browser is a record of the local
-   human like any other. Every form carries a token minted when the server
-   starts, and a request a browser marks as cross-site is refused, so another
-   web page can not write into the notebook through the visitor's browser."
+   Without an OIDC login the server listens on 127.0.0.1 only and writes
+   as KAJERO_ACTOR, signed with KAJERO_KEY, so an edit made in the browser
+   is a record of the local human like any other; every form carries a
+   token minted when the server starts.
+
+   With an OIDC login (kajero.auth) every page and EDN read needs a
+   session, the server may listen beyond loopback (kajero.network), every
+   form carries its session's CSRF token, and a write is still signed by
+   KAJERO_ACTOR with KAJERO_KEY but carries the logged-in person's actor
+   as :for, attested by the server. Either way a request a browser marks
+   as cross-site is refused, so another web page can not write into the
+   notebook through the visitor's browser."
   (:require [briko.http.server :as server]
             [briko.loopback :as loopback]
             [clojure.string :as str]
             [hiccup2.core :as h]
+            [kajero.auth :as auth]
             [kajero.checkpoint :as checkpoint]
             [kajero.core :as k]
             [kajero.data :as data]
+            [kajero.jwt :as jwt]
             [kajero.limits :as limits]
             [kajero.log :as log]
             [kajero.mcp :as mcp]
             [kajero.metrics :as metrics]
+            [kajero.network :as network]
             [kajero.ops :as ops]
             [kajero.print :as kp]
             [kajero.provenance :as provenance]
             [kajero.skills :as skills]
+            [kajero.tls :as tls]
             [kajero.tokens :as tokens])
-  (:import (com.sun.net.httpserver HttpExchange HttpHandler HttpServer)
-           (java.net InetSocketAddress URLDecoder URLEncoder)
+  (:import (com.sun.net.httpserver HttpExchange HttpHandler HttpServer HttpsServer)
+           (java.net InetAddress InetSocketAddress URLDecoder URLEncoder)
            (java.nio.charset StandardCharsets)
            (java.security SecureRandom)
            (java.util HexFormat)
@@ -176,6 +187,18 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
 
 ;; ---------------------------------------------------------------- helpers
 
+(def ^:dynamic *viewer*
+  "The session of the person a page is rendered for, {:actor :csrf}, or
+   nil without an OIDC login; the header then shows who is logged in and
+   a logout button carrying the session's CSRF token."
+  nil)
+
+(defn- by
+  "Who wrote a record: its actor, or the person it was written for and
+   the actor that attests it."
+  [actor for-actor]
+  (if for-actor (str for-actor " (attested by " actor ")") actor))
+
 (defn- enc
   "s URL-encoded as a query value."
   [s] (URLEncoder/encode (str s) StandardCharsets/UTF_8))
@@ -238,6 +261,11 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
              [:input {:name "selector" :value (or selector "") :aria-label "Selector"
                       :placeholder "label:system=calico not disputed ~apiservices"}]]
             [:nav [:a {:href "/"} "Pages"] [:a {:href "/labels"} "Labels"] [:a {:href "/new"} "New entry"]]
+            (when-let [{:keys [actor csrf]} *viewer*]
+              [:form.logout {:method "post" :action "/auth/logout"}
+               [:span.meta actor] " "
+               [:input {:type "hidden" :name "token" :value csrf}]
+               [:button.theme {:type "submit" :style "line-height:1.2"} "Log out"]])
             [:button.theme {:type "button" :onclick "kajeroTheme()" :aria-label "Switch between light and dark"} theme-icon]]]
           [:main content]]])))
 
@@ -324,7 +352,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
 
 (defn- sheet
   "An entry as a sheet of a view: its title, labels and standing, and with full? its body and data."
-  [nb {:keys [entry title body labels at actor standing signature] :as e} full?]
+  [nb {:keys [entry title body labels at actor standing signature] for-actor :for :as e} full?]
   [:article.sheet
    [:h3 [:a {:href (str "/e/" entry)} title]]
    (chips labels)
@@ -332,7 +360,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
    (if full?
      (list [:div.body (markdown body)] (data-view nb e))
      (when-let [s (:summary e)] [:p.meta s]))
-   [:div.meta (when actor (str actor " · ")) (when-str at)]])
+   [:div.meta (when actor (str (by actor for-actor) " · ")) (when-str at)]])
 
 (defn- grouped
   "entries rendered by render, under a heading per value of the label group-by when it is given."
@@ -447,7 +475,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
 (defn- history-item
   "One revision, observation or link of an entry's history as a list item."
   [{:keys [kind actor at outcome evidence title type source target hash signature retired restored?
-           corrects corrected-by selector]}]
+           corrects corrected-by selector] for-actor :for}]
   [:li {:class (if (= kind :observation) (str "observation-" outcome) (name kind))}
    [:div [:strong (case kind
                     :revision (cond retired (str "retired: " (:reason retired))
@@ -455,10 +483,10 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                                     :else (str "revised: " title))
                     :observation (str "observed: " outcome)
                     :link (str source " " type " " target))]]
-   [:div.meta actor " · " (when-str at) (case signature
-                                          :unsigned " · unsigned"
-                                          :bad-signature " · bad signature"
-                                          nil)]
+   [:div.meta (by actor for-actor) " · " (when-str at) (case signature
+                                                         :unsigned " · unsigned"
+                                                         :bad-signature " · bad signature"
+                                                         nil)]
    (when (seq evidence) [:div.meta "evidence: " (str/join "; " evidence)])
    (when selector [:div.meta "missed by: " selector])
    (when corrects [:div.meta "corrects " (subs corrects 0 (min 19 (count corrects)))])
@@ -469,7 +497,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
 (defn- entry-page
   "The page of entry id, with its forms carrying token, or nil when there is no such entry."
   [nb id token]
-  (when-let [{:keys [title body labels standing evidence links revision actor at signature tickets retired] checks :evidence-checks :as e} (k/open! nb nil id)]
+  (when-let [{:keys [title body labels standing evidence links revision actor at signature tickets retired] for-actor :for checks :evidence-checks :as e} (k/open! nb nil id)]
     (layout {:title title}
             [:article.sheet
              [:h1 title]
@@ -483,7 +511,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
              (when (seq evidence) [:p.meta "evidence: " (str/join "; " evidence)])
              (ticket-chips tickets)
              (evidence-chips checks)
-             [:p.meta actor " · " (when-str at) " · " [:span.selector revision]]
+             [:p.meta (by actor for-actor) " · " (when-str at) " · " [:span.selector revision]]
              (when (seq links)
                [:p.meta "links: "
                 (interpose ", " (for [{:keys [source type target]} links]
@@ -602,7 +630,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
 (defn- post
   "The response to a form posted to path, written as writer once the form carries token."
   [nb writer token path form]
-  (when-not (= token (get form "token"))
+  (when-not (jwt/same-text? token (get form "token"))
     (throw (ex-info "the form is not from this server; reload the page" {:reason :kajero/bad-token})))
   (let [[_ id action] (re-matches #"/e/([^/]+)/(revise|observe|retire|restore)" path)]
     (cond
@@ -792,7 +820,11 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
         hs (.getResponseHeaders ex)]
     (.set hs "Content-Type" (get headers "Content-Type" "text/html; charset=utf-8"))
     (doseq [[k v] page-headers] (.set hs k v))
-    (doseq [[k v] headers] (.set hs k v))
+    ;; a vector of values is sent as that many headers, as Set-Cookie needs
+    (doseq [[k v] headers]
+      (if (sequential? v)
+        (do (.remove hs k) (doseq [x v] (.add hs k (str x))))
+        (.set hs k v)))
     (.sendResponseHeaders ex status (if (empty? bytes) -1 (alength bytes)))
     (with-open [out (.getResponseBody ex)] (.write out bytes))))
 
@@ -880,6 +912,50 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
              "Retry-After" (str (limits/retry-after-seconds denied))}
    :body "too many requests to the pages; retry after the seconds Retry-After names\n"})
 
+(defn- notice
+  "The page of a response of kajero.auth that names a notice: its title,
+   message and, after a logout, a link to log in again."
+  [{:keys [status headers] :kajero/keys [page login-link]}]
+  {:status status
+   :headers headers
+   :body (layout {:title (:title page)}
+                 [:h1 (:title page)]
+                 [:div (if (< (long status) 400) {:class "lead"} {:class "notice"}) (:message page)]
+                 (if login-link
+                   [:p [:a {:href "/auth/login"} "Log in"]]
+                   [:p [:a {:href "/"} "Back to the notebook"]]))})
+
+(defn- with-notice
+  [response]
+  (if (:kajero/page response) (notice response) response))
+
+(defn serve-pages
+  "The response of the pages to `request`, written as `writer`, within
+   the :pages budget of `limiter`.
+
+   Without `auth` this is the pages as they are on loopback: forms carry
+   `token`, writes go out as `writer`, and every page request shares one
+   bucket. With `auth` (kajero.auth) the routes under /auth/ log people in
+   and out, any other page or EDN read without a session is sent to the
+   login (kajero.auth/unauthenticated), forms carry the session's CSRF
+   token, writes go out as `writer` with :for naming the session's actor,
+   and every person has a bucket of their own; requests without a session
+   are bucketed by client address."
+  [nb writer token limiter reg auth {:keys [client] :as request}]
+  (let [s (when auth (auth/session auth request))
+        bucket (cond (nil? auth) "" s (:actor s) :else (str "anon:" client))]
+    (if-let [denied (limits/take! limiter :pages bucket)]
+      (do (metrics/inc! reg "kajero_rate_limited_total" {:limit :pages :actor (or (:actor s) "")})
+          (too-many-page-requests denied))
+      (cond
+        (nil? auth) (respond nb writer token request)
+        (str/starts-with? (str (:path request)) "/auth/") (with-notice (or (auth/handle auth reg request)
+                                                                           (problem 404 "no such page")))
+        (nil? s) (with-notice (auth/unauthenticated request))
+        :else (binding [*viewer* (select-keys s [:actor :csrf])]
+                (some-> (respond nb (assoc writer :for (:actor s)) (:csrf s) request)
+                        (assoc :kajero/actor (:actor s))))))))
+
 (defn operations
   "What `start!` serves operators with, from the environment `env`: the
    rate limits of kajero.limits, an empty metrics registry over the gauges
@@ -889,6 +965,26 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
   {:limiter (limits/limiter (limits/budgets env))
    :metrics (metrics/registry (ops/gauges nb (System/currentTimeMillis)))
    :metrics-token (ops/metrics-token env)})
+
+(defn site-guard
+  "The Host and Origin guard of the server: its loopback address and
+   `port` without `auth`; with `auth` its public URL, and also the
+   loopback names while it listens on loopback, so agents on the same
+   machine keep reaching /mcp at 127.0.0.1."
+  [port auth loopback?]
+  (if-not auth
+    (guard-config port)
+    (let [public (auth/guard-config auth max-body)]
+      (if loopback?
+        (let [local (guard-config port)]
+          (assoc public
+                 :hosts (into (:hosts public) (:hosts local))
+                 :origins (into (:origins public) (:origins local))))
+        public))))
+
+(def ^:private proxy-only
+  {:status 403 :headers {"Content-Type" "text/plain; charset=utf-8"}
+   :body "this server answers only its trusted reverse proxies\n"})
 
 (defn start!
   "Starts the server on 127.0.0.1:`port`; returns it, for `.stop`. With
@@ -902,15 +998,22 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
    in; :metrics-token, which serves /metrics to a request bearing it.
    Without `ops` the limits are kajero.limits/defaults, the registry is
    new, and /metrics is not served. /healthz and /readyz are always
-   served and never limited."
-  ^HttpServer [nb writer port & [mcp pages? ops]]
-  (let [token (.formatHex (HexFormat/of) (let [b (byte-array 24)] (.nextBytes (SecureRandom.) b) b))
+   served and never limited.
+
+   `site` holds :network, the settings of kajero.network (the address to
+   listen on, TLS, trusted proxies; 127.0.0.1 without them), and :auth,
+   the OIDC login of kajero.auth, without which the pages need none."
+  ^HttpServer [nb writer port & [mcp pages? ops site]]
+  (let [{auth :auth net :network} site
+        net (or net {:bind "127.0.0.1" :loopback? true :proxies []})
+        token (.formatHex (HexFormat/of) (let [b (byte-array 24)] (.nextBytes (SecureRandom.) b) b))
         {:keys [limiter metrics-token] reg :metrics} (merge {:limiter (limits/limiter limits/defaults)
                                                              :metrics (metrics/registry (ops/gauges nb (System/currentTimeMillis)))}
                                                             ops)
-        mcp-endpoint (when mcp (mcp/http-endpoint nb (assoc mcp :port port :limiter limiter :metrics reg)))
+        cfg (site-guard port auth (:loopback? net))
+        mcp-endpoint (when mcp (mcp/http-endpoint nb (assoc mcp :port port :limiter limiter :metrics reg
+                                                            :origin (when auth cfg))))
         checks (into (ops/notebook-checks nb) (:checks mcp))
-        cfg (guard-config port)
         route (fn [{:keys [path] :as request}]
                 (cond
                   (= "/healthz" path) (ops/healthz request)
@@ -919,11 +1022,12 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                   (= "/mcp" path) (when mcp-endpoint
                                     (mcp-endpoint (assoc request :body (:raw request))))
                   (false? pages?) nil
-                  :else (if-let [denied (limits/take! limiter :pages "")]
-                          (do (metrics/inc! reg "kajero_rate_limited_total" {:limit :pages :actor ""})
-                              (too-many-page-requests denied))
-                          (respond nb writer token request))))
-        server (HttpServer/create (InetSocketAddress. "127.0.0.1" (int port)) 0)]
+                  :else (serve-pages nb writer token limiter reg auth request)))
+        address (InetSocketAddress. (InetAddress/getByName (:bind net)) (int port))
+        ^HttpServer server (if-let [{:keys [cert key]} (:tls net)]
+                             (doto (HttpsServer/create address 0)
+                               (.setHttpsConfigurator (tls/configurator (tls/ssl-context cert key))))
+                             (HttpServer/create address 0))]
     ;; One virtual thread per request, so a slow request - a full search,
     ;; a page citing many tik tickets - never holds up the others. The
     ;; notebook is safe to share: see kajero.index and kajero.store.
@@ -933,10 +1037,15 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                       (handle [_ ex]
                         (let [started (System/nanoTime)
                               actor (volatile! nil)
+                              peer (.getAddress (.getRemoteAddress ex))
                               status (try
-                                       (let [response (or (handle cfg max-body route (exchange->request ex) (.getRequestBody ex))
-                                                          {:status 404 :body (layout {:title "Not found"} [:h1 "Not found"]
-                                                                                     [:p.empty "No such page or entry."])})]
+                                       (let [response (if-not (network/answers? net peer)
+                                                        proxy-only
+                                                        (or (handle cfg max-body route
+                                                                    (network/effective-request net peer (exchange->request ex))
+                                                                    (.getRequestBody ex))
+                                                            {:status 404 :body (layout {:title "Not found"} [:h1 "Not found"]
+                                                                                       [:p.empty "No such page or entry."])}))]
                                          (vreset! actor (:kajero/actor response))
                                          (send! ex response)
                                          (:status response 200))
@@ -956,12 +1065,30 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
     (.start server)
     server))
 
+(defn site
+  "The network settings and the OIDC login of the environment `env`, as
+   `start!` takes them, refused when they must not serve together: an
+   address beyond loopback without a login, TLS or a trusted proxy (see
+   kajero.network/check!), or a login whose page writes the server could
+   not sign, because KAJERO_ACTOR or KAJERO_KEY is missing."
+  [env]
+  (let [net (network/settings env)
+        auth (auth/config env)]
+    (network/check! net (some? auth))
+    (when (and auth (not (and (env "KAJERO_ACTOR") (env "KAJERO_KEY"))))
+      (throw (ex-info "an OIDC login needs KAJERO_ACTOR and KAJERO_KEY, the actor and key that attest page writes"
+                      {:reason :kajero.oidc/bad-config})))
+    {:network net :auth auth}))
+
 (defn -main
-  "kajero serve: the pages, and MCP on /mcp with KAJERO_MCP_TOKENS or KAJERO_MCP_TOKEN_FILE, on 127.0.0.1:KAJERO_PORT."
+  "kajero serve: the pages, and MCP on /mcp with KAJERO_MCP_TOKENS or
+   KAJERO_MCP_TOKEN_FILE, on KAJERO_BIND (127.0.0.1 by default):KAJERO_PORT;
+   with KAJERO_OIDC_ISSUER people log in to the pages."
   [& _]
   (let [env #(not-empty (System/getenv %))
         _ (log/configure! (log/format-of (env "KAJERO_LOG_FORMAT")))
         port (Long/parseLong (or (env "KAJERO_PORT") "7270"))
+        {:keys [network] :as served} (site env)
         store {:dir (env "KAJERO_DIR") :path (or (env "KAJERO_DB") "notes.db")}
         nb (k/notebook (assoc store
                               :signing (keyword (or (env "KAJERO_SIGNING") "optional"))
@@ -980,11 +1107,12 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
     (when mcp @skills/served)
     (k/keep-flushing! nb)
     (k/keep-checkpointing! nb)
-    (start! nb {:actor (env "KAJERO_ACTOR") :key (env "KAJERO_KEY")} port mcp (contains? offered "http") ops)
+    (start! nb {:actor (env "KAJERO_ACTOR") :key (env "KAJERO_KEY")} port mcp (contains? offered "http") ops served)
     ;; The index answers the current revisions from memory, so the
     ;; checkpoint warm-up and the verdicts run on a second thread.
     (k/verify-in-background! nb)
-    (println (str "kajero on http://127.0.0.1:" port ":"
+    (println (str "kajero on " (if (:tls network) "https" "http") "://"
+                  (if (str/includes? (:bind network) ":") (str "[" (:bind network) "]") (:bind network)) ":" port ":"
                   (when (offered "http") " pages")
                   (when (= 2 (count offered)) " and")
                   (when mcp (str " MCP on /mcp ("
@@ -995,4 +1123,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                   "; rate limits "
                   (str/join ", " (for [[k b] (sort-by key (:budgets (:limiter ops)))]
                                    (str (name k) " " (limits/describe b))))
-                  (when (:metrics-token ops) "; /metrics with KAJERO_METRICS_TOKEN_FILE")))))
+                  (when (:metrics-token ops) "; /metrics with KAJERO_METRICS_TOKEN_FILE")
+                  (when-let [public (get-in served [:auth :settings :public-url])]
+                    (str "; people log in with OIDC at " public))
+                  (when (seq (:proxies network)) "; X-Forwarded-For and X-Forwarded-Host from KAJERO_TRUSTED_PROXIES")))))

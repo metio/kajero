@@ -48,9 +48,12 @@
    "kajero_auth_refusals_total"
    {:type :counter :labels [:reason]
     :help "Requests on /mcp refused before reaching MCP, by reason: origin, no-token, unknown, revoked, key-not-granted, store-unreadable."}
+   "kajero_logins_total"
+   {:type :counter :labels [:outcome]
+    :help "Logins to the pages through OIDC, by outcome: ok, or the reason of the refusal (unknown-state, unknown-subject, bad-nonce, expired and so on)."}
    "kajero_rate_limited_total"
    {:type :counter :labels [:limit :actor]
-    :help "Requests refused by a rate limit, by limit (mcp-requests, mcp-writes, pages) and actor; the pages have no actor."}
+    :help "Requests refused by a rate limit, by limit (mcp-requests, mcp-writes, pages) and actor; a page request without a session has no actor."}
    "kajero_metrics_refusals_total"
    {:type :counter :labels []
     :help "Requests for /metrics refused for a missing or wrong bearer token."}
