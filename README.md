@@ -63,6 +63,43 @@ print settings; a record signed over the `#:ns{...}` rendering of a
 namespaced map, which the command line and the stdio MCP server printed
 before those settings were fixed, still verifies.
 
+## Secrets on write
+
+A write carrying a credential is refused before it is signed, because a
+notebook only grows and every replica keeps what it was given: a token in a
+revision stays readable in the history after a later revision removes it.
+The check covers every write path - `kajero_write`, `kajero_revise`,
+`kajero_observe`, `kajero_observe_many`, `kajero_retire`, `kajero_restore`,
+`kajero_migrate`, the forms of the pages and the command line - and every
+field a write adds: title, body, labels, data (strings, keywords, symbols
+and map keys at any depth), evidence, an observation's selector, a
+retirement's reason and a page's title, intro and selector.
+
+The rules (`kajero.secrets/rules`) are modelled on the gitleaks rule set
+that betterleaks shares, and run in process: private key blocks with key
+material, age secret keys, AWS access key ids, GitHub, GitLab, Slack,
+Anthropic, OpenAI, npm, PyPI, Stripe, Google and Vault tokens, Cloudflare
+origin CA keys and API tokens assigned to a `cloudflare` or `CF_` name, JSON
+Web Tokens, Slack webhook URLs and a password in the user part of a URL.
+Published example values such as AWS's `...EXAMPLE` keys pass, and so do
+placeholders: a variable (`$PGPASSWORD`), angle brackets, a row of `*`, or a
+token cut short (`ghp_...`).
+
+A refusal answers `secret` with the field and rule of the first finding and
+a list of every finding (up to 20), each naming its field, its rule and
+where it sits: a line of a text, the position in the evidence list, or the
+path into the data, where a map key that is itself a secret stands as
+`:key`. Neither the refusal nor its message holds the matched text, so it
+can be logged and shown. There is no override: replace the value with a
+placeholder and write again.
+
+A revision is judged on what it changes: a title, body, labels or data it
+carries over unchanged from the current revision is not checked again, and
+retiring or restoring an entry checks only the reason and evidence, so an
+entry written before a rule existed can still be retired or corrected. A
+migration that would copy a secret into a new revision refuses as a whole.
+Reads return what the store holds, unchanged.
+
 ## Structured data
 
 A revision may carry data beside its body: any EDN value, written with

@@ -20,6 +20,7 @@
             [kajero.migrate :as migrate]
             [kajero.rank :as rank]
             [kajero.record :as record]
+            [kajero.secrets :as secrets]
             [kajero.select :as select]
             [kajero.standing :as standing]
             [kajero.store :as store]
@@ -958,6 +959,18 @@
   (when (str/blank? title) (refuse! :kajero/no-title "an entry needs a title" {}))
   (when (empty? labels) (refuse! :kajero/no-labels "an entry needs at least one label" {})))
 
+(defn- new-fields
+  "The fields of revision `rec` whose value differs from revision `cur`,
+   with its evidence, by the names a refusal reports them. What a revision
+   carries over unchanged was judged when it was written, so a revision of
+   an entry written before a rule existed is refused only for what it
+   adds."
+  [cur rec]
+  (into {"evidence" (:evidence rec)}
+        (for [[k field] [[:title "title"] [:body "body"] [:labels "labels"] [:data "data"]]
+              :when (not= (get cur k) (get rec k))]
+          [field (get rec k)])))
+
 (defn- insert-revision!
   [nb rec key-file]
   (store/append! (:store nb) :revision rec (seal nb rec key-file)))
@@ -967,6 +980,7 @@
    labels nobody used before, and the entries that look similar."
   [nb {:keys [title body labels evidence actor key] :as opts}]
   (check-actor! actor)
+  (secrets/check! {"title" title "body" body "labels" labels "data" (:data opts) "evidence" (evidence-list evidence)})
   (check-content! {:title title :labels labels})
   (check-tickets! nb (evidence-list evidence))
   (let [id (str (random-uuid))
@@ -1000,6 +1014,7 @@
                      (some? data) (assoc :data data)
                      ;; a revision keeps the entry retired; only restore! lifts it
                      (:retired cur) (assoc :retired (:retired cur)))
+          _ (secrets/check! (new-fields cur base-rec))
           _ (check-content! base-rec)
           {schema-ref :ref schema-warnings :warnings} (check-data! nb base-rec (get-in cur [:labels "schema"]))
           rec (cond-> base-rec schema-ref (assoc :schema schema-ref))]
@@ -1019,6 +1034,7 @@
    content unchanged and the retirement set to `retired`, nil to lift it."
   [nb id {:keys [base evidence actor key]} retired]
   (check-actor! actor)
+  (secrets/check! {"reason" (:reason retired) "evidence" (evidence-list evidence)})
   (check-tickets! nb (evidence-list evidence))
   (let [cur (or (current nb id) (refuse! :kajero/no-entry (str "no entry " id) {:entry id}))
         cur-hash (record/hash-of cur)]
@@ -1087,6 +1103,7 @@
    needs evidence saying what was wrong."
   [nb id {:keys [revision outcome evidence actor key corrects selector]}]
   (check-actor! actor)
+  (secrets/check! {"evidence" (evidence-list evidence) "selector" (when (string? selector) selector)})
   (when-not (or (#{"held" "failed" "missed"} outcome) (and corrects (= "withdrawn" outcome)))
     (refuse! :kajero/bad-outcome "an observation is held, failed or missed, or withdrawn when it corrects another"
              {:outcome outcome}))
@@ -1140,7 +1157,8 @@
                                             {:actor actor :key key}))
                      :entry id)
               (catch clojure.lang.ExceptionInfo e
-                {:entry id :refused (some-> (:reason (ex-data e)) name) :message (ex-message e)}))))
+                (merge {:entry id :refused (some-> (:reason (ex-data e)) name) :message (ex-message e)}
+                       (select-keys (ex-data e) [:field :rule :findings]))))))
         observations))
 
 (defn link!
@@ -1164,6 +1182,7 @@
   (check-actor! actor)
   (when-not (re-matches #"[a-z0-9][a-z0-9-]*" (str name))
     (refuse! :kajero/bad-page-name "a page name is lower-case letters, digits and dashes" {:name name}))
+  (secrets/check! {"title" title "intro" intro "selector" selector "group-by" group-by})
   (select/compile selector)
   (let [rec {:name name :title (or (not-empty title) name) :intro (or intro "") :selector (or selector "")
              :group-by (not-empty group-by) :actor actor :at (str (now))}
@@ -1227,6 +1246,7 @@
                     (try
                       (let [new-data (migrate/run spec (:data rev))
                             labels (assoc (:labels rev) "schema" to)]
+                        (when (not= new-data (:data rev)) (secrets/check! {"data" new-data}))
                         (check-data! nb {:labels labels :data new-data} from)
                         {:entry e :base (record/hash-of rev) :data new-data :labels labels})
                       (catch Exception ex
