@@ -55,7 +55,7 @@
 
 (deftest a-file-of-notebooks-names-each-with-its-own-variables
   (let [[a b] (two-notebooks)
-        p (write-config! {:kajero/notebooks 1 :notebooks [(assoc a :signing :required) b]})
+        p (write-config! {:kajero/notebooks 1 :notebooks [(assoc a :signing :required :rechecks "/srv/alpha/rechecks.edn") b]})
         process {"KAJERO_PORT" "9999" "KAJERO_OIDC_USERS" "/process/users.edn" "KAJERO_RATE_PAGES" "off"}
         [na nb] (notebooks/read-config p process)]
     (is (= ["alpha" "beta"] [(:name na) (:name nb)]))
@@ -63,11 +63,13 @@
       (is (= (:dir a) ((:env na) "KAJERO_DIR")))
       (is (= "required" ((:env na) "KAJERO_SIGNING")))
       (is (= (:actors b) ((:env nb) "KAJERO_ACTORS")))
-      (is (= (:mcp-tokens b) ((:env nb) "KAJERO_MCP_TOKENS"))))
+      (is (= (:mcp-tokens b) ((:env nb) "KAJERO_MCP_TOKENS")))
+      (is (= "/srv/alpha/rechecks.edn" ((:env na) "KAJERO_RECHECKS")) "each notebook schedules its own re-checks"))
     (testing "a variable a notebook leaves out is unset for it, never taken from the process"
       (is (nil? ((:env na) "KAJERO_DB")))
       (is (nil? ((:env na) "KAJERO_OIDC_USERS")) "the process's login allow-list is not the notebook's readers")
-      (is (nil? ((:env na) "KAJERO_MCP_TOKEN_FILE"))))
+      (is (nil? ((:env na) "KAJERO_MCP_TOKEN_FILE")))
+      (is (nil? ((:env nb) "KAJERO_RECHECKS"))))
     (testing "the server's settings come from the process"
       (is (= "9999" ((:env na) "KAJERO_PORT")))
       (is (= "off" ((:env nb) "KAJERO_RATE_PAGES"))))))
@@ -106,7 +108,7 @@
 (deftest the-process-must-not-set-a-notebooks-variable
   (let [p (write-config! {:kajero/notebooks 1 :notebooks (two-notebooks)})]
     (doseq [v ["KAJERO_DIR" "KAJERO_DB" "KAJERO_ACTORS" "KAJERO_MCP_TOKENS" "KAJERO_MCP_TOKEN_FILE"
-               "KAJERO_ACTOR" "KAJERO_KEY" "KAJERO_TIK_ROOT" "KAJERO_CHECKPOINT_KEY"]]
+               "KAJERO_ACTOR" "KAJERO_KEY" "KAJERO_TIK_ROOT" "KAJERO_CHECKPOINT_KEY" "KAJERO_RECHECKS"]]
       (is (thrown-with-msg? clojure.lang.ExceptionInfo (re-pattern v)
                             (notebooks/read-config p {v "/somewhere"}))
           v))

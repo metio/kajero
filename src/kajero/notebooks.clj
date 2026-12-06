@@ -74,7 +74,8 @@
    :mcp-tokens "KAJERO_MCP_TOKENS"
    :mcp-actor "KAJERO_MCP_ACTOR"
    :mcp-key "KAJERO_MCP_KEY"
-   :oidc-users "KAJERO_OIDC_USERS"})
+   :oidc-users "KAJERO_OIDC_USERS"
+   :rechecks "KAJERO_RECHECKS"})
 
 (def notebook-only
   "The variables that belong to one notebook and that a server of several
@@ -113,7 +114,8 @@
    [:mcp-tokens {:optional true} path-string]
    [:mcp-actor {:optional true} [:re #"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"]]
    [:mcp-key {:optional true} path-string]
-   [:oidc-users {:optional true} path-string]])
+   [:oidc-users {:optional true} path-string]
+   [:rechecks {:optional true} path-string]])
 
 (def schema
   "The shape of the file of notebooks."

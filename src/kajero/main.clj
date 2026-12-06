@@ -26,7 +26,8 @@
               KAJERO_MCP_TOKEN_FILE a token file; /healthz and /readyz,
               /metrics with KAJERO_METRICS_TOKEN_FILE, rate limits from
               KAJERO_RATE_MCP_REQUESTS, KAJERO_RATE_MCP_WRITES and
-              KAJERO_RATE_PAGES, JSON log lines with KAJERO_LOG_FORMAT=json
+              KAJERO_RATE_PAGES, JSON log lines with KAJERO_LOG_FORMAT=json,
+              and the re-checks of KAJERO_RECHECKS on a schedule
   mcp         the MCP server over stdio
   help        this text
 

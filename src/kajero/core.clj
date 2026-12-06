@@ -23,6 +23,7 @@
             [kajero.migrate :as migrate]
             [kajero.provenance :as provenance]
             [kajero.rank :as rank]
+            [kajero.recheck :as recheck]
             [kajero.record :as record]
             [kajero.revisions :as revs]
             [kajero.secrets :as secrets]
@@ -136,9 +137,15 @@
    Searches and reads made through search! and open! are counted beside
    the notebook - see kajero.usage: in the database's usage tables, or in
    <dir>.usage.edn next to a flat-file notebook. The counts are held in
-   memory until flush! or close! writes them."
+   memory until flush! or close! writes them.
+
+   :rechecks, the prepared re-check configuration (see
+   kajero.recheck.config), makes a write whose labels name a re-check
+   that would not run come back with a warning saying why.
+   :rechecks-scheduled? says that the process runs the scheduler of those
+   re-checks, which kajero_rechecks reports."
   [{:keys [signing actors tik-root tik-status tik-verify dir refresh-ms index? check checkpoint warm-up
-           evidence-config resolvers]
+           evidence-config resolvers rechecks rechecks-scheduled?]
     :or {signing :optional index? true tik-verify :background} :as opts}]
   (let [resolvers (or resolvers (evidence-config/resolvers (evidence-config/config evidence-config)
                                                            {:verify tik-verify}))
@@ -166,7 +173,9 @@
             :citations (atom nil)
             :usage (usage/recorder (if dir (usage/file-log (usage/beside dir)) (usage/sqlite-log (:conn s))))
             :tik-status (or tik-status (when tik-root (tik/cached (tik/store-lookup tik-root {:verify tik-verify}))))
-            :resolvers (vec resolvers)}]
+            :resolvers (vec resolvers)
+            :rechecks rechecks
+            :rechecks-scheduled? (boolean (and rechecks rechecks-scheduled?))}]
     (when-not (= :background warm-up) (warm-up! nb))
     nb))
 
@@ -904,6 +913,37 @@
   [nb]
   (:since (usage/counts (:usage nb))))
 
+(defn- instant-or-nil
+  ^Instant [at]
+  (try (Instant/parse (str at)) (catch Exception _ nil)))
+
+(defn recheck-candidates
+  "Every entry that is not retired whose current revision names a
+   re-check (see kajero.recheck/named), as kajero.recheck/due takes it:
+   {:entry :revision :labels :signature :observed}, :signature the
+   verdict on the current revision and :observed the instant of the
+   latest observation `actor` recorded on that revision whose signature
+   verifies, nil for none. An unsigned observation naming `actor` counts
+   for nothing, so nobody can hold a re-check off by forging one."
+  [nb actor]
+  (let [reg (registry nb)]
+    (into []
+          (keep (fn [id]
+                  (let [rev (current nb id)]
+                    (when (and rev (nil? (:retired rev)) (recheck/named (:labels rev)))
+                      (let [h (derived/hash-of rev)
+                            observed (->> (observations-of nb id)
+                                          (filter #(and (= h (:revision %)) (= actor (:actor %))))
+                                          (filter #(= :verified (:signature (signature nb reg % (record/hash-of %)))))
+                                          (keep #(instant-or-nil (:at %)))
+                                          (reduce (fn [^Instant a ^Instant b] (if (or (nil? a) (.isAfter b a)) b a)) nil))]
+                        {:entry id
+                         :revision h
+                         :labels (:labels rev)
+                         :signature (:signature (signature nb reg rev h))
+                         :observed observed})))))
+          (sort (entry-ids nb)))))
+
 (defn history
   "Every revision, observation and link of the entry, oldest first. An
    observation a later one corrected carries :corrected-by."
@@ -1020,16 +1060,21 @@
 ;; ----------------------------------------------------------------- writes
 
 (defn- label-warnings
-  "A warning for each label nobody used before, naming what is in use."
+  "A warning for each label nobody used before, naming what is in use,
+   and why a re-check the labels name would not run. Re-check parameters
+   are values for one entry, so a new one is no news."
   [nb new-labels]
-  (let [in-use (labels nb)]
-    (when (seq in-use)
-      (vec (for [[k v] (sort new-labels)
-                 :when (not (get-in in-use [k v]))]
-             (if-let [values (get in-use k)]
-               (format "new label %s=%s; in use: %s" k v
-                       (str/join ", " (map (fn [[v n]] (format "%s=%s (%d)" k v n)) values)))
-               (format "new label key %s; keys in use: %s" k (str/join ", " (keys in-use)))))))))
+  (let [in-use (labels nb)
+        news (when (seq in-use)
+               (vec (for [[k v] (sort new-labels)
+                          :when (not (recheck/param-label? k))
+                          :when (not (get-in in-use [k v]))]
+                      (if-let [values (get in-use k)]
+                        (format "new label %s=%s; in use: %s" k v
+                                (str/join ", " (map (fn [[v n]] (format "%s=%s (%d)" k v n)) values)))
+                        (format "new label key %s; keys in use: %s" k (str/join ", " (keys in-use)))))))
+        advice (recheck/advice (:rechecks nb) new-labels)]
+    (if (seq advice) (into (or news []) advice) news)))
 
 (defn- similar
   "Entries that look like the same knowledge: the same title, or the same

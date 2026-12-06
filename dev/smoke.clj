@@ -478,6 +478,80 @@
     (let [[c] (cite missing)]
       (check! (= "failed" (some-> (:verification c) name)) "and one it does not hold as failed" (pr-str c)))))
 
+(defn- check-rechecks!
+  "The re-checks: a SQLite notebook whose KAJERO_RECHECKS lists one check
+   running test(1), first through `recheck run`, then on serve's schedule."
+  [run env tmp human]
+  (let [test-bin (first (filter #(fs/executable? %) ["/usr/bin/test" "/bin/test"]))
+        checker (keypair! tmp "rechecker")
+        actors (str (fs/path tmp "allowed_signers_rechecks"))
+        dir (str (fs/path tmp "rechecks"))
+        config (str (fs/path dir "rechecks.edn"))
+        _ (spit actors (str (:actor human) " " (:public human) "\n"
+                            (:actor checker) " namespaces=\"kajero\" " (:public checker) "\n"))
+        _ (fs/create-dirs dir {:posix-file-permissions "rwx------"})
+        _ (fs/create-file config {:posix-file-permissions "rw-------"})
+        _ (spit config (pr-str {:kajero/rechecks 1 :actor (:actor checker) :key (:key checker) :tick-ms 1000
+                                :checks {"equals" {:argv [test-bin {:param "a"} "=" {:param "b"}]
+                                                   :params {"a" {:re "[a-z]+"} "b" {:re "[a-z]+"}}}}}))
+        renv (-> env
+                 (dissoc "KAJERO_DIR")
+                 (assoc "KAJERO_DB" (str (fs/path tmp "notes-rechecks.db")) "KAJERO_ACTORS" actors
+                        "KAJERO_RECHECKS" config))
+        write (fn [a b]
+                (let [{:keys [exit out err]} @(run {:env renv :out :string :err :string}
+                                                   "write" (str "the words " a " and " b " are the same")
+                                                   "--label" "kind=fact" "--label" "recheck=equals"
+                                                   "--label" (str "recheck.a=" a) "--label" (str "recheck.b=" b))]
+                  (when-not (zero? exit) (fail! "the CLI did not write an entry naming a re-check:" err))
+                  (:entry (edn/read-string out))))
+        observed (fn [id]
+                   (->> (edn/read-string (:out @(run {:env renv :out :string :err :string} "history" id)))
+                        (filter #(and (= :observation (:kind %)) (= (:actor checker) (:actor %))))))
+        same (write "same" "same")
+        differ (write "one" "two")]
+    (let [{:keys [exit out err]} @(run {:env renv :out :string :err :string} "recheck" "run")
+          runs (when (zero? exit) (:runs (edn/read-string out)))]
+      (check! (= {same :held differ :failed} (into {} (map (juxt :entry :outcome)) runs))
+              "kajero recheck run ran test(1) and judged held and failed" out err))
+    (let [[o] (observed same)]
+      (check! (and (= "held" (:outcome o)) (= :verified (keyword (name (:signature o)))))
+              "the held observation is signed by the re-check actor" (pr-str o)))
+    (check! (= ["failed"] (map :outcome (observed differ))) "and the failed one recorded")
+    (let [scheduled (write "later" "later")
+          port (free-port)
+          server (run {:env (assoc renv "KAJERO_PORT" (str port)) :out :string :err :string} "serve")]
+      (check! (wait-for server (str "http://127.0.0.1:" port "/healthz") 60000) "serve started with re-checks")
+      (let [until (+ (System/currentTimeMillis) 60000)]
+        (loop []
+          (cond
+            (seq (observed scheduled)) (check! true "serve's scheduler recorded the re-check of a new entry")
+            (> (System/currentTimeMillis) until) (fail! "serve's scheduler recorded nothing within 60 s")
+            :else (do (Thread/sleep 500) (recur)))))
+      (p/destroy server)
+      (deref server 10000 nil))
+    (let [scheduled (write "apart" "apart")
+          notebooks (str (fs/path dir "notebooks.edn"))
+          _ (fs/create-file notebooks {:posix-file-permissions "rw-------"})
+          _ (spit notebooks (pr-str {:kajero/notebooks 1
+                                     :notebooks [{:name "checked" :db (renv "KAJERO_DB") :actors actors
+                                                  :rechecks config}]}))
+          port (free-port)
+          server (run {:env (-> (apply dissoc renv (filter #(str/starts-with? % "KAJERO_") (keys renv)))
+                                (assoc "KAJERO_NOTEBOOKS" notebooks "KAJERO_PORT" (str port)))
+                       :out :string :err :string}
+                      "serve")]
+      (check! (wait-for server (str "http://127.0.0.1:" port "/healthz") 60000)
+              "serve started several notebooks, one with re-checks")
+      (let [until (+ (System/currentTimeMillis) 60000)]
+        (loop []
+          (cond
+            (seq (observed scheduled)) (check! true "the notebook's own scheduler recorded the re-check")
+            (> (System/currentTimeMillis) until) (fail! "the notebook's scheduler recorded nothing within 60 s")
+            :else (do (Thread/sleep 500) (recur)))))
+      (p/destroy server)
+      (deref server 10000 nil))))
+
 (defn- run-checks
   "Every check, run with `command` in the temporary directory `tmp`;
    each process started is added to `procs`."
@@ -709,7 +783,8 @@
           (check! (= [entry] (map :entry (edn/read-string (:out found)))) "missing-records finds its entry" (:err found))))
       (check-oidc-login! run env tmp)
       (check-tls! run env tmp)
-      (check-git-evidence! run env tmp))
+      (check-git-evidence! run env tmp)
+      (check-rechecks! run env tmp human))
     (println "smoke: every check held")))
 
 (defn -main

@@ -49,6 +49,8 @@
             [kajero.log :as log]
             [kajero.metrics :as metrics]
             [kajero.print :as kp]
+            [kajero.recheck :as recheck]
+            [kajero.recheck.config :as recheck-config]
             [kajero.skills :as skills]
             [kajero.tokens :as tokens]))
 
@@ -82,6 +84,9 @@
                   :properties {:citations {:type "array" :items {:type "string"}
                                            :description "Citations <entry>@<revision>, at most 100"}}
                   :required ["citations"]}}
+   {:name "kajero_rechecks"
+    :description "The re-checks this server runs. An entry names one in its labels: recheck=<check id>, plus one label recheck.<parameter>=<value> per parameter; the server's own actor (actor here) then runs the operator's program for that check on a schedule and records held or failed on the revision it checked, with the digest of the program's output as evidence. Only checks listed here run, and only with values that pass each parameter's rule (re: the whole value must match; enum: one of the values; max_length; a value starting with - is refused unless allow_dash). enabled false means this server runs none. A write whose labels name a check that would not run comes back with a warning saying why."
+    :inputSchema {:type "object" :properties {}}}
    {:name "kajero_labels"
     :description "Every label in use with its count. Read it before writing, to reuse the labels others chose."
     :inputSchema {:type "object" :properties {}}}
@@ -205,6 +210,7 @@
     "kajero_labels" (k/labels nb)
     "kajero_verify_citations" (k/verify-citations nb citations)
     "kajero_checkpoint" (k/checkpoint-status nb)
+    "kajero_rechecks" (recheck/listing (:rechecks nb) (true? (:rechecks-scheduled? nb)))
     "kajero_write" (k/write! nb (merge writer {:title title :body body :labels labels :evidence evidence}
                                        (when data_edn {:data (data/read-edn data_edn)})))
     "kajero_revise" (k/revise! nb entry (merge writer {:base base :bases bases :title title :body body
@@ -271,7 +277,7 @@
 (def read-only-tools
   "The tools that only read; every other tool writes a record."
   #{"kajero_search" "kajero_get" "kajero_history" "kajero_labels" "kajero_checkpoint"
-    "kajero_verify_citations"})
+    "kajero_verify_citations" "kajero_rechecks"})
 
 (def ^:private tool-names (set (map :name tools)))
 
@@ -549,6 +555,7 @@
                               :actors (env "KAJERO_ACTORS")
                               :tik-root (env "KAJERO_TIK_ROOT")
                               :evidence-config (env "KAJERO_EVIDENCE")
+                              :rechecks (recheck-config/from-env env)
                               :checkpoint (checkpoint/settings env store)
                               ;; the checkpoint is read and the tree built
                               ;; by verify-in-background!, while we answer
