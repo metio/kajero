@@ -1,7 +1,7 @@
 ---
 type: decision
-status: proposed
-date: 2026-12-03
+status: accepted
+date: 2026-12-06
 title: The notebook is the isolation boundary; a principal reads a whole notebook or none of it, with roles per notebook from tik or OIDC groups and no per-entry access control
 supersedes: null
 ---
@@ -266,3 +266,25 @@ Ranked most secure first, then most extensible, then fastest.
   person?
 - How stale may a role be for a person: the ID token's lifetime, or a
   shorter re-check against the tik role register?
+
+## Implementation
+
+Points 1, 6, 7 and 8 are implemented for the notebooks of one process
+(feature F03 of the product plan). `kajero.notebooks` reads the file
+`KAJERO_NOTEBOOKS` names, gives each notebook the variables of a server of
+one notebook from its own map only, and refuses a file in which two
+notebooks share a store, usage file, checkpoint directory, actors file or
+token store, or one lies inside another's. `kajero.web/notebooks-route`
+serves each notebook under `/n/<notebook>/`, with its MCP endpoint on
+`/n/<notebook>/mcp`; a token is looked up only in the token store of the
+notebook its path names, and a notebook that does not exist answers as a
+known notebook answers an unknown token. The caches of `kajero.derived`
+are a value of each notebook, and every notebook has its own rate limiter,
+metrics registry, form token and MCP session registries. A `[[<id>]]`
+reference on the pages links within its notebook or reads
+`(unavailable)`, computed from that notebook alone.
+
+Not implemented yet: the roles of point 3 (F04; with an OIDC login a
+notebook's own users file names who may read it, and every reader may
+write), the notebook id and the sync refusal of point 9, and the S3
+prefix per notebook of the changes to ADR 0002.

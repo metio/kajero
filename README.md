@@ -507,6 +507,120 @@ event's fields (`method`, `path`, `route`, `status`, `ms`, `actor`, `reason`,
 `token-id`); kajero's own warnings become events named `message`. No line
 holds a token, a header, a query, a request body or an entry's content.
 
+## Several notebooks
+
+A notebook is the unit of access: whoever may read a notebook reads all of
+it, and kajero has no access control per entry or per label (see
+[ADR 0004](docs/decisions/0004-notebook-isolation-boundary.md)). Knowledge
+only some people may see belongs in a notebook of its own. One `kajero
+serve` can serve several notebooks - the spaces of one organisation, say -
+when `KAJERO_NOTEBOOKS` names a file that lists them:
+
+```clojure
+{:kajero/notebooks 1
+ :notebooks [{:name "metio"
+              :dir "/srv/kajero/metio/notes"
+              :actors "/srv/kajero/metio/allowed_signers"
+              :signing :required
+              :mcp-tokens "/srv/kajero/metio/mcp-tokens.edn"
+              :tik-root "/srv/tik/metio"}
+             {:name "metio-security"
+              :dir "/srv/kajero/metio-security/notes"
+              :actors "/srv/kajero/metio-security/allowed_signers"
+              :mcp-tokens "/srv/kajero/metio-security/mcp-tokens.edn"}]}
+```
+
+Each key stands for the variable a server of one notebook reads, and means
+the same:
+
+| Key | Variable |
+|---|---|
+| `:dir`, `:db` (exactly one) | `KAJERO_DIR`, `KAJERO_DB` |
+| `:actors` (required) | `KAJERO_ACTORS` |
+| `:signing` | `KAJERO_SIGNING` |
+| `:tik-root`, `:evidence` | `KAJERO_TIK_ROOT`, `KAJERO_EVIDENCE` |
+| `:checkpoint-key`, `:checkpoint-pubkey`, `:checkpoint-dir`, `:checkpoint-interval`, `:checkpoint-writes`, `:checkpoint-keep` | `KAJERO_CHECKPOINT_*` |
+| `:actor`, `:key` | `KAJERO_ACTOR`, `KAJERO_KEY`, the pages' writer |
+| `:mcp-tokens` | `KAJERO_MCP_TOKENS` |
+| `:mcp-actor`, `:mcp-key` | `KAJERO_MCP_ACTOR`, `KAJERO_MCP_KEY`, who signs the skill manifest |
+| `:oidc-users` | `KAJERO_OIDC_USERS`, who may read this notebook |
+
+A notebook reads these only from its own map: a key it leaves out is unset
+for it, never taken from the process. The process environment keeps what
+belongs to the server as a whole - `KAJERO_PORT`, `KAJERO_BIND`, TLS,
+trusted proxies, the OIDC login, rate limits, the log format, the metrics
+token, `KAJERO_SURFACES` and the operator listener - and the server refuses
+to start when it also sets a notebook's variable (`KAJERO_DIR`,
+`KAJERO_ACTORS`, `KAJERO_MCP_TOKENS`, `KAJERO_ACTOR` and the rest). The
+single token of `KAJERO_MCP_TOKEN_FILE` has no place on a server of several
+notebooks: there every token is a per-agent token in one notebook's token
+store.
+
+Each notebook keeps its own store, actors file, token store, usage counts
+and checkpoints, and the server keeps its index, its caches, its rate limits
+and its metrics registry apart. The file is refused when two notebooks would
+share any of those files, when one lies inside another notebook's directory,
+or when two names are links to one file. The file decides which directories
+the server reads and writes, so it must belong to the service user, and
+neither it nor its directory may be writable by anybody else.
+
+Every request names its notebook by its path:
+
+| Path | What it serves |
+|---|---|
+| `/n/<name>/` | the notebook's pages and EDN reads, as `/` and `/e/<id>.edn` serve them on a server of one notebook |
+| `/n/<name>/mcp` | the notebook's MCP endpoint |
+| `/n/<name>/metrics` | the notebook's metrics, to the metrics token |
+| `/` | the notebooks the visitor may read |
+| `/auth/...`, `/healthz`, `/readyz`, `/metrics` | the login, health and the server's own metrics, once for all notebooks |
+
+Nothing answers at `/mcp` or `/e/...` of a server of several notebooks. A
+token is looked up only in the token store of the notebook its path names,
+so a token issued for one notebook is unknown on every other, and gets the
+401 that an unknown token gets. An MCP request to a notebook that does not
+exist, or serves no MCP, gets that same 401. No tool takes a notebook
+argument, so a prompt cannot move an agent into another notebook. Issue a
+notebook's tokens with that notebook's paths:
+
+```sh
+KAJERO_ACTORS=/srv/kajero/metio/allowed_signers \
+KAJERO_MCP_TOKENS=/srv/kajero/metio/mcp-tokens.edn \
+  kajero token issue claude --key /srv/kajero/metio/keys/claude --token-file claude-metio.token
+claude mcp add --scope user --transport http kajero-metio http://127.0.0.1:7270/n/metio/mcp \
+  --header "Authorization: Bearer $(cat claude-metio.token)"
+```
+
+Without an OIDC login, everybody who reaches the server reads every
+notebook, as everybody who reaches a server of one notebook reads it. With
+one, `KAJERO_OIDC_USERS` in the process names who may log in at all, and
+each notebook's `:oidc-users` names who may read that notebook and as which
+actor their page writes are attributed; a notebook also needs its own
+`:actor` and `:key` to attest them. A person whose subject a notebook's
+users file does not name gets the 404 that a notebook which does not exist
+gets, so the list of notebooks and every path below them tell a person only
+about the notebooks they may read. Taking a subject out of a notebook's
+users file ends that person's access to it at their next request.
+
+A `[[<id>]]` reference on the pages links to the entry when the notebook
+holds it, and reads `(unavailable)` otherwise: the answer is computed from
+the notebook alone, so an entry of another notebook reads like an id nobody
+wrote. Citation counts, search ranks, links, the similar-entry check on
+write, label counts and label warnings are computed over one notebook, and
+`kajero_link` refuses a target the notebook does not hold. A reference
+written as `kajero:<notebook>/<entry>` stays text: the server never
+resolves it, and a reader who may read both notebooks follows it there.
+
+`/readyz` answers one line per check (`notebook`, `skills`, `tokens`) that
+holds when it holds for every notebook, and names no notebook, since it
+needs no token. Rate limits apply per notebook: each notebook has the
+budgets the process environment sets, per actor, so an agent of one
+notebook never spends the budget of an agent of the same name in another.
+Organisations that must not share a process run one server each; the
+notebooks of one server share its memory, its login and its operator.
+
+Without `KAJERO_NOTEBOOKS`, `kajero serve` serves the one notebook of its
+environment at `/`, as before.
+
 ## Self-hosting
 
 kajero runs as one process with its notebook on local disk, either from the
@@ -661,6 +775,7 @@ Every variable kajero reads, and where it is described:
 
 | Variable | Default | Described in |
 |---|---|---|
+| `KAJERO_NOTEBOOKS` | | [Several notebooks](#several-notebooks) |
 | `KAJERO_DB` | `notes.db` | [Storage](#storage) |
 | `KAJERO_DIR` | | [Storage](#storage) (flat files, for local testing) |
 | `KAJERO_ACTOR`, `KAJERO_KEY` | | [Pages](#pages), [Command line](#command-line) |
