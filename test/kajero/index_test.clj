@@ -44,7 +44,8 @@
    observation, a link and a page. Returns the entry ids."
   [s]
   (let [r1 {:entry "a" :seq 1 :title "A" :actor "claude" :evidence ["e1"] :at "2026-11-26T10:00:00Z"}
-        r2 {:entry "a" :seq 2 :title "A2" :actor "seb" :evidence ["tik:x"] :at "2026-11-26T10:01:00Z"}
+        r2 {:entry "a" :seq 2 :base (record/hash-of r1) :title "A2" :actor "seb" :evidence ["tik:x"]
+            :at "2026-11-26T10:01:00Z"}
         b1 {:entry "b" :seq 1 :title "B" :actor "claude" :evidence [] :at "2026-11-26T10:02:00Z"}]
     (store/append! s :revision r1 nil)
     (store/append! s :revision r2 nil)

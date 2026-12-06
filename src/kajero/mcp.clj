@@ -68,7 +68,7 @@
 
 (def tools
   [{:name "kajero_search"
-    :description "Entries a selector picks, as summaries. With text terms the best match comes first: a match in the title counts most, then labels, body and data, and each summary carries its score and, per term, the field it matched in with the text around it, so you can judge a hit without reading the entry. Results are ordered by rank = score + min(citations, 3), where citations counts the entries whose current revision names the result as [[<id>]] in its body or links to it by see-also (supersedes and contradicts links, self-references and retired or superseded citers do not count); cite the entries your write built on as [[<id>]]. Without text terms, most recently changed first. Selector terms, all of which must hold, each optionally prefixed `not`: label:key, label:key=value, data:field, data:field=value (a dotted field walks the entry's data through maps and into every map of a list, as in data:hosts.domain=x; terms about one list must hold in the same element, and each result carries the deepest matching elements as rows), actor=name, ticket=<tik ticket id>, path=<repository path> (the title, body or evidence names that file; one path ending with the other at a segment boundary counts, so path=helm-charts/x/templates/a.tpl finds an entry citing templates/a.tpl), link=<entry id> (linked to that entry in either direction), link:<type>=<entry id> (linked by supersedes, contradicts or see-also), schema-revision=<hash>, outdated-schema, disputed, stale, unsigned (the current revision carries no signature), bad-signature (it carries one that does not verify against the actors file), unverified (either), superseded, retired, missed (entries whose current revision a search missed: they need better titles or labels), missing-records (a record of the entry that the latest signed checkpoint held is gone from the store; see kajero_checkpoint), coverage (kind=coverage entries: which questions were asked, over what population, how and when - search coverage with the subject's labels before concluding from an empty result that nothing is known), never-returned (no search has returned the entry since the counting began; never-returned=YYYY-MM-DD since that day: its title or labels do not match how it is searched for), returned-unopened (searches returned it at least 3 times and no session opened it with kajero_get after any of them; returned-unopened=N for at least N: its title or summary does not match what it holds), ~text. Join terms with | to accept any of them, as in calico|coredns or label:kind=gotcha|label:kind=fact: use it when the wording is a guess, because two separate words must both match; the entries holding more of the alternatives rank first, and a data: term cannot be an alternative. Retired entries are left out unless the selector names retired. An empty selector picks every entry that is not retired. The server counts, per entry and day, how often a search returned it; it keeps no selector or query text, and a search with an empty selector or a usage term counts nothing. The counts never change the rank."
+    :description "Entries a selector picks, as summaries. With text terms the best match comes first: a match in the title counts most, then labels, body and data, and each summary carries its score and, per term, the field it matched in with the text around it, so you can judge a hit without reading the entry. Results are ordered by rank = score + min(citations, 3), where citations counts the entries whose current revision names the result as [[<id>]] in its body or links to it by see-also (supersedes and contradicts links, self-references and retired or superseded citers do not count); cite the entries your write built on as [[<id>]]. Without text terms, most recently changed first. Selector terms, all of which must hold, each optionally prefixed `not`: label:key, label:key=value, data:field, data:field=value (a dotted field walks the entry's data through maps and into every map of a list, as in data:hosts.domain=x; terms about one list must hold in the same element, and each result carries the deepest matching elements as rows), actor=name, ticket=<tik ticket id>, path=<repository path> (the title, body or evidence names that file; one path ending with the other at a segment boundary counts, so path=helm-charts/x/templates/a.tpl finds an entry citing templates/a.tpl), link=<entry id> (linked to that entry in either direction), link:<type>=<entry id> (linked by supersedes, contradicts or see-also), schema-revision=<hash>, outdated-schema, disputed, stale, unsigned (the current revision carries no signature), bad-signature (it carries one that does not verify against the actors file), unverified (either), superseded, forked (several heads: revisions written on the same base by copies that were apart; a revision naming every head as bases resolves it), retired, missed (entries whose current revision a search missed: they need better titles or labels), missing-records (a record of the entry that the latest signed checkpoint held is gone from the store; see kajero_checkpoint), coverage (kind=coverage entries: which questions were asked, over what population, how and when - search coverage with the subject's labels before concluding from an empty result that nothing is known), never-returned (no search has returned the entry since the counting began; never-returned=YYYY-MM-DD since that day: its title or labels do not match how it is searched for), returned-unopened (searches returned it at least 3 times and no session opened it with kajero_get after any of them; returned-unopened=N for at least N: its title or summary does not match what it holds), ~text. Join terms with | to accept any of them, as in calico|coredns or label:kind=gotcha|label:kind=fact: use it when the wording is a guess, because two separate words must both match; the entries holding more of the alternatives rank first, and a data: term cannot be an alternative. Retired entries are left out unless the selector names retired. An empty selector picks every entry that is not retired. The server counts, per entry and day, how often a search returned it; it keeps no selector or query text, and a search with an empty selector or a usage term counts nothing. The counts never change the rank."
     :inputSchema {:type "object" :properties {:selector {:type "string"}}}}
    {:name "kajero_get"
     :description "One entry: its current revision, body, labels, data (also as data_edn), evidence, standing, links, the observations a later one corrected (corrections), the tik tickets its records cite with their current stages, and, where the server checks them, what it found about cited Git commits, digest-pinned URLs and GitHub pull requests and issues (evidence-checks: verified, failed, unverifiable or pending, with a reason). A schema entry also lists the entries using it (used_by). The server counts the read, and whether a search of this session returned the entry before it."
@@ -77,7 +77,7 @@
     :description "Every revision, observation and link of an entry, oldest first, with hashes and authors."
     :inputSchema {:type "object" :properties entry-arg :required ["entry"]}}
    {:name "kajero_verify_citations"
-    :description "Check citations an answer gave, later: each is <entry>@<revision>, the entry's full id (or a prefix of at least 8 characters that fits one entry) and the full revision hash (sha256-...) that kajero_get or kajero_search returned as revision. Per citation, in the order given: status current (still the entry's current revision), superseded (a later revision exists; superseded-by names the revisions built on it and current-revision the current one), unknown-revision, unknown-entry, ambiguous-entry (the prefix fits several entries) or malformed; for a known revision also its signature verdict, its standing derived now from the observations of that revision, who wrote it and when, whether the entry is retired, and the entries that supersede it. intact? is true when every citation is current, verified, undisputed, not retired and not superseded. Answers metadata only, never a title, body, label or data. At most 100 citations; a longer list is refused."
+    :description "Check citations an answer gave, later: each is <entry>@<revision>, the entry's full id (or a prefix of at least 8 characters that fits one entry) and the full revision hash (sha256-...) that kajero_get or kajero_search returned as revision. Per citation, in the order given: status current (still the entry's current revision), superseded (a later revision exists; superseded-by names the revisions built on it and current-revision the current one), unknown-revision, unknown-entry, ambiguous-entry (the prefix fits several entries) or malformed; for a known revision also its signature verdict, its standing derived now from the observations of that revision, who wrote it and when, whether the entry is retired, and the entries that supersede it. intact? is true when every citation is current, verified, undisputed, not retired, not superseded and not forked (a head of a forked entry reads current, with forked? and heads). Answers metadata only, never a title, body, label or data. At most 100 citations; a longer list is refused."
     :inputSchema {:type "object"
                   :properties {:citations {:type "array" :items {:type "string"}
                                            :description "Citations <entry>@<revision>, at most 100"}}
@@ -92,10 +92,13 @@
                                      labels-arg evidence-arg data-arg)
                   :required ["title" "labels"]}}
    {:name "kajero_revise"
-    :description "Write a new revision of an entry. base must be its current revision; a stale base is refused with the current one, so re-read and retry. What is left out stays as it was. A revision is refused as secret when what it changes carries a credential."
+    :description "Write a new revision of an entry. base must be its current revision; a stale base is refused with the current one, so re-read and retry. What is left out stays as it was. A forked entry (kajero_get shows forked? and its heads: revisions written on the same base by writers who had not seen each other) takes a revision only with bases naming every head; read each head with kajero_history, write the content that reconciles them, and pass any head as base. A revision is refused as secret when what it changes carries a credential."
     :inputSchema {:type "object"
                   :properties (merge entry-arg
-                                     {:base {:type "string"} :title {:type "string"} :body {:type "string"}}
+                                     {:base {:type "string"}
+                                      :bases {:type "array" :items {:type "string"}
+                                              :description "for a forked entry: every head it has, from kajero_get"}
+                                      :title {:type "string"} :body {:type "string"}}
                                      labels-arg evidence-arg data-arg)
                   :required ["entry" "base"]}}
    {:name "kajero_observe"
@@ -191,7 +194,7 @@
 
 (defn- call-checked
   "The result of `tool` on the notebook, its ids resolved."
-  [nb writer session tool {:strs [selector entry title body labels evidence base outcome revision corrects source type target data_edn migration dry_run reason observations citations]}]
+  [nb writer session tool {:strs [selector entry title body labels evidence base bases outcome revision corrects source type target data_edn migration dry_run reason observations citations]}]
   (case tool
     "kajero_search" (k/search! nb session selector)
     "kajero_get" (let [e (or (k/open! nb session entry) (throw (ex-info (str "no entry " entry) {:reason :kajero/no-entry})))]
@@ -204,7 +207,7 @@
     "kajero_checkpoint" (k/checkpoint-status nb)
     "kajero_write" (k/write! nb (merge writer {:title title :body body :labels labels :evidence evidence}
                                        (when data_edn {:data (data/read-edn data_edn)})))
-    "kajero_revise" (k/revise! nb entry (merge writer {:base base :title title :body body
+    "kajero_revise" (k/revise! nb entry (merge writer {:base base :bases bases :title title :body body
                                                        :labels (not-empty labels) :evidence evidence}
                                                (when data_edn {:data (data/read-edn data_edn)})))
     "kajero_observe" (k/observe! nb entry (merge writer {:outcome outcome :revision revision :evidence evidence
@@ -227,12 +230,14 @@
 (defn- refusal
   "A refusal as a tool error carries it: its reason, its message, for a
    stale base the current revision, and for a secret the field, rule and
-   findings that name where it sits without its text. briko's refusals of
+   findings that name where it sits without its text, and for a forked
+   entry its heads. briko's refusals of
    arguments carry their reason too, such as unknown-parameter."
   [e]
-  (let [{:keys [reason current retry-after-seconds]} (ex-data e)]
+  (let [{:keys [reason current heads retry-after-seconds]} (ex-data e)]
     (cond-> {:refused (some-> reason name) :message (ex-message e)}
       current (assoc :current current)
+      heads (assoc :heads heads)
       retry-after-seconds (assoc :retry_after_seconds retry-after-seconds)
       (= :kajero/secret reason) (merge (select-keys (ex-data e) [:field :rule :findings])))))
 

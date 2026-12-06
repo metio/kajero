@@ -8,16 +8,26 @@
    Two stores implement the same protocol: one SQLite database, and a
    directory of EDN files that can be read, diffed and grepped without
    kajero. A record is a map; its signature, when it has one, travels beside
-   it as :sig."
+   it as :sig.
+
+   Every record is named by its content hash (ADR 0002), revisions too in
+   a notebook of layout 2. A notebook of layout 1 - written before
+   revisions were content-addressed - is read the same way and keeps
+   writing its revisions by :seq until `kajero store migrate` moves it to
+   layout 2 (see kajero.layout); nothing changes the layout on its own."
   (:require [briko.fs :as bfs]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [kajero.print :as kp]
-            [kajero.record :as record])
+            [kajero.record :as record]
+            [kajero.revisions :as revs])
   (:import (java.io File)
-           (java.nio.file Files)
-           (java.sql Connection DriverManager PreparedStatement ResultSet)))
+           (java.nio.channels FileChannel FileLock)
+           (java.nio.file Files OpenOption StandardOpenOption)
+           (java.sql Connection DriverManager PreparedStatement ResultSet)
+           (java.util.concurrent ConcurrentHashMap)
+           (java.util.function Function)))
 
 (defprotocol Store
   (revisions [store entry] "The entry's revisions, oldest first.")
@@ -27,9 +37,29 @@
   (page-versions [store] "Every version of every page.")
   (append! [store kind rec sig]
     "Appends a record of kind :revision, :observation, :link or :page. A
-     revision whose entry already has one with its :seq is refused with
-     ex-info {:reason :kajero/stale-base}, so two writers building on the
-     same revision can not both land."))
+     revision must build on exactly the entry's heads as the store holds
+     them when it lands - its :base, or its :bases when it joins a fork,
+     and none for a new entry - or it is refused with ex-info {:reason
+     :kajero/stale-base}, so two writers building on the same revision of
+     one store can not both land. In a notebook of layout 1 a revision whose
+     :seq is taken is refused the same way."))
+
+(defprotocol Replica
+  (layout [store]
+    "1 when the store names revisions by :seq, 2 when it names them by
+     their content hash.")
+  (listing [store]
+    "Every record the store holds, as {:kind :record :key}: the record
+     with its signature as :sig, and :key the name the store keeps it
+     under - its path below a flat-file notebook, the hash column of a
+     SQLite row - so a reader can check that the name fits the content. A
+     record that can not be read is {:kind :key :error message}.")
+  (put! [store kind rec sig]
+    "Adds a record exactly as it is, whatever the entry's heads, unless
+     the store holds its hash already, and adds the signature `sig` to a
+     record held without one. Never replaces a record or a signature.
+     Returns :added, :signed or :present. For kajero sync and the
+     migration; every write of a writer goes through append!."))
 
 (defprotocol Feed
   (changes [store cursor]
@@ -40,7 +70,11 @@
      may be reported again, so a reader keeps each one once by its hash."))
 
 (defprotocol Summary
-  (head [store entry] "The entry's current revision, or nil.")
+  (head [store entry]
+    "The entry's current revision, or nil: its one head, or of the heads
+     of a forked entry the one kajero.revisions/current shows first.")
+  (heads [store entry]
+    "{hash revision} of the entry's heads - see kajero.revisions/heads.")
   (authorship [store entry]
     "{:actors #{...} :evidence [...]}: the actors of every revision of the
      entry, and the evidence items of every revision, each once, in the
@@ -61,7 +95,8 @@
 
 (extend-protocol Summary
   Object
-  (head [store entry] (peek (revisions store entry)))
+  (head [store entry] (revs/current (heads store entry)))
+  (heads [store entry] (revs/heads record/hash-of (revisions store entry)))
   (authorship [store entry] (summarize (revisions store entry))))
 
 (defprotocol Generation
@@ -76,18 +111,49 @@
 
 (defn- seq-taken!
   "Refuses the revision `rec` as built on a base that is no longer current:
-   its :seq is taken."
+   its :seq is taken, or its bases are not the entry's heads."
   [rec]
   (throw (ex-info "the base is not the current revision"
                   {:reason :kajero/stale-base :entry (:entry rec)})))
 
+(defn- check-heads!
+  "Refuses the revision `rec` unless it builds on exactly the heads of
+   `held`, the entry's revisions as the store holds them now."
+  [rec held]
+  (when-not (= (set (revs/bases-of rec)) (set (keys (revs/heads record/hash-of held))))
+    (seq-taken! rec)))
+
+(defn- layout-refused!
+  "Refuses to put a revision into a store of layout 1, which names
+   revisions by :seq and so can not hold two revisions of one depth."
+  []
+  (throw (ex-info "the notebook names revisions by :seq; run kajero store migrate before syncing into it"
+                  {:reason :kajero/layout-1})))
+
+(def current-layout
+  "The layout a new notebook is created in: revisions named by their
+   content hash."
+  2)
+
 ;; ------------------------------------------------------------------ SQLite
 
-(def ^:private schema
+(def revisions-v1-ddl
+  "The revisions table of a SQLite notebook of layout 1, whose unique key
+   refuses a second revision of one depth."
+  "CREATE TABLE IF NOT EXISTS revisions (
+      hash TEXT PRIMARY KEY, entry TEXT NOT NULL, seq INTEGER NOT NULL,
+      record TEXT NOT NULL, sig BLOB, UNIQUE (entry, seq))")
+
+(def revisions-v2-ddl
+  "The revisions table of layout 2: keyed by hash alone, so two revisions
+   of one depth - a fork - can both be held."
   ["CREATE TABLE IF NOT EXISTS revisions (
       hash TEXT PRIMARY KEY, entry TEXT NOT NULL, seq INTEGER NOT NULL,
-      record TEXT NOT NULL, sig BLOB, UNIQUE (entry, seq))"
-   "CREATE TABLE IF NOT EXISTS observations (
+      record TEXT NOT NULL, sig BLOB)"
+   "CREATE INDEX IF NOT EXISTS revisions_by_entry ON revisions (entry, seq)"])
+
+(def ^:private schema
+  ["CREATE TABLE IF NOT EXISTS observations (
       hash TEXT PRIMARY KEY, entry TEXT NOT NULL, revision TEXT NOT NULL,
       record TEXT NOT NULL, sig BLOB)"
    "CREATE TABLE IF NOT EXISTS links (
@@ -154,10 +220,50 @@
   [rows]
   (mapv (fn [{:keys [record sig]}] (assoc (edn/read-string record) :sig sig)) rows))
 
-(defrecord SqliteStore [^Connection conn]
+(defn sqlite-layout
+  "The layout of the SQLite notebook on `conn`: 2 once its user_version
+   says so, else 1."
+  [^Connection conn]
+  (locking conn
+    (with-open [st (.createStatement conn)
+                ^ResultSet rs (.executeQuery st "PRAGMA user_version")]
+      (if (and (.next rs) (<= 2 (.getLong rs 1))) 2 1))))
+
+(def ^:private busy-timeout-ms
+  "How long a connection waits for another connection's write lock."
+  10000)
+
+(defn transact!
+  "Runs `f` in one write transaction on `conn`, holding its lock, rolled
+   back when it throws. The transaction takes SQLite's write lock when it
+   begins (BEGIN IMMEDIATE): a deferred one that reads first and writes
+   later fails with SQLITE_BUSY, without waiting, when another connection
+   wrote in between, while an immediate one waits out the busy timeout
+   for its turn and then reads what that writer left."
+  [^Connection conn f]
+  (locking conn
+    (with-open [st (.createStatement conn)]
+      (.execute st "BEGIN IMMEDIATE")
+      (try
+        (let [result (f)]
+          (.execute st "COMMIT")
+          result)
+        (catch Exception e
+          (.execute st "ROLLBACK")
+          (throw e))))))
+
+(defn- sqlite-revisions
+  [conn entry]
+  (revs/ordered record/hash-of
+                (read-rows (query conn "SELECT record, sig FROM revisions WHERE entry = ? ORDER BY seq" entry))))
+
+(defn- unique-violation?
+  [e]
+  (and (instance? java.sql.SQLException e) (re-find #"UNIQUE" (str (ex-message e)))))
+
+(defrecord SqliteStore [^Connection conn read-only?]
   Store
-  (revisions [_ entry]
-    (read-rows (query conn "SELECT record, sig FROM revisions WHERE entry = ? ORDER BY seq" entry)))
+  (revisions [_ entry] (sqlite-revisions conn entry))
   (observations [_ entry]
     (read-rows (query conn "SELECT record, sig FROM observations WHERE entry = ?" entry)))
   (links [_ entry]
@@ -167,12 +273,16 @@
   (page-versions [_]
     (read-rows (query conn "SELECT record, sig FROM pages")))
   (append! [_ kind rec sig]
+    (when read-only? (throw (ex-info "the notebook is open read-only" {:reason :kajero/read-only})))
     (let [hash (record/hash-of rec)
           text (kp/edn-str rec)]
       (try
         (case kind
-          :revision (execute! conn "INSERT INTO revisions (hash, entry, seq, record, sig) VALUES (?, ?, ?, ?, ?)"
-                              hash (:entry rec) (:seq rec) text sig)
+          :revision (transact! conn
+                               (fn []
+                                 (check-heads! rec (sqlite-revisions conn (:entry rec)))
+                                 (execute! conn "INSERT INTO revisions (hash, entry, seq, record, sig) VALUES (?, ?, ?, ?, ?)"
+                                           hash (:entry rec) (:seq rec) text sig)))
           :observation (execute! conn "INSERT INTO observations (hash, entry, revision, record, sig) VALUES (?, ?, ?, ?, ?)"
                                  hash (:entry rec) (:revision rec) text sig)
           :link (execute! conn "INSERT INTO links (hash, source, target, record, sig) VALUES (?, ?, ?, ?, ?)"
@@ -180,10 +290,44 @@
           :page (execute! conn "INSERT INTO pages (hash, name, record, sig) VALUES (?, ?, ?, ?)"
                           hash (:name rec) text sig))
         (catch java.sql.SQLException e
-          (if (and (= :revision kind) (re-find #"UNIQUE" (str (ex-message e))))
+          (if (and (= :revision kind) (unique-violation? e))
             (seq-taken! rec)
             (throw e))))
       hash))
+  Replica
+  (layout [_] (sqlite-layout conn))
+  (listing [_]
+    (for [[kind table] tables
+          {:keys [hash record sig]} (locking conn
+                                      (with-open [ps (.prepareStatement conn (str "SELECT hash, record, sig FROM " table " ORDER BY rowid"))
+                                                  ^ResultSet rs (.executeQuery ps)]
+                                        (loop [rows []]
+                                          (if (.next rs)
+                                            (recur (conj rows {:hash (.getString rs 1) :record (.getString rs 2) :sig (.getBytes rs 3)}))
+                                            rows))))]
+      (try {:kind kind :key hash :record (assoc (edn/read-string record) :sig sig)}
+           (catch Exception e {:kind kind :key hash :error (or (ex-message e) (.getName (class e)))}))))
+  (put! [_ kind rec sig]
+    (when read-only? (throw (ex-info "the notebook is open read-only" {:reason :kajero/read-only})))
+    (when (and (= :revision kind) (= 1 (sqlite-layout conn))) (layout-refused!))
+    (let [rec (dissoc rec :sig)
+          hash (record/hash-of rec)
+          text (kp/edn-str rec)
+          table (tables kind)
+          added (case kind
+                  :revision (execute! conn "INSERT OR IGNORE INTO revisions (hash, entry, seq, record, sig) VALUES (?, ?, ?, ?, ?)"
+                                      hash (:entry rec) (:seq rec) text sig)
+                  :observation (execute! conn "INSERT OR IGNORE INTO observations (hash, entry, revision, record, sig) VALUES (?, ?, ?, ?, ?)"
+                                         hash (:entry rec) (:revision rec) text sig)
+                  :link (execute! conn "INSERT OR IGNORE INTO links (hash, source, target, record, sig) VALUES (?, ?, ?, ?, ?)"
+                                  hash (:source rec) (:target rec) text sig)
+                  :page (execute! conn "INSERT OR IGNORE INTO pages (hash, name, record, sig) VALUES (?, ?, ?, ?)"
+                                  hash (:name rec) text sig))]
+      (cond
+        (pos? (long added)) :added
+        (and sig (pos? (long (execute! conn (str "UPDATE " table " SET sig = ? WHERE hash = ? AND sig IS NULL") sig hash))))
+        :signed
+        :else :present)))
   Feed
   (changes [_ cursor]
     (reduce (fn [acc [kind table]]
@@ -194,25 +338,57 @@
             {:cursor {} :records []}
             tables)))
 
+(defn- table-exists?
+  [^Connection conn table]
+  (with-open [ps (bind! (.prepareStatement conn "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?") [table])
+              ^ResultSet rs (.executeQuery ps)]
+    (.next rs)))
+
 (defn sqlite
-  "The SQLite store at `path`, created when missing."
-  [path]
-  (let [conn (DriverManager/getConnection (str "jdbc:sqlite:" path))]
-    (with-open [st (.createStatement conn)]
-      (doseq [ddl schema] (.execute st ddl)))
-    (->SqliteStore conn)))
+  "The SQLite store at `path`, created when missing. A new database is
+   created in layout 2 unless :layout says 1 (for tests of the old
+   layout); an existing one keeps its layout. With :read-only? the file
+   must exist, and nothing is created or written."
+  ([path] (sqlite path nil))
+  ([path {:keys [layout read-only?]}]
+   (when (and read-only? (not (.isFile (io/file path))))
+     (throw (ex-info (str "no notebook at " path) {:reason :kajero/no-notebook :path (str path)})))
+   (let [conn (DriverManager/getConnection (str "jdbc:sqlite:" path))]
+     (with-open [st (.createStatement conn)]
+       (.execute st (str "PRAGMA busy_timeout = " busy-timeout-ms)))
+     (when-not read-only?
+       (let [fresh? (not (table-exists? conn "revisions"))]
+         (with-open [st (.createStatement conn)]
+           (if (and fresh? (not= 1 layout))
+             (do (doseq [ddl revisions-v2-ddl] (.execute st ddl))
+                 (.execute st (str "PRAGMA user_version = " current-layout)))
+             (.execute st revisions-v1-ddl))
+           (doseq [ddl schema] (.execute st ddl)))))
+     (->SqliteStore conn (boolean read-only?)))))
 
 ;; -------------------------------------------------------------- flat files
 ;;
-;;   <dir>/entries/<entry>/revisions/<seq>.edn   one revision, :seq zero-padded
+;;   <dir>/layout.edn                                   {:layout 2}
+;;   <dir>/entries/<entry>/revisions/<hash>.edn         layout 2
+;;   <dir>/entries/<entry>/revisions/<seq>.edn          layout 1, :seq zero-padded
 ;;   <dir>/entries/<entry>/observations/<hash>.edn
 ;;   <dir>/links/<hash>.edn
 ;;   <dir>/pages/<hash>.edn
 ;;
-;; A signature is the file beside its record with .sig appended. A record
-;; file is created only if it does not exist yet, so a revision whose :seq
-;; file exists is refused by the filesystem itself, whichever process wrote
-;; it first.
+;; A signature is the file beside its record with .sig appended. A
+;; notebook without layout.edn that already holds entries is of layout 1;
+;; a new one is created in layout 2. Both names of a revision are read in
+;; either layout, so a notebook part-way through `kajero store migrate`,
+;; or one an older kajero wrote a revision into after the migration,
+;; reads whole.
+;;
+;; A revision lands only while holding the notebook's write lock - a
+;; monitor per directory within the process, and an OS lock on
+;; <dir>/.kajero.lock between processes - and only if it builds on the
+;; entry's heads as the files show them under that lock. In layout 1 the
+;; record file is also created only if no file of its :seq exists, which
+;; keeps a writer that predates the lock from landing a second revision of
+;; one depth.
 ;;
 ;; Both files appear whole and owner-only: briko.fs stages each in a hidden
 ;; temporary file in the same directory, whose name no reader lists, forces
@@ -224,6 +400,69 @@
 ;; come, so the record would never be read again. A file system without
 ;; hard links or atomic renames is refused rather than written in place.
 
+(def layout-file
+  "The file naming a flat-file notebook's layout, beside entries/."
+  "layout.edn")
+
+(def lock-file
+  "The file a flat-file notebook's writers lock between processes. It
+   holds nothing and is no record."
+  ".kajero.lock")
+
+(def ^:private hash-name #"sha256-[0-9a-f]{64}\.edn")
+
+(def ^:private seq-name #"[0-9]{8}\.edn")
+
+(defn content-addressed-name?
+  "Whether `file-name` is a record file named by a content hash."
+  [file-name]
+  (boolean (re-matches hash-name file-name)))
+
+(defn seq-name?
+  "Whether `file-name` is a revision file of layout 1, named by its :seq."
+  [file-name]
+  (boolean (re-matches seq-name file-name)))
+
+(defn seq-file-name
+  "The layout-1 file name of the revision `rec`."
+  [rec]
+  (format "%08d.edn" (:seq rec)))
+
+(defn dir-layout
+  "The layout of the flat-file notebook in `dir`: what layout.edn names,
+   else 1."
+  [^File dir]
+  (let [f (io/file dir layout-file)]
+    (if (.isFile f)
+      (let [{:keys [layout]} (edn/read-string (slurp f))]
+        (if (int? layout)
+          layout
+          (throw (ex-info (str f " names no layout") {:reason :kajero/bad-layout :file (str f)}))))
+      1)))
+
+(defn write-layout!
+  "Marks the flat-file notebook in `dir` as of `layout`, replacing the
+   file in one rename."
+  [ops ^File dir layout]
+  (bfs/atomic-write! (io/file dir layout-file) (.getBytes (str (kp/edn-str {:layout layout}) "\n") "UTF-8")
+                     {:private? true :ops ops}))
+
+(def ^:private dir-monitors (ConcurrentHashMap.))
+
+(defn with-write-lock
+  "Calls `f` holding the write lock of the flat-file notebook in `dir`:
+   its monitor in this process, and an exclusive OS lock on its lock file,
+   which the OS releases when the process ends however it ends."
+  [^File dir f]
+  (let [monitor (.computeIfAbsent ^ConcurrentHashMap dir-monitors (.getCanonicalPath dir)
+                                  (reify Function (apply [_ _] (Object.))))]
+    (locking monitor
+      (with-open [ch (FileChannel/open (.toPath (io/file dir lock-file))
+                                       ^"[Ljava.nio.file.OpenOption;"
+                                       (into-array OpenOption [StandardOpenOption/CREATE StandardOpenOption/WRITE]))
+                  ^FileLock _ (.lock ch)]
+        (f)))))
+
 (defn- create-new!
   "Creates `f` holding `bytes`, whole and rw-------, through the FileOps
    `ops`, creating its directory first. Anything already at `f` is refused
@@ -232,13 +471,20 @@
   (io/make-parents f)
   (bfs/atomic-create! f bytes {:ops ops}))
 
+(defn- created?
+  "Creates `f` like create-new!, answering false when it exists already."
+  [ops ^File f ^bytes bytes]
+  (try (create-new! ops f bytes) true
+       (catch clojure.lang.ExceptionInfo e
+         (if (= ::bfs/exists (:type (ex-data e))) false (throw e)))))
+
 (defn- put-whole!
   "Replaces `f` with `bytes` in one rename, rw-------, through the FileOps
    `ops`."
   [ops ^File f ^bytes bytes]
   (bfs/atomic-write! f bytes {:private? true :ops ops}))
 
-(defn- read-file
+(defn read-file
   "The record in the EDN file `f`, with the bytes of the .sig file beside
    it as :sig, nil when there is none yet."
   [^File f]
@@ -265,7 +511,7 @@
   [^File dir]
   (sort (filter #(str/ends-with? % ".edn") (.list dir))))
 
-(defn- record-files
+(defn record-files
   "[kind path] of every record file below `dir`, the path relative to it."
   [^File dir]
   (concat (for [e (sort (or (.list (io/file dir "entries")) (make-array String 0)))
@@ -312,16 +558,45 @@
         start {:records [] :cursor {:known known :unsigned unsigned}}]
     (reduce read-new (reduce recheck start unsigned) (record-files dir))))
 
-(defn- file-name
-  "The name of the file of a record of `kind`: a revision by its :seq,
-   zero-padded so names sort in order, anything else by its `hash`."
-  [kind rec hash]
-  (if (= :revision kind) (format "%08d.edn" (:seq rec)) (str hash ".edn")))
+(defn- home
+  "The directory below `dir` that holds records of `kind` like `rec`."
+  ^File [^File dir kind rec]
+  (case kind
+    :revision (io/file dir "entries" (:entry rec) "revisions")
+    :observation (io/file dir "entries" (:entry rec) "observations")
+    :link (io/file dir "links")
+    :page (io/file dir "pages")))
 
-(defrecord FileStore [^File dir ops]
+(defn- file-revisions
+  [^File dir entry]
+  (revs/ordered record/hash-of (mapv read-file (edn-files (io/file dir "entries" entry "revisions")))))
+
+(defn- refuse-read-only!
+  [read-only?]
+  (when read-only? (throw (ex-info "the notebook is open read-only" {:reason :kajero/read-only}))))
+
+(defn- append-revision!
+  "Writes the revision `rec` under the notebook's write lock, once it
+   builds on the heads the files show: by its hash in layout 2, by its :seq
+   in layout 1."
+  [^File dir ops rec ^bytes bytes sig hash]
+  (with-write-lock dir
+    (fn []
+      (check-heads! rec (file-revisions dir (:entry rec)))
+      (let [f (io/file (home dir :revision rec)
+                       (if (= 1 (dir-layout dir)) (seq-file-name rec) (str hash ".edn")))]
+        (try
+          (create-new! ops f bytes)
+          (catch clojure.lang.ExceptionInfo e
+            (if (= ::bfs/exists (:type (ex-data e)))
+              (seq-taken! rec)
+              (throw e))))
+        ;; the record file is ours alone, so nobody else writes its signature
+        (when sig (put-whole! ops (io/file (str f ".sig")) sig))))))
+
+(defrecord FileStore [^File dir ops read-only?]
   Store
-  (revisions [_ entry]
-    (mapv read-file (edn-files (io/file dir "entries" entry "revisions"))))
+  (revisions [_ entry] (file-revisions dir entry))
   (observations [_ entry]
     (mapv read-file (edn-files (io/file dir "entries" entry "observations"))))
   (links [_ entry]
@@ -335,37 +610,68 @@
   (page-versions [_]
     (mapv read-file (edn-files (io/file dir "pages"))))
   (append! [_ kind rec sig]
+    (refuse-read-only! read-only?)
     (let [hash (record/hash-of rec)
-          home (case kind
-                 :revision (io/file dir "entries" (:entry rec) "revisions")
-                 :observation (io/file dir "entries" (:entry rec) "observations")
-                 :link (io/file dir "links")
-                 :page (io/file dir "pages"))
-          f (io/file home (file-name kind rec hash))]
-      (try
-        (create-new! ops f (.getBytes ^String (kp/edn-str rec) "UTF-8"))
-        (catch clojure.lang.ExceptionInfo e
-          (if (and (= :revision kind) (= ::bfs/exists (:type (ex-data e))))
-            (seq-taken! rec)
-            (throw e))))
-      ;; the record file is ours alone, so nobody else writes its signature
-      (when sig (put-whole! ops (io/file (str f ".sig")) sig))
+          bytes (.getBytes ^String (kp/edn-str rec) "UTF-8")]
+      (if (= :revision kind)
+        (append-revision! dir ops rec bytes sig hash)
+        (let [f (io/file (home dir kind rec) (str hash ".edn"))]
+          (create-new! ops f bytes)
+          ;; the record file is ours alone, so nobody else writes its signature
+          (when sig (put-whole! ops (io/file (str f ".sig")) sig))))
       hash))
+  Replica
+  (layout [_] (dir-layout dir))
+  (listing [_]
+    (for [[kind rel] (record-files dir)
+          :let [f (io/file dir rel)]
+          :when (.isFile f)]
+      (try {:kind kind :key rel :record (read-file f)}
+           (catch Exception e {:kind kind :key rel :error (or (ex-message e) (.getName (class e)))}))))
+  (put! [_ kind rec sig]
+    (refuse-read-only! read-only?)
+    (when (and (= :revision kind) (= 1 (dir-layout dir))) (layout-refused!))
+    (let [rec (dissoc rec :sig)
+          f (io/file (home dir kind rec) (str (record/hash-of rec) ".edn"))
+          sig-file (io/file (str f ".sig"))]
+      (cond
+        (created? ops f (.getBytes ^String (kp/edn-str rec) "UTF-8"))
+        (do (when sig (created? ops sig-file sig)) :added)
+
+        (and sig (not (.isFile sig-file)) (created? ops sig-file sig)) :signed
+
+        :else :present)))
   Feed
   (changes [_ cursor]
     (file-changes dir cursor (System/currentTimeMillis))))
 
 (defn files
-  "The flat-file store in directory `dir`, created when missing. Option
-   :ops, the briko.fs/FileOps that write its files: briko.fs/real-ops; a
-   test passes a briko.fs.fake to make a step fail."
+  "The flat-file store in directory `dir`, created when missing. A new
+   notebook - no layout.edn and no entries/ yet - is created in layout 2
+   unless :layout says 1 (for tests of the old layout); an existing one
+   keeps its layout. Option :ops, the briko.fs/FileOps that write its
+   files: briko.fs/real-ops; a test passes a briko.fs.fake to make a step
+   fail. With :read-only? the directory must exist, and nothing is created
+   or written."
   ([dir] (files dir nil))
-  ([dir {:keys [ops]}]
-   (let [d (io/file dir)]
-     (.mkdirs d)
-     (->FileStore d (or ops bfs/real-ops)))))
+  ([dir {:keys [ops layout read-only?]}]
+   (let [d (io/file dir)
+         ops (or ops bfs/real-ops)]
+     (if read-only?
+       (when-not (.isDirectory d)
+         (throw (ex-info (str "no notebook at " dir) {:reason :kajero/no-notebook :path (str dir)})))
+       (let [fresh? (and (not (.exists (io/file d layout-file))) (not (.exists (io/file d "entries"))))]
+         (.mkdirs d)
+         (when fresh?
+           (if (= 1 layout)
+             ;; entries/ alone marks a notebook of layout 1
+             (.mkdirs (io/file d "entries"))
+             (write-layout! ops d current-layout)))))
+     (->FileStore d ops (boolean read-only?)))))
 
 (defn open
-  "{:path \"notes.db\"} opens SQLite, {:dir \"notes/\"} a flat-file store."
-  [{:keys [path dir]}]
-  (if dir (files dir) (sqlite path)))
+  "{:path \"notes.db\"} opens SQLite, {:dir \"notes/\"} a flat-file store;
+   :layout and :read-only? as `files` and `sqlite` take them."
+  [{:keys [path dir] :as opts}]
+  (let [o (select-keys opts [:layout :read-only?])]
+    (if dir (files dir o) (sqlite path o))))

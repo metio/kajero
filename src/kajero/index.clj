@@ -7,12 +7,14 @@
    Records are written once and never change, so a record read once stays
    right. The index holds, per entry, its current revision, the actors and
    evidence of all its revisions, and its observations; every link, by
-   source and by target; and every page version. Earlier revisions are not
-   held: the history of one entry is read from the store when asked for.
+   source and by target; and every page version. Of earlier revisions only
+   their hashes and the bases they name are held, which is what the heads
+   of an entry are derived from (kajero.revisions); the history of one
+   entry is read from the store when asked for.
 
    Writes go through to the store, which alone decides whether they land:
-   a revision whose :seq is taken is refused there, by its atomic create or
-   its unique key, whatever the index believed. A write that landed is added
+   a revision that does not build on the entry's heads is refused there,
+   under its lock, whatever the index believed. A write that landed is added
    to the index at once, so a writer always reads its own writes.
 
    Records other processes append - the command line, a git pull, a sync -
@@ -43,6 +45,7 @@
   (:require [kajero.derived :as derived]
             [kajero.log :as log]
             [kajero.merkle :as merkle]
+            [kajero.revisions :as revs]
             [kajero.store :as store])
   (:import (java.util.concurrent.locks ReentrantLock)))
 
@@ -57,7 +60,8 @@
    :generation 0})
 
 (def ^:private empty-entry
-  {:head nil :authorship {:actors #{} :evidence []} :evidence-by-seq (sorted-map)
+  {:head nil :heads {} :known #{} :named #{}
+   :authorship {:actors #{} :evidence []} :evidence-by-seq (sorted-map)
    :observations [] :observation-hashes #{}})
 
 (defn- signed-copy?
@@ -65,29 +69,39 @@
   [held rec]
   (and (nil? (:sig held)) (some? (:sig rec))))
 
-(defn- newer-head?
-  [head rec]
-  (or (nil? head)
-      (> (long (:seq rec)) (long (:seq head)))
-      (and (= (:seq rec) (:seq head)) (signed-copy? head rec))))
-
 (defn- replace-signed
   "`records` with the one whose hash is `h` replaced by `rec` when `rec`
    carries the signature it lacked."
   [records h rec]
   (mapv #(if (and (signed-copy? % rec) (= h (derived/hash-of %))) rec %) records))
 
+(defn- add-heads
+  "The entry state `e` with the revision `rec`, whose hash is `h`, among
+   its heads unless a revision it holds names it, and with every revision
+   `rec` names taken out of them. The result does not depend on the order
+   revisions arrive in, and adding one twice changes nothing but a
+   signature it lacked."
+  [e h rec]
+  (if (contains? (:known e) h)
+    (if (and (contains? (:heads e) h) (signed-copy? (get-in e [:heads h]) rec)) (assoc-in e [:heads h] rec) e)
+    (let [bases (revs/bases-of rec)
+          named (into (:named e) bases)
+          hs (cond-> (apply dissoc (:heads e) bases)
+               (not (contains? named h)) (assoc h rec))]
+      (assoc e :known (conj (:known e) h) :named named :heads hs))))
+
 (defn- add-revision
   [state rec]
-  (update-in state [:entries (:entry rec)]
-             (fn [e]
-               (let [e (or e empty-entry)
-                     by-seq (assoc (:evidence-by-seq e) (:seq rec) (:evidence rec))]
-                 (-> e
-                     (cond-> (newer-head? (:head e) rec) (assoc :head rec))
-                     (update-in [:authorship :actors] conj (:actor rec))
-                     (assoc :evidence-by-seq by-seq)
-                     (assoc-in [:authorship :evidence] (store/ordered-evidence (vals by-seq))))))))
+  (let [h (derived/hash-of rec)]
+    (update-in state [:entries (:entry rec)]
+               (fn [e]
+                 (let [e (add-heads (or e empty-entry) h rec)
+                       by-seq (assoc (:evidence-by-seq e) [(long (or (:seq rec) 0)) h] (:evidence rec))]
+                   (-> e
+                       (assoc :head (revs/current (:heads e)))
+                       (update-in [:authorship :actors] conj (:actor rec))
+                       (assoc :evidence-by-seq by-seq)
+                       (assoc-in [:authorship :evidence] (store/ordered-evidence (vals by-seq)))))))))
 
 (defn- add-observation
   [state rec]
@@ -265,6 +279,10 @@
         (when (store/head inner entry)
           (refresh! this)
           (get-in @state [:entries entry :head]))))
+  (heads [this entry]
+    (if (store/head this entry)
+      (get-in @state [:entries entry :heads])
+      {}))
   (authorship [this entry]
     (get-in (held this) [:entries entry :authorship] {:actors #{} :evidence #{}})))
 

@@ -25,7 +25,10 @@
                      checkpoints and never signs one
      KAJERO_MCP_TOKENS
                      the token store `token issue|list|revoke` change (see
-                     kajero.tokens); they open no notebook"
+                     kajero.tokens); they open no notebook
+
+   `store migrate` and `sync` open the notebooks they name as stores, with
+   no index, checkpoint or usage counting, and never create one."
   (:require [briko.cli :as cli]
             [briko.fs :as bfs]
             [briko.json :as bj]
@@ -34,10 +37,15 @@
             [kajero.checkpoint :as checkpoint]
             [kajero.core :as k]
             [kajero.data :as data]
+            [kajero.index :as index]
+            [kajero.layout :as layout]
             [kajero.print :as kp]
             [kajero.provenance :as provenance]
+            [kajero.replica :as replica]
             [kajero.skills :as skills]
-            [kajero.tokens :as tokens])
+            [kajero.store :as store]
+            [kajero.tokens :as tokens]
+            [kajero.verify :as verify])
   (:gen-class))
 
 (def ^:private option-specs
@@ -49,6 +57,7 @@
    :label {:name :label :ref "K=V" :repeat? true}
    :evidence {:name :evidence :ref "E" :repeat? true}
    :base {:name :base :ref "REV"}
+   :bases {:name :bases :ref "REV" :repeat? true}
    :title {:name :title :ref "T"}
    :revision {:name :revision :ref "REV"}
    :selector {:name :selector :ref "S"}
@@ -61,7 +70,10 @@
    :key {:name :key :ref "FILE"}
    :note {:name :note :ref "TEXT"}
    :token-file {:name :token-file :ref "FILE"}
-   :verify {:name :verify :coerce :boolean}})
+   :verify {:name :verify :coerce :boolean}
+   :apply {:name :apply :coerce :boolean}
+   :dry-run {:name :dry-run :coerce :boolean}
+   :allow-unsigned {:name :allow-unsigned :coerce :boolean}})
 
 (def ^:private commands
   "The commands of the command line, in the order the usage lists them.
@@ -76,8 +88,9 @@
    {:path ["labels"] :max-args 0 :options [] :desc "labels in use, with counts"}
    {:path ["write"] :args "TITLE" :max-args 1 :options [:body :data :label :evidence]
     :desc "a new entry; it needs at least one --label"}
-   {:path ["revise"] :args "ID" :max-args 1 :options [:base :title :body :data :label :evidence]
-    :desc "a new revision of an entry; --base names its current revision"}
+   {:path ["revise"] :args "ID" :max-args 1 :options [:base :bases :title :body :data :label :evidence]
+    :desc (str "a new revision of an entry; --base names its current revision, and for a forked entry"
+               " --bases names every head, once each")}
    {:path ["observe"] :args "ID held|failed|missed" :max-args 2 :options [:revision :selector :evidence]
     :desc "held or failed needs --evidence; missed needs --selector, the search that did not find the entry"}
    {:path ["observe-many"] :args "[FILE]" :max-args 1 :options []
@@ -95,6 +108,17 @@
                " revision exists and is current, its signature and standing; exits 1 unless every one is intact")}
    {:path ["checkpoint"] :max-args 0 :options []
     :desc "the latest signed checkpoint: its root, age, the records it covers and those now missing"}
+   {:path ["store" "migrate"] :max-args 0 :options [:apply]
+    :desc (str "move the notebook to content-addressed revisions (layout 2); without --apply only report what"
+               " would change. Stop every kajero process on the notebook and back it up first")}
+   {:path ["store" "verify"] :max-args 0 :options []
+    :desc (str "the notebook's layout, record and signature counts, records whose name or signature does not fit,"
+               " forked entries and the latest checkpoint's coverage; exits 1 on any problem")}
+   {:path ["sync"] :args "FROM TO" :max-args 2 :options [:dry-run :allow-unsigned]
+    :desc (str "copy every record and signature of notebook FROM that notebook TO lacks, after checking each"
+               " name and signature against KAJERO_ACTORS (--allow-unsigned also copies unsigned ones); a"
+               " directory is a flat-file notebook, a file a SQLite one; exits 1 and writes nothing when a"
+               " record fails")}
    {:path ["skill" "manifest"] :max-args 0 :options []
     :desc "the skill entries the MCP server serves, signed as KAJERO_ACTOR with KAJERO_KEY when both are set"}
    {:path ["skill" "verify"] :args "[FILE]" :max-args 1 :options [:root]
@@ -297,6 +321,66 @@
   [getenv args]
   (run-token getenv (parse (cons "token" args))))
 
+(defn- notebook-path
+  "{:dir d} or {:path p} for the notebook at `p`: an existing directory is
+   a flat-file notebook, an existing file a SQLite one, and a missing path
+   a new flat-file notebook unless it ends in .db. `must-exist?` refuses
+   a missing one."
+  [p must-exist?]
+  (let [f (io/file p)]
+    (cond
+      (.isDirectory f) {:dir p}
+      (.isFile f) {:path p}
+      must-exist? (throw (ex-info (str "no notebook at " p) {:reason :kajero/no-notebook}))
+      (str/ends-with? p ".db") {:path p}
+      :else {:dir p})))
+
+(defn- env-notebook
+  "The notebook KAJERO_DIR or KAJERO_DB names, which must exist."
+  [getenv]
+  (notebook-path (or (getenv "KAJERO_DIR") (getenv "KAJERO_DB") "notes.db") true))
+
+(defn- exit-unless
+  "`result` with :kajero/exit 1 in its metadata unless `ok?`."
+  [result ok?]
+  (vary-meta result assoc :kajero/exit (if ok? 0 1)))
+
+(defn- store-check
+  "What `kajero store verify` reports on nb: the layout check of its
+   store, and the coverage of its latest checkpoint."
+  [nb]
+  (let [s (index/inner (:store nb))
+        checked (layout/check s (verify/verifier (:actors nb)))
+        ck (k/checkpoint-status nb)
+        report (assoc checked :checkpoint (select-keys ck [:enabled? :records :covered :missing :root :latest :warnings]))]
+    (exit-unless report (and (zero? (long (:problems checked)))
+                             (zero? (long (get-in checked [:signatures :bad-signature] 0)))
+                             (zero? (long (or (:missing ck) 0)))))))
+
+(defn- run-store
+  "The result of `kajero store migrate`, on the notebook the environment
+   names, opened as a bare store."
+  [getenv [_ _ flags]]
+  (let [s (store/open (assoc (env-notebook getenv) :read-only? (not (:apply flags))))]
+    (try (layout/migrate! s {:dry-run? (not (:apply flags))})
+         (finally (when-let [c (:conn s)] (.close ^java.sql.Connection c))))))
+
+(defn- run-sync
+  "The result of `kajero sync FROM TO`."
+  [getenv [_ [from to] flags]]
+  (when-not (and from to)
+    (throw (ex-info "kajero sync needs FROM and TO" {:reason :kajero/usage})))
+  (let [actors (or (getenv "KAJERO_ACTORS")
+                   (throw (ex-info "KAJERO_ACTORS must name the actors file signatures are checked against"
+                                   {:reason :kajero/no-actors})))
+        src (store/open (assoc (notebook-path from true) :read-only? true))
+        dst (store/open (assoc (notebook-path to false) :read-only? (boolean (:dry-run flags))))]
+    (try
+      (replica/sync! src dst (verify/verifier actors)
+                     {:dry-run? (boolean (:dry-run flags)) :allow-unsigned? (boolean (:allow-unsigned flags))})
+      (finally
+        (doseq [s [src dst]] (when-let [c (:conn s)] (.close ^java.sql.Connection c)))))))
+
 (defn- run-notebook
   "The result of the parsed notebook command on nb."
   [nb [command pos flags]]
@@ -308,7 +392,8 @@
     "write" (k/write! nb (merge (writer) {:title (first pos) :body (one flags :body)
                                           :labels (labels-of flags) :evidence (get flags :evidence)}
                                 (data-of flags)))
-    "revise" (k/revise! nb (first pos) (merge (writer) {:base (one flags :base) :title (one flags :title)
+    "revise" (k/revise! nb (first pos) (merge (writer) {:base (one flags :base) :bases (get flags :bases)
+                                                        :title (one flags :title)
                                                         :body (one flags :body) :labels (labels-of flags)
                                                         :evidence (get flags :evidence)}
                                               (data-of flags)))
@@ -326,6 +411,7 @@
     "migrate" (k/migrate! nb (first pos) (assoc (writer) :dry-run? (= "dry-run" (second pos))))
     "usage" (usage-report nb (get flags :since) (get flags :min))
     "checkpoint" (k/checkpoint-status nb)
+    "store" (store-check nb)
     "verify-citations" (let [result (k/verify-citations nb (into [] (mapcat provenance/split-list) pos))]
                          (with-meta result {:kajero/exit (if (:intact? result) 0 1)}))))
 
@@ -335,6 +421,38 @@
    parses before it opens a notebook and calls `run-notebook`."
   [nb args]
   (run-notebook nb (parse args)))
+
+(defn- run-env-notebook
+  "Runs the parsed notebook command on the notebook the environment names,
+   prints its result and returns it."
+  [parsed]
+  (let [store {:dir (env "KAJERO_DIR") :path (or (env "KAJERO_DB") "notes.db")}
+        _ (when (= ["store" "verify"] (:path (first parsed))) (env-notebook env))
+        nb (k/notebook (assoc store
+                              :signing (keyword (or (env "KAJERO_SIGNING") "optional"))
+                              :actors (env "KAJERO_ACTORS")
+                              :tik-root (env "KAJERO_TIK_ROOT")
+                              :evidence-config (env "KAJERO_EVIDENCE")
+                              ;; a one-shot command has no later read to show a
+                              ;; verdict in, so only --verify waits for one
+                              :tik-verify (if (get (nth parsed 2) :verify) :sync :background)
+                              ;; reading checkpoints needs no signing key
+                              :checkpoint (some-> (checkpoint/settings env store) (dissoc :key))))]
+    (try (let [r (run-notebook nb parsed)]
+           (print (kp/pretty r))
+           (flush)
+           r)
+         (finally (k/close! nb)))))
+
+(defn- run-bare
+  "Runs `kajero store migrate` or `kajero sync`, which open bare stores,
+   never a notebook with an index or checkpoints; prints and returns the
+   result."
+  [parsed]
+  (let [result (if (= ["sync"] (:path (first parsed))) (run-sync env parsed) (run-store env parsed))]
+    (print (kp/pretty result))
+    (flush)
+    result))
 
 (defn -main
   "kajero <command>: one command on the notebook, or a skill command, printed as EDN."
@@ -357,28 +475,18 @@
         (do (print (kp/pretty (run-token env parsed)))
             (flush)
             (shutdown-agents))
-        (let [store {:dir (env "KAJERO_DIR") :path (or (env "KAJERO_DB") "notes.db")}
-              nb (k/notebook (assoc store
-                                    :signing (keyword (or (env "KAJERO_SIGNING") "optional"))
-                                    :actors (env "KAJERO_ACTORS")
-                                    :tik-root (env "KAJERO_TIK_ROOT")
-                                    :evidence-config (env "KAJERO_EVIDENCE")
-                                    ;; a one-shot command has no later read to show a
-                                    ;; verdict in, so only --verify waits for one
-                                    :tik-verify (if (get (nth parsed 2) :verify) :sync :background)
-                                    ;; reading checkpoints needs no signing key
-                                    :checkpoint (some-> (checkpoint/settings env store) (dissoc :key))))
-              result (try (let [r (run-notebook nb parsed)]
-                            (print (kp/pretty r))
-                            (flush)
-                            r)
-                          (finally (k/close! nb)))]
+        (let [result (if (#{["sync"] ["store" "migrate"]} (:path (first parsed)))
+                       (run-bare parsed)
+                       (run-env-notebook parsed))]
           (shutdown-agents)
-          ;; verify-citations exits 1 unless every citation is intact
+          ;; verify-citations, store verify and sync exit 1 when what they
+          ;; check does not hold
           (when (= 1 (:kajero/exit (meta result)))
             (System/exit 1)))))
     (catch clojure.lang.ExceptionInfo e
       (binding [*out* *err*]
         (println (ex-message e))
-        (when-let [current (:current (ex-data e))] (println "current revision:" current)))
+        (when-let [current (:current (ex-data e))] (println "current revision:" current))
+        (when-let [hs (:heads (ex-data e))] (println "heads:" (str/join " " hs)))
+        (when-let [ps (:problems (ex-data e))] (print (kp/pretty ps)) (flush)))
       (System/exit 1))))

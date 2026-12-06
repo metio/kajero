@@ -126,6 +126,7 @@ Selector terms, all of which must hold, each optionally prefixed `not`:
 `see-also`), `schema-revision=<hash>`, `outdated-schema`, `disputed`, `stale`,
 `unsigned` (no signature), `bad-signature` (a signature that does not
 verify against the actors file), `unverified` (either), `superseded`,
+`forked` (several heads, see Revising),
 `retired`, `missed` (entries a search missed), `missing-records` (a record
 of the entry that the latest signed checkpoint held is gone from the
 store), `coverage` (the records of questions asked), `never-returned` and
@@ -396,6 +397,15 @@ refused with the current revision: read the entry again, fold your change
 into what is there now, and retry with the new base. Never overwrite another
 writer's revision from an older copy.
 
+An entry is **forked** when copies of the notebook were revised apart and
+then synced: two or more revisions build on the same base, and `kajero_get`
+shows `forked?` true, its `heads` and `standing.forked?`. A write to it is
+refused as `forked` with the heads listed. Read every head with
+`kajero_history`, write the content that reconciles them, and pass `bases`
+naming every head (any head as `base`); that revision becomes the single
+head again. Never pick one head and drop the other: each was signed by
+somebody who meant it.
+
 ## Observing
 
 Record an observation only from a fresh check - a command you ran, a page
@@ -509,7 +519,8 @@ several entries; cite the full id) or `malformed`; for a known revision
 its `signature`, its `standing` derived now from the observations of that
 revision, who wrote it and when, `retired?` and the entries that supersede
 it. `intact?` is true when every citation is current, verified,
-undisputed, not retired and not superseded. It returns no title, body,
+undisputed, not retired, not superseded and not forked (a head of a
+forked entry reads `current` with `forked?` and `heads`). It returns no title, body,
 labels or data: read a `superseded` entry again with `kajero_get` before
 you repeat what it says. At most 100 citations per call. Without MCP, `GET
 /citations.edn?cite=<c1>,<c2>` and `kajero verify-citations <c>...` give

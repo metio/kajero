@@ -19,6 +19,12 @@ kajero's own append-only store, so writing needs no checkout, branch or merge.
 - Every change writes a new **revision** on top of the current one. A write
   that names an older revision as its base is refused, so two writers can not
   overwrite each other unseen.
+- An entry whose copies were revised apart - two revisions on the same base,
+  brought together by [`kajero sync`](#replication) - is **forked**: it has
+  several heads, its standing carries `forked? true`, the selector `forked`
+  finds it, and a write to it is refused with the heads listed until a
+  revision names every head as its bases. Nothing picks a winner by time or
+  by actor, since each head was signed by somebody who meant it.
 - An **observation** records that an actor checked a revision and found it
   `held` or `failed`, with the evidence of that check. A `failed` observation
   needs evidence and disputes the revision until a new revision answers it.
@@ -845,14 +851,25 @@ that. An entry without checked items has no `evidence-checks` key.
 ## Storage
 
 A notebook lives in one SQLite database (`KAJERO_DB`, default `notes.db`),
-or, for local testing, in a directory of flat files (`KAJERO_DIR`):
+or, for local testing, in a directory of flat files (`KAJERO_DIR`). Every
+record is named by the sha256 of its canonical bytes (ADR 0002):
 
 ```
-notes/entries/<entry>/revisions/00000001.edn
+notes/layout.edn                                 {:layout 2}
+notes/entries/<entry>/revisions/<hash>.edn
 notes/entries/<entry>/observations/<hash>.edn
 notes/links/<hash>.edn
 notes/pages/<hash>.edn
 ```
+
+A notebook written before revisions were content-addressed is of layout 1:
+it names revisions `revisions/00000001.edn` by their number, has no
+`layout.edn`, and its SQLite database keeps a unique key on (entry,
+number). kajero reads both layouts, and both names of a revision at once,
+and keeps writing a layout-1 notebook the way it always did until
+`kajero store migrate --apply` moves it to layout 2 (see
+[Upgrading](#upgrading)). Nothing migrates a notebook on its own. A new
+notebook is created in layout 2.
 
 Each file holds one record as EDN, with its signature beside it in a `.sig`
 file, so a flat-file notebook can be read, diffed and grepped without kajero.
@@ -861,9 +878,12 @@ each file owner-only (`rw-------`), whole and forced to disk: a record is
 staged beside its name and hard-linked into place, a signature renamed into
 place, so a flat-file notebook needs a file system with hard links and
 atomic renames, and one without them is refused rather than written in
-place. Two writers
-landing a revision with the same number are told apart by the store itself,
-and the second is refused.
+place. A revision lands only while its writer holds the notebook's write
+lock - a lock on `.kajero.lock` in a flat-file notebook, a transaction in
+SQLite - and only when it builds on the entry's heads as the store holds
+them then, so of two writers revising the same revision of one store the
+second is refused. In layout 1 the store also refuses a second revision
+with the same number.
 
 A running notebook holds an in-memory index in front of its store: the
 current revision of every entry, the actors and evidence of all its
@@ -871,11 +891,44 @@ revisions, its observations, every link by source and target, and every
 page. Searches, the label counts and the entry pages read the index; the
 history of an entry is read from the store. A write goes to the store
 first and joins the index once it landed, so the store alone decides
-whether a revision with a taken number is refused. Records another process
+whether a revision built on a superseded head is refused. Records another process
 writes - the command line, a `git pull` of a flat-file notebook, a second
 server - appear within a second, when a read finds the index older than
 that and re-lists the store. A record file read before the `.sig` beside it
 was written is read again once the signature appears.
+
+## Replication
+
+`kajero sync FROM TO` copies every record and signature notebook `FROM`
+holds that notebook `TO` lacks. Records are immutable and named by their
+hash, so a sync is idempotent, the order of syncs does not matter, and
+syncing both ways leaves both copies holding the same records. Revisions
+written apart on the same base both arrive, and the entry is
+[forked](#entries-revisions-and-observations) in both copies until a writer
+joins the heads. An existing directory is a flat-file notebook and an
+existing file a SQLite one, so a notebook moves between the two backends by
+syncing into an empty one.
+
+```sh
+export KAJERO_ACTORS=~/.config/kajero/allowed_signers
+kajero sync ~/notes /mnt/backup/notes --dry-run
+kajero sync ~/notes /mnt/backup/notes
+kajero sync /mnt/backup/notes ~/notes
+```
+
+A sync checks every record of `FROM` before it writes anything: its file
+name must be its hash (or, for a layout-1 revision, its number) below the
+directory of its entry, a SQLite row's hash column must be its hash, and its
+signature must verify against `KAJERO_ACTORS`. An unsigned record is refused
+too unless `--allow-unsigned` is given. One record that fails refuses the
+whole sync, writes nothing and exits 1 with the problems listed, so a
+tampered copy can not leak part of itself into another. `TO` must be of
+layout 2; a layout-1 `FROM` syncs into it as usual. The report names how
+many records of each kind were added, how many signatures were added to
+records `TO` held unsigned, and the entries that are forked afterwards.
+
+A flat-file notebook in git also replicates with `git pull` and `git push`,
+since two copies never write the same file with different bytes.
 
 ## Signed checkpoints
 
@@ -952,6 +1005,7 @@ label:system=calico label:kind not disputed ~apiservices
 | `schema-revision=<hash>` | whose data was checked against that schema revision |
 | `outdated-schema` | whose data was checked against an older schema revision |
 | `disputed`, `stale`, `superseded` | in that derived state |
+| `forked` | with several heads: revisions on one base that copies wrote apart |
 | `unsigned` | whose current revision carries no signature |
 | `bad-signature` | whose current revision carries a signature that does not verify against the actors file |
 | `unverified` | whose current revision is unsigned or carries a bad signature |
@@ -1106,7 +1160,8 @@ derived when asked from the observations of that revision, its `:actor` and
 `:at`, `:retired?` and `:superseded-by-entries`, the entries linked as
 superseding it. The answer names `:checked-at`, `:counts` per status, and
 `:intact?`, which holds when every citation is current, verified,
-undisputed, not retired and not superseded by another entry; the command
+undisputed, not retired, not superseded by another entry and not forked
+(a head of a forked entry reads `current` with `:forked?` and `:heads`); the command
 exits 1 otherwise. A check returns no title, body, labels, data or evidence,
 of the cited entries or of any other, and counts nothing in the retrieval
 records. It takes at most 100 citations; a longer or empty list is refused
@@ -1124,11 +1179,21 @@ bb kajero observe <id> held --evidence "kubectl get apiservices"
 bb kajero observe <id> missed --selector 'etherpad lernraum'
 echo '[{:entry "e8da4903" :outcome "held" :evidence ["book dns"]}]' | bb kajero observe-many -
 bb kajero revise <id> --base <revision> --body -
+bb kajero revise <id> --bases <head> --bases <head> --body -   # join a fork
 bb kajero labels
 bb kajero usage
 bb kajero checkpoint
 bb kajero verify-citations 0d3606b0@sha256-<64 hex digits> <entry>@<revision>
+bb kajero store verify
+bb kajero store migrate            # what --apply would change
+bb kajero sync <from> <to>
 ```
+
+`store verify` reports the notebook's layout, its records by kind, their
+signature verdicts against `KAJERO_ACTORS`, every record whose name does not
+fit its content or whose signature does not verify, the forked entries, and
+how much of the store the latest checkpoint covers; it exits 1 on any
+problem, a bad signature or a missing record.
 
 `observe-many` records one observation per item and judges each on its own:
 the result lists the observation and new standing of each recorded item and
@@ -1281,6 +1346,34 @@ it puts every page and EDN read behind a login and needs `KAJERO_ACTOR`,
 scripts that read `.edn` paths then need MCP instead. `KAJERO_BIND` with an
 address that is not loopback fails the start unless a login and TLS or
 `KAJERO_TRUSTED_PROXIES` are configured.
+
+Revisions are stored under their content hash (layout 2). Existing
+notebooks keep working unchanged in layout 1, and every kajero of this
+release reads both. Moving a notebook to layout 2 is a separate step that
+only renames files (flat files) or rebuilds the revisions table without its
+unique key (SQLite): every signature verifies afterwards, and the latest
+checkpoint covers every record with the same Merkle root. Only a notebook of
+layout 2 can receive `kajero sync` or hold a fork.
+
+1. Upgrade every kajero that reads or writes the notebook - the server, the
+   command line, stdio MCP - and stop them all. A kajero older than this
+   release orders hash-named revision files by name and can write a second
+   revision of the same number into a layout-2 notebook.
+2. Back the notebook up: `cp -a notes notes.bak` (and its `.checkpoints`
+   directory), or copy the database file.
+3. `kajero store verify` (exits 1 on any problem; fix those first) and
+   `kajero store migrate` (a dry run: how many revision files it renames).
+4. `kajero store migrate --apply`. It refuses, writing nothing, when a record
+   file's name does not fit it, and compares every record hash and
+   signature before and after. Interrupted, the notebook still reads whole;
+   run it again to finish. Running it on a migrated notebook changes
+   nothing.
+5. `kajero store verify` again: `:layout 2`, no problems, and the checkpoint
+   `:covered` equal to `:records` with `:missing 0`. Start the server.
+
+`kajero` with `KAJERO_DIR` or `KAJERO_DB` names the notebook as for any
+other command; `KAJERO_ACTORS` and the checkpoint settings are needed by
+`store verify` only.
 
 `kajero serve` rate limits `/mcp` per actor and the pages as a whole by
 default (see [Rate limits](#rate-limits)). A client over a budget gets 429 or

@@ -1,0 +1,155 @@
+;; SPDX-FileCopyrightText: The kajero Authors
+;; SPDX-License-Identifier: AGPL-3.0-or-later
+(ns kajero.replica
+  "Copies of one notebook merge by taking the union of their records (ADR
+   0002). Every record is immutable and named by its content hash, so
+   copying the records a copy lacks is idempotent, the order of syncs does
+   not matter, and two syncs in opposite directions leave both copies
+   holding the same records. Two revisions written on the same base while
+   the copies were apart both arrive; the entry is then forked, which
+   kajero.revisions derives and nobody resolves but a writer.
+
+   A record is copied only after it passed the checks a notebook vouches
+   for: its name fits its content (the file name is its hash, or for a
+   revision of layout 1 its :seq, below the directory of its entry; the
+   hash column of a SQLite row is its hash), and its signature verifies
+   against the receiving side's actors file. One record that fails refuses
+   the whole sync before anything is written, so a tampered copy can not
+   leak part of itself into another."
+  (:require [clojure.string :as str]
+            [kajero.record :as record]
+            [kajero.revisions :as revs]
+            [kajero.store :as store]
+            [kajero.verify :as verify]))
+
+(def kinds
+  "The kinds of records in the order a sync writes them: a revision before
+   the observations of it, links and pages last."
+  [:revision :observation :link :page])
+
+(def problems-shown
+  "The most problems a report lists one by one."
+  100)
+
+(defn- flat-name-problem
+  "Why the flat-file path `key` does not fit the record `rec` of `kind`
+   whose hash is `h`, or nil."
+  [kind key rec h]
+  (let [parts (str/split key #"/")
+        n (peek parts)]
+    (cond
+      (and (#{:revision :observation} kind) (not= (nth parts 1 nil) (:entry rec)))
+      "the record names another entry than the directory it lies in"
+
+      (store/content-addressed-name? n)
+      (when (not= n (str h ".edn")) "the file name is not the record's hash")
+
+      (and (= :revision kind) (store/seq-name? n))
+      (when (not= n (store/seq-file-name rec)) "the file name is not the revision's :seq")
+
+      :else "the file name is neither a content hash nor a revision's :seq")))
+
+(defn name-problem
+  "Why the name a store keeps the record of `item` - see
+   kajero.store/listing - under does not fit it, or nil. `h` is the
+   record's hash."
+  [{:keys [kind key record]} h]
+  (if (str/includes? (str key) "/")
+    (flat-name-problem kind key record h)
+    (when (not= key h) "the stored hash is not the record's hash")))
+
+(defn examine
+  "Every record of `store` as {:kind :key :hash :record :verdict} with
+   :problem when it must not be vouched for: unreadable, a name that does
+   not fit, a signature that does not verify against the actors file of
+   `verifier`, or - unless :allow-unsigned? - no signature at all."
+  [s verifier {:keys [allow-unsigned?]}]
+  (let [reg (verify/registry verifier)]
+    (vec (for [{:keys [kind key record error] :as item} (store/listing s)]
+           (if error
+             {:kind kind :key key :problem (str "the record can not be read: " error)}
+             (let [h (record/hash-of record)
+                   v (:signature (verify/verdict verifier reg record h))
+                   p (or (name-problem item h)
+                         (case v
+                           :bad-signature "the signature does not verify against the actors file"
+                           :unsigned (when-not allow-unsigned? "the record carries no signature")
+                           nil))]
+               (cond-> {:kind kind :key key :hash h :record record :verdict v}
+                 p (assoc :problem p))))))))
+
+(defn problem-report
+  "The problems of `examined` as a report lists them."
+  [examined]
+  (let [ps (filterv :problem examined)]
+    {:problems (count ps)
+     :problem-records (mapv #(select-keys % [:kind :key :hash :problem]) (take problems-shown ps))}))
+
+(defn fingerprint
+  "The set of [kind hash signature-digest] of every readable record of
+   `s`: what a checkpoint leaf commits to besides the verdict. Two stores
+   with the same fingerprint hold the same records with the same
+   signatures."
+  [s]
+  (into (sorted-set)
+        (keep (fn [{:keys [kind record]}]
+                (when record
+                  [kind (record/hash-of record) (some-> ^bytes (:sig record) record/sha256)])))
+        (store/listing s)))
+
+(defn- wanted
+  "The records of `examined` that `held` - {hash signed?} of the receiving
+   store - lacks, or holds without the signature they carry; each hash
+   once, its signed copy preferred, in the order of `kinds`."
+  [examined held]
+  (let [best (reduce (fn [m {:keys [hash record] :as i}]
+                       (if (and (contains? m hash) (or (:sig (:record (m hash))) (nil? (:sig record)))) m (assoc m hash i)))
+                     {}
+                     examined)
+        by-kind (group-by :kind (vals best))]
+    (for [k kinds
+          {:keys [hash record] :as i} (sort-by :hash (by-kind k))
+          :when (or (not (contains? held hash)) (and (:sig record) (not (held hash))))]
+      i)))
+
+(defn sync!
+  "Copies every record and signature `from` holds that `to` lacks - see
+   the namespace doc - and reports what it did: how many records of each
+   kind were added, how many signatures were added to records `to` held
+   unsigned, and the entries of `to` that are forked afterwards. With
+   :dry-run? it writes nothing and reports what it would write. When any
+   record of `from` fails its checks, nothing is written and the report
+   lists the problems under :refused with :kajero/exit 1 in its metadata.
+   `to` must be of layout 2; a store of layout 1 can not hold a fork and is
+   refused with :kajero/layout-1."
+  [from to verifier {:keys [dry-run?] :as opts}]
+  (when (= 1 (store/layout to))
+    (throw (ex-info "the receiving notebook names revisions by :seq; run kajero store migrate on it first"
+                    {:reason :kajero/layout-1})))
+  (let [examined (examine from verifier opts)
+        {:keys [problems] :as report} (problem-report examined)]
+    (if (pos? (long problems))
+      (with-meta (assoc report :refused true :dry-run? (boolean dry-run?)
+                        :added {} :signed 0 :forked [])
+        {:kajero/exit 1})
+      (let [held (into {} (keep (fn [{:keys [record]}]
+                                  (when record [(record/hash-of record) (some? (:sig record))])))
+                       (store/listing to))
+            todo (wanted examined held)
+            results (mapv (fn [{:keys [kind hash record]}]
+                            [kind (if dry-run?
+                                    (if (contains? held hash) :signed :added)
+                                    (store/put! to kind (dissoc record :sig) (:sig record)))
+                             record])
+                          todo)
+            added (frequencies (keep (fn [[kind r]] (when (= :added r) kind)) results))
+            touched (into (sorted-set) (keep (fn [[kind _ rec]] (when (= :revision kind) (:entry rec)))) results)]
+        {:examined (count examined)
+         :added (into (sorted-map) added)
+         :signed (count (filter #(= :signed (second %)) results))
+         :present (- (count examined) (count results))
+         :forked (if dry-run?
+                   []
+                   (filterv #(revs/forked? (store/heads to %)) touched))
+         :dry-run? (boolean dry-run?)
+         :refused false}))))

@@ -695,7 +695,7 @@
           (let [{:keys [exit err]} (write unknown)]
             (check! (and (= 1 exit) (str/includes? err unknown)) "a citation of a ticket tik does not know is refused" what))))
         ;; a revision changed after it was signed
-      (let [file (fs/file notes "entries" entry "revisions" "00000001.edn")]
+      (let [file (fs/file (first (fs/glob (fs/file notes "entries" entry "revisions") "sha256-*.edn")))]
         (spit file (str/replace (slurp file) "Smoke test entry" "Tampered entry"))
         (let [{:keys [exit out err]} @(run {:out :string :err :string} "get" entry)
               got (when (zero? exit) (edn/read-string out))]

@@ -24,6 +24,7 @@
             [kajero.provenance :as provenance]
             [kajero.rank :as rank]
             [kajero.record :as record]
+            [kajero.revisions :as revs]
             [kajero.secrets :as secrets]
             [kajero.select :as select]
             [kajero.standing :as standing]
@@ -299,9 +300,15 @@
 (defn- links-of [nb entry] (store/links (:store nb) entry))
 
 (defn current
-  "The entry's latest revision, or nil."
+  "The entry's current revision, or nil: its one head, or of the heads of
+   a forked entry the one every copy shows first - see kajero.revisions."
   [nb entry]
   (store/head (:store nb) entry))
+
+(defn heads
+  "{hash revision} of the entry's heads; more than one when it is forked."
+  [nb entry]
+  (store/heads (:store nb) entry))
 
 (defn- entry-ids [nb] (store/entries (:store nb)))
 
@@ -592,11 +599,15 @@
         all-observations (delay (observations-of nb id))
         of-current (delay (let [rh @h] (filter #(= rh (:revision %)) (counted @all-observations))))
         authorship (delay (store/authorship (:store nb) id))
-        state (delay (:signature (signature nb reg rev @h)))]
+        state (delay (:signature (signature nb reg rev @h)))
+        hs (delay (heads nb id))]
     {:nb nb :id id :rev rev :counts counts
      :hash h :links links :all-observations all-observations :of-current of-current
      :authorship authorship :state state
-     :standing (delay (standing/derive-standing rev @of-current at))
+     :heads hs
+     :forked? (delay (revs/forked? @hs))
+     :standing (delay (cond-> (standing/derive-standing rev @of-current at)
+                        (revs/forked? @hs) (assoc :forked? true)))
      :missed (delay (missed @of-current))
      :superseded? (delay (boolean (some #(and (= "supersedes" (:type %)) (= id (:target %))) @links)))
      :outdated-schema? (delay (boolean (when-let [{schema-entry :entry pinned :revision} (:schema rev)]
@@ -628,6 +639,8 @@
      :missed @(:missed f)
      :links (mapv #(select-keys % [:source :type :target]) links)
      :superseded? @(:superseded? f)
+     :forked? @(:forked? f)
+     :heads (revs/head-hashes @(:heads f))
      :retired (:retired rev)
      :outdated-schema? @(:outdated-schema? f)
      :corrections (corrections @(:all-observations f))
@@ -646,6 +659,7 @@
         (cond-> (nil? (:for rev)) (dissoc :for))
         (as-> e (if (seq (:corrections e)) e (dissoc e :corrections)))
         (as-> e (if (seq (:missed e)) e (dissoc e :missed)))
+        (as-> e (if (:forked? e) e (dissoc e :forked? :heads)))
         (cond-> (nil? (:retired rev)) (dissoc :retired))
         (cond-> (= "schema" (get-in rev [:labels "kind"]))
           (assoc :used-by (schema-users nb id))))))
@@ -690,6 +704,7 @@
    :bad-signature? #(= :bad-signature @(:state %))
    :unverified? #(not= :verified @(:state %))
    :superseded? #(deref (:superseded? %))
+   :forked? #(deref (:forked? %))
    :retired? #(some? (:retired (:rev %)))
    ;; search replaces this with one comparison for all entries
    :missing-records? (fn [{:keys [nb id]}] (contains? (missing-entry-ids nb) id))
@@ -930,7 +945,8 @@
           :ambiguous-entry (assoc asked :status :ambiguous-entry
                                   :message (str "the prefix " entry-ref " fits several entries; cite the full id"))
           (let [revs (revisions-of nb id)
-                cur (current nb id)
+                hs (heads nb id)
+                cur (revs/current hs)
                 cur-hash (derived/hash-of cur)
                 entry-facts {:entry id
                              :current-revision cur-hash
@@ -945,7 +961,8 @@
               (let [{state :signature} (signature nb reg rec revision)
                     of-rev (filter #(= revision (:revision %)) (counted (observations-of nb id)))]
                 (merge asked entry-facts
-                       {:status (if (= revision cur-hash) :current :superseded)
+                       (when (revs/forked? hs) {:forked? true :heads (revs/head-hashes hs)})
+                       {:status (if (contains? hs revision) :current :superseded)
                         :superseded-by (provenance/successors revs derived/hash-of revision)
                         :actor (:actor rec)
                         :at (:at rec)
@@ -1092,6 +1109,44 @@
   [nb rec key-file]
   (store/append! (:store nb) :revision rec (seal nb rec key-file)))
 
+(defn- builds-on!
+  "What a new revision of entry `id` builds on, given the writer's `base`
+   and `bases`: {:cur rev :base hash :bases [hash ...]} with :bases only
+   when it joins the heads of a fork. A forked entry takes only a revision
+   naming every head as its bases (ADR 0002); any other entry takes one
+   naming its current revision, as :base or as the one element of
+   :bases. Everything else is refused, naming the heads."
+  [nb id base bases]
+  (let [hs (heads nb id)
+        _ (when (empty? hs) (refuse! :kajero/no-entry (str "no entry " id) {:entry id}))
+        cur (revs/current hs)
+        cur-hash (record/hash-of cur)
+        named (set (if (seq bases) bases (when base [base])))]
+    (cond
+      (= named (set (keys hs)))
+      (cond-> {:cur cur :base cur-hash :seq (inc (long (reduce max 0 (map #(long (or (:seq %) 0)) (vals hs)))))}
+        (revs/forked? hs) (assoc :bases (revs/head-hashes hs)))
+
+      (revs/forked? hs)
+      (refuse! :kajero/forked
+               (str "entry " id " is forked: " (count hs) " revisions build on the same history without seeing"
+                    " each other; a revision must name all of them as its bases")
+               {:entry id :heads (revs/head-hashes hs)})
+
+      :else
+      (refuse! :kajero/stale-base "the base is not the current revision" {:entry id :current cur-hash}))))
+
+(defn- stale-on-landing!
+  "Reports a revision the store refused as stale, because another writer
+   landed one on the same heads between the check and the append."
+  [nb id e]
+  (if (= :kajero/stale-base (:reason (ex-data e)))
+    (let [hs (heads nb id)]
+      (refuse! :kajero/stale-base (ex-message e)
+               (cond-> {:entry id :current (some-> (revs/current hs) record/hash-of)}
+                 (revs/forked? hs) (assoc :heads (revs/head-hashes hs)))))
+    (throw e)))
+
 (defn write!
   "Writes a new entry. Returns its id and first revision, the warnings for
    labels nobody used before, and the entries that look similar."
@@ -1116,62 +1171,53 @@
 
 (defn revise!
   "Writes a new revision of an entry on top of `base`, which must be its
-   current revision, so two writers can not overwrite each other unseen."
-  [nb id {:keys [base title body labels evidence actor key] for-actor :for :as opts}]
+   current revision, so two writers can not overwrite each other unseen.
+   A forked entry takes a revision only with `bases` naming every one of
+   its heads, which makes that revision its single head again; what the
+   revision leaves out is taken from the head `current` shows."
+  [nb id {:keys [base bases title body labels evidence actor key] for-actor :for :as opts}]
   (check-actor! actor)
   (check-evidence! nb (evidence-list evidence))
-  (let [cur (or (current nb id) (refuse! :kajero/no-entry (str "no entry " id) {:entry id}))
-        cur-hash (record/hash-of cur)]
-    (when (not= base cur-hash)
-      (refuse! :kajero/stale-base "the base is not the current revision" {:entry id :current cur-hash}))
-    (let [data (if (contains? opts :data) (:data opts) (:data cur))
-          base-rec (cond-> (attributed {:entry id :seq (inc (:seq cur)) :base cur-hash
-                                        :title (or title (:title cur)) :body (or body (:body cur))
-                                        :labels (or labels (:labels cur))
-                                        :evidence (evidence-list evidence) :actor actor :at (str (now))}
-                                       for-actor)
-                     (some? data) (assoc :data data)
-                     ;; a revision keeps the entry retired; only restore! lifts it
-                     (:retired cur) (assoc :retired (:retired cur)))
-          _ (secrets/check! (new-fields cur base-rec))
-          _ (check-content! base-rec)
-          {schema-ref :ref schema-warnings :warnings} (check-data! nb base-rec (get-in cur [:labels "schema"]))
-          rec (cond-> base-rec schema-ref (assoc :schema schema-ref))]
-      {:entry id
-       ;; another writer may land the same :seq between the check above and
-       ;; this append; the store refuses the second one
-       :revision (try (insert-revision! nb rec key)
-                      (catch clojure.lang.ExceptionInfo e
-                        (if (= :kajero/stale-base (:reason (ex-data e)))
-                          (refuse! :kajero/stale-base (ex-message e)
-                                   {:entry id :current (some-> (current nb id) record/hash-of)})
-                          (throw e))))
-       :warnings (not-empty (concat schema-warnings (when labels (label-warnings nb labels))))})))
+  (let [{cur :cur cur-hash :base next-seq :seq joined :bases} (builds-on! nb id base bases)
+        data (if (contains? opts :data) (:data opts) (:data cur))
+        base-rec (cond-> (attributed {:entry id :seq next-seq :base cur-hash
+                                      :title (or title (:title cur)) :body (or body (:body cur))
+                                      :labels (or labels (:labels cur))
+                                      :evidence (evidence-list evidence) :actor actor :at (str (now))}
+                                     for-actor)
+                   joined (assoc :bases joined)
+                   (some? data) (assoc :data data)
+                   ;; a revision keeps the entry retired; only restore! lifts it
+                   (:retired cur) (assoc :retired (:retired cur)))
+        _ (secrets/check! (new-fields cur base-rec))
+        _ (check-content! base-rec)
+        {schema-ref :ref schema-warnings :warnings} (check-data! nb base-rec (get-in cur [:labels "schema"]))
+        rec (cond-> base-rec schema-ref (assoc :schema schema-ref))]
+    {:entry id
+     ;; another writer may land a revision on the same heads between the
+     ;; check above and this append; the store refuses the second one
+     :revision (try (insert-revision! nb rec key)
+                    (catch clojure.lang.ExceptionInfo e (stale-on-landing! nb id e)))
+     :warnings (not-empty (concat schema-warnings (when labels (label-warnings nb labels))))}))
 
 (defn- retirement!
   "Writes a revision of entry `id` on top of `base` with the current
    content unchanged and the retirement set to `retired`, nil to lift it."
-  [nb id {:keys [base evidence actor key] for-actor :for} retired]
+  [nb id {:keys [base bases evidence actor key] for-actor :for} retired]
   (check-actor! actor)
   (secrets/check! {"reason" (:reason retired) "evidence" (evidence-list evidence)})
   (check-evidence! nb (evidence-list evidence))
-  (let [cur (or (current nb id) (refuse! :kajero/no-entry (str "no entry " id) {:entry id}))
-        cur-hash (record/hash-of cur)]
-    (when (not= base cur-hash)
-      (refuse! :kajero/stale-base "the base is not the current revision" {:entry id :current cur-hash}))
-    (let [rec (cond-> (-> cur
-                          (dissoc :sig :retired :for)
-                          (attributed for-actor)
-                          (assoc :seq (inc (:seq cur)) :base cur-hash
-                                 :evidence (evidence-list evidence) :actor actor :at (str (now))))
-                retired (assoc :retired retired))]
-      {:entry id
-       :revision (try (insert-revision! nb rec key)
-                      (catch clojure.lang.ExceptionInfo e
-                        (if (= :kajero/stale-base (:reason (ex-data e)))
-                          (refuse! :kajero/stale-base (ex-message e)
-                                   {:entry id :current (some-> (current nb id) record/hash-of)})
-                          (throw e))))})))
+  (let [{cur :cur cur-hash :base next-seq :seq joined :bases} (builds-on! nb id base bases)
+        rec (cond-> (-> cur
+                        (dissoc :sig :retired :bases :for)
+                        (attributed for-actor)
+                        (assoc :seq next-seq :base cur-hash
+                               :evidence (evidence-list evidence) :actor actor :at (str (now))))
+              joined (assoc :bases joined)
+              retired (assoc :retired retired))]
+    {:entry id
+     :revision (try (insert-revision! nb rec key)
+                    (catch clojure.lang.ExceptionInfo e (stale-on-landing! nb id e)))}))
 
 (defn retire!
   "Retires an entry: a new revision on top of `base`, its content

@@ -26,10 +26,11 @@
   {:entry "e-1" :seq 1 :actor "claude" :at "2026-11-29T00:00:00Z" :title "t" :labels {"kind" "fact"}})
 
 (defn- files-below
-  "The names of every file below dir, relative to it, sorted."
+  "The names of every file below dir, relative to it, sorted; the lock
+   file writers hold, which holds nothing, is left out."
   [dir]
   (->> (file-seq (io/file dir))
-       (filter #(.isFile ^File %))
+       (filter #(and (.isFile ^File %) (not= store/lock-file (.getName ^File %))))
        (map #(str (.relativize (.toPath (io/file dir)) (.toPath ^File %))))
        sort
        vec))
@@ -46,7 +47,7 @@
 
 (deftest records-and-signatures-are-written-whole-and-owner-only
   (let [dir (temp/temp-dir)
-        s (store/files dir)]
+        s (store/files dir {:layout 1})]
     (store/append! s :revision revision (.getBytes "a signature" "UTF-8"))
     (is (= ["entries/e-1/revisions/00000001.edn" "entries/e-1/revisions/00000001.edn.sig"] (files-below dir))
         "no staged file is left beside them")
@@ -54,8 +55,18 @@
     (is (= "rw-------" (mode (io/file dir "entries/e-1/revisions/00000001.edn.sig"))))
     (is (= revision (dissoc (first (store/revisions s "e-1")) :sig)))))
 
+(deftest a-content-addressed-revision-is-written-whole-and-owner-only
+  (let [dir (temp/temp-dir)
+        s (store/files dir)
+        h (store/append! s :revision revision (.getBytes "a signature" "UTF-8"))
+        f (str "entries/e-1/revisions/" h ".edn")]
+    (is (= [f (str f ".sig") "layout.edn"] (files-below dir)) "no staged file is left beside them")
+    (is (= "rw-------" (mode (io/file dir f))))
+    (is (= "rw-------" (mode (io/file dir (str f ".sig")))))
+    (is (= "rw-------" (mode (io/file dir "layout.edn"))))))
+
 (deftest a-taken-revision-number-is-refused-as-a-stale-base
-  (let [s (store/files (temp/temp-dir))]
+  (let [s (store/files (temp/temp-dir) {:layout 1})]
     (store/append! s :revision revision nil)
     (is (= :kajero/stale-base
            (try (store/append! s :revision (assoc revision :title "other") nil) nil
@@ -66,7 +77,7 @@
     (testing (name step)
       (let [dir (temp/temp-dir)
             ops (fake/failing step 1)
-            s (store/files dir {:ops ops})]
+            s (store/files dir {:ops ops :layout 1})]
         (is (= ::bfs/failed (refusal-type #(store/append! s :revision revision nil))))
         (if (= :force-directory step)
           (is (= ["entries/e-1/revisions/00000001.edn"] (files-below dir))
@@ -76,7 +87,7 @@
 
 (deftest a-signature-whose-rename-fails-leaves-the-record-to-wait-for-it
   (let [dir (temp/temp-dir)
-        s (store/files dir {:ops (fake/failing :move 1)})]
+        s (store/files dir {:ops (fake/failing :move 1) :layout 1})]
     (is (= ::bfs/failed (refusal-type #(store/append! s :revision revision (.getBytes "sig" "UTF-8")))))
     (is (= ["entries/e-1/revisions/00000001.edn"] (files-below dir))
         "no partial signature, which would read as one that does not verify")))

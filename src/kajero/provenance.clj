@@ -93,11 +93,14 @@
 
 (defn intact?
   "Whether a checked citation still stands: it names the current revision
-   of an entry that is neither retired nor superseded by another entry,
-   the revision's signature verifies, and nobody disputes it."
-  [{:keys [status signature standing retired? superseded-by-entries]}]
+   of an entry that is neither retired, superseded by another entry nor
+   forked, the revision's signature verifies, and nobody disputes it. A
+   head of a forked entry is current, but another head disagrees with it
+   until a writer joins them."
+  [{:keys [status signature standing retired? superseded-by-entries forked?]}]
   (and (= :current status)
        (= :verified signature)
+       (not forked?)
        (not (:disputed? standing))
        (not retired?)
        (empty? superseded-by-entries)))

@@ -63,7 +63,8 @@
        (sort-by #(.getName ^File %))))
 
 (defn- revision-file ^File [{:keys [dir]} entry]
-  (io/file dir "entries" entry "revisions" "00000001.edn"))
+  (first (filter #(re-matches #"sha256-[0-9a-f]{64}\.edn" (.getName ^File %))
+                 (sort-by #(.getName ^File %) (.listFiles (io/file dir "entries" entry "revisions"))))))
 
 (defn- observation-file ^File [{:keys [dir]} entry]
   (first (filter #(str/ends-with? (.getName ^File %) ".edn")

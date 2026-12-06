@@ -87,7 +87,8 @@
 (defn- revision-file
   "The file of the first revision of `entry`."
   ^File [{:keys [dir]} entry]
-  (io/file dir "entries" entry "revisions" "00000001.edn"))
+  (first (filter #(re-matches #"sha256-[0-9a-f]{64}\.edn" (.getName ^File %))
+                 (sort-by #(.getName ^File %) (.listFiles (io/file dir "entries" entry "revisions"))))))
 
 (defn- observation-file
   "The file of an observation of `entry`."

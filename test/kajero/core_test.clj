@@ -326,7 +326,8 @@
 (deftest a-revision-number-lands-once-whoever-writes-it
   (let [nb (notebook)
         {:keys [entry]} (k/write! nb gotcha)
-        rec {:entry entry :seq 2 :title "a" :labels {"kind" "fact"} :actor "claude" :at "2026-11-21T00:00:00Z"}]
+        rec {:entry entry :seq 2 :base (record/hash-of (k/current nb entry)) :title "a" :labels {"kind" "fact"}
+             :actor "claude" :at "2026-11-21T00:00:00Z"}]
     (store/append! (:store nb) :revision rec nil)
     (is (= :kajero/stale-base (refusal #(store/append! (:store nb) :revision (assoc rec :title "b") nil))))
     (is (= "a" (:title (k/entry nb entry))))))
@@ -335,9 +336,9 @@
   (when (= :files *backend*)
     (let [dir (str (temp/temp-dir) "/notes")
           nb (k/notebook {:dir dir})
-          {:keys [entry]} (k/write! nb gotcha)]
+          {:keys [entry revision]} (k/write! nb gotcha)]
       (is (= "Calico v3 is served by CRDs"
-             (:title (read-string (slurp (io/file dir "entries" entry "revisions" "00000001.edn")))))))))
+             (:title (read-string (slurp (io/file dir "entries" entry "revisions" (str revision ".edn"))))))))))
 
 (deftest temp-files-stay-out-of-the-repository
   (is (not (.exists (io/file "notes.db")))))

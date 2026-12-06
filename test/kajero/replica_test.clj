@@ -1,0 +1,169 @@
+;; SPDX-FileCopyrightText: The kajero Authors
+;; SPDX-License-Identifier: AGPL-3.0-or-later
+(ns kajero.replica-test
+  "kajero sync takes the union of two notebooks: syncing both ways leaves
+   both holding the same records, a second sync copies nothing, revisions
+   written apart on one base arrive as a fork, and a record whose name,
+   content or signature does not fit refuses the sync before anything is
+   written. Across both backends."
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing use-fixtures]]
+            [kajero.cli :as cli]
+            [kajero.core :as k]
+            [kajero.record :as record]
+            [kajero.replica :as replica]
+            [kajero.store :as store]
+            [kajero.test-keys :as keys]
+            [kajero.test-temp :as temp]
+            [kajero.verify :as verify])
+  (:import (java.sql DriverManager)))
+
+(use-fixtures :each temp/each)
+
+(defn- place
+  [backend n]
+  (if (= :files backend)
+    {:dir (str (temp/temp-dir) "/" n)}
+    {:path (str (temp/temp-dir) "/" n ".db")}))
+
+(defn- sync!
+  [from to actors & [o]]
+  (replica/sync! (store/open (assoc from :read-only? true)) (store/open to) (verify/verifier actors) (or o {})))
+
+(defn- fp [p] (replica/fingerprint (store/open p)))
+
+(defn- diverged
+  "Two copies a and b of one notebook, holding an entry each wrote a
+   revision of on the same base, an entry only a holds and an observation
+   only b holds; nil without ssh-keygen."
+  [ba bb]
+  (when-let [{:keys [key actors]} (keys/keypair "claude")]
+    (let [a (place ba "a")
+          b (place bb "b")
+          w {:actor "claude" :key key}
+          na (k/notebook (assoc a :actors actors :signing :required))
+          {:keys [entry revision]} (k/write! na (merge w {:title "shared" :labels {"kind" "fact"}}))]
+      (k/close! na)
+      (is (= {:revision 1} (:added (sync! a b actors))))
+      (let [na (k/notebook (assoc a :actors actors :signing :required))
+            nb (k/notebook (assoc b :actors actors :signing :required))
+            ra (:revision (k/revise! na entry (merge w {:base revision :body "from a"})))
+            rb (:revision (k/revise! nb entry (merge w {:base revision :body "from b"})))
+            only-a (:entry (k/write! na (merge w {:title "only a" :labels {"kind" "fact"}})))]
+        (k/observe! nb entry (merge w {:outcome "held" :revision rb :evidence ["checked"]}))
+        (run! k/close! [na nb])
+        {:a a :b b :key key :actors actors :entry entry :ra ra :rb rb :only-a only-a}))))
+
+(deftest syncing-both-ways-converges-and-forks-what-was-written-apart
+  (doseq [[ba bb] [[:files :files] [:files :sqlite] [:sqlite :files] [:sqlite :sqlite]]]
+    (testing (str (name ba) " and " (name bb))
+      (when-let [{:keys [a b actors entry ra rb key]} (diverged ba bb)]
+        (let [ab (sync! a b actors)
+              ba* (sync! b a actors)]
+          (is (= {:revision 2} (:added ab)))
+          (is (= {:observation 1 :revision 1} (:added ba*)))
+          (is (= [entry] (:forked ab) (:forked ba*)))
+          (is (= (fp a) (fp b)))
+          (testing "a second sync either way copies nothing"
+            (is (= {} (:added (sync! a b actors)) (:added (sync! b a actors))))
+            (is (zero? (:signed (sync! a b actors)))))
+          (testing "both copies show the same fork with the same head first"
+            (let [na (k/notebook (assoc a :actors actors))
+                  nb (k/notebook (assoc b :actors actors))]
+              (is (= (sort [ra rb]) (:heads (k/entry na entry)) (:heads (k/entry nb entry))))
+              (is (= (:revision (k/entry na entry)) (:revision (k/entry nb entry))))
+              (run! k/close! [na nb])))
+          (testing "joining the fork in one copy and syncing both ways joins it in both"
+            (let [na (k/notebook (assoc a :actors actors :signing :required))]
+              (k/revise! na entry {:base ra :bases [ra rb] :body "from both" :actor "claude" :key key})
+              (k/close! na))
+            (sync! a b actors)
+            (sync! b a actors)
+            (is (= (fp a) (fp b)))
+            (let [nb (k/notebook (assoc b :actors actors))]
+              (is (nil? (:forked? (k/entry nb entry))))
+              (is (= "from both" (:body (k/entry nb entry))))
+              (k/close! nb))))))))
+
+(deftest a-dry-run-writes-nothing
+  (when-let [{:keys [a b actors]} (diverged :files :files)]
+    (let [before (fp b)
+          r (sync! a b actors {:dry-run? true})]
+      (is (= {:revision 2} (:added r)))
+      (is (true? (:dry-run? r)))
+      (is (= before (fp b))))))
+
+(defn- refused
+  [r]
+  (is (true? (:refused r)))
+  (is (= 1 (:kajero/exit (meta r))))
+  (mapv :problem (:problem-records r)))
+
+(deftest a-modified-record-file-is-refused-and-nothing-is-written
+  (when-let [{:keys [a b actors entry ra]} (diverged :files :files)]
+    (let [f (io/file (:dir a) "entries" entry "revisions" (str ra ".edn"))
+          before (fp b)]
+      (spit f (str/replace (slurp f) "from a" "from mallory"))
+      (is (= ["the file name is not the record's hash"] (refused (sync! a b actors))))
+      (is (= before (fp b))))))
+
+(deftest a-record-renamed-to-its-new-hash-is-refused-by-its-signature
+  (when-let [{:keys [a b actors entry ra]} (diverged :files :files)]
+    (let [d (io/file (:dir a) "entries" entry "revisions")
+          f (io/file d (str ra ".edn"))
+          changed (assoc (dissoc (store/read-file f) :sig) :body "from mallory")
+          h (record/hash-of changed)]
+      (spit (io/file d (str h ".edn")) (pr-str changed))
+      (io/copy (io/file (str f ".sig")) (io/file d (str h ".edn.sig")))
+      (.delete (io/file (str f ".sig")))
+      (.delete f)
+      (let [before (fp b)]
+        (is (= ["the signature does not verify against the actors file"] (refused (sync! a b actors))))
+        (is (= before (fp b)))))))
+
+(deftest an-unsigned-record-is-refused-unless-allowed
+  (when-let [{:keys [a b actors only-a]} (diverged :files :files)]
+    (let [d (io/file (:dir a) "entries" only-a "revisions")]
+      (doseq [^java.io.File s (.listFiles d) :when (str/ends-with? (.getName s) ".sig")] (.delete s))
+      (is (= ["the record carries no signature"] (refused (sync! a b actors))))
+      (is (= {:revision 2} (:added (sync! a b actors {:allow-unsigned? true})))))))
+
+(deftest a-modified-sqlite-row-is-refused
+  (when-let [{:keys [a b actors ra]} (diverged :sqlite :files)]
+    (with-open [c (DriverManager/getConnection (str "jdbc:sqlite:" (:path a)))
+                ps (.prepareStatement c "UPDATE revisions SET record = replace(record, 'from a', 'from mallory') WHERE hash = ?")]
+      (.setString ps 1 ra)
+      (is (= 1 (.executeUpdate ps))))
+    (is (= ["the stored hash is not the record's hash"] (refused (sync! a b actors))))))
+
+(deftest a-layout-1-copy-is-refused-as-the-receiver
+  (when-let [{:keys [a actors]} (diverged :files :files)]
+    (let [old (str (temp/temp-dir) "/old")]
+      (store/files old {:layout 1})
+      (is (= :kajero/layout-1
+             (:reason (ex-data (try (sync! a {:dir old} actors) nil (catch clojure.lang.ExceptionInfo e e)))))))))
+
+(deftest a-layout-1-copy-syncs-as-the-source
+  (when-let [{:keys [key actors]} (keys/keypair "claude")]
+    (let [old {:dir (str (temp/temp-dir) "/old")}
+          nb (k/notebook (assoc old :layout 1 :actors actors))
+          {:keys [entry revision]} (k/write! nb {:title "t" :labels {"kind" "fact"} :actor "claude" :key key})]
+      (k/revise! nb entry {:base revision :body "b" :actor "claude" :key key})
+      (k/close! nb)
+      (let [new {:dir (str (temp/temp-dir) "/new")}]
+        (is (= {:revision 2} (:added (sync! old new actors))))
+        (is (= (fp old) (fp new)))
+        (is (every? store/content-addressed-name?
+                    (map #(.getName (io/file %)) (filter #(str/includes? % "/revisions/") (map second (store/record-files (io/file (:dir new))))))))))))
+
+(deftest the-command-line-syncs-with-the-actors-of-the-environment
+  (when-let [{:keys [a b actors]} (diverged :files :files)]
+    (let [run (fn [env args] (#'cli/run-sync env (#'cli/parse (cons "sync" args))))]
+      (is (= :kajero/no-actors
+             (:reason (ex-data (try (run {} [(:dir a) (:dir b)]) nil (catch clojure.lang.ExceptionInfo e e))))))
+      (is (= {:revision 2} (:added (run {"KAJERO_ACTORS" actors} [(:dir a) (:dir b) "--dry-run"]))))
+      (is (= {:revision 2} (:added (run {"KAJERO_ACTORS" actors} [(:dir a) (:dir b)]))))
+      (is (= :kajero/no-notebook
+             (:reason (ex-data (try (run {"KAJERO_ACTORS" actors} [(str (:dir a) "-missing") (:dir b)]) nil
+                                    (catch clojure.lang.ExceptionInfo e e)))))))))
