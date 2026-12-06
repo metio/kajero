@@ -308,6 +308,20 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
         (when (= :pending verification) [:span.pending "verifying, no stage shown yet"])
         (when (seq problems) [:span.problem (str "no stage shown: " (str/join ", " problems))])])]))
 
+(defn- evidence-chips
+  "What the evidence resolvers say about an entry's Git commits and
+   digest-pinned URLs."
+  [checks]
+  (when (seq checks)
+    [:div {:style "margin:.4rem 0"}
+     (for [{:keys [kind verification reason repository commit url]} checks]
+       [:span.ticket {:title reason}
+        [:span (str kind " " (or (when commit (str repository "@" (subs commit 0 (min 12 (count commit))))) url))]
+        (case verification
+          :verified [:span.stage (str "verified: " reason)]
+          :pending [:span.pending "checking"]
+          [:span.problem (str (name verification) ": " reason)])])]))
+
 (defn- sheet
   "An entry as a sheet of a view: its title, labels and standing, and with full? its body and data."
   [nb {:keys [entry title body labels at actor standing signature] :as e} full?]
@@ -455,7 +469,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
 (defn- entry-page
   "The page of entry id, with its forms carrying token, or nil when there is no such entry."
   [nb id token]
-  (when-let [{:keys [title body labels standing evidence links revision actor at signature tickets retired] :as e} (k/open! nb nil id)]
+  (when-let [{:keys [title body labels standing evidence links revision actor at signature tickets retired] checks :evidence-checks :as e} (k/open! nb nil id)]
     (layout {:title title}
             [:article.sheet
              [:h1 title]
@@ -468,6 +482,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
              (data-view nb e)
              (when (seq evidence) [:p.meta "evidence: " (str/join "; " evidence)])
              (ticket-chips tickets)
+             (evidence-chips checks)
              [:p.meta actor " · " (when-str at) " · " [:span.selector revision]]
              (when (seq links)
                [:p.meta "links: "
@@ -952,6 +967,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                               :signing (keyword (or (env "KAJERO_SIGNING") "optional"))
                               :actors (env "KAJERO_ACTORS")
                               :tik-root (env "KAJERO_TIK_ROOT")
+                              :evidence-config (env "KAJERO_EVIDENCE")
                               :checkpoint (checkpoint/settings env store)
                               ;; the checkpoint is read and the tree built
                               ;; by verify-in-background!, while we answer

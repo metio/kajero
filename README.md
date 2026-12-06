@@ -450,6 +450,64 @@ a one-shot command has no later read; `kajero get --verify ID` waits for
 the verdicts instead. A citation in a write is checked for existence only
 and never waits for verification.
 
+## Git commits and digest-pinned URLs as evidence
+
+Two more kinds of evidence are checked when the operator configures them;
+without a configuration their items are plain text like any other.
+
+| Evidence item | Cites | Checked against |
+|---|---|---|
+| `git:<repository>@<commit>` | a commit by its full id (40 hex digits, or 64 in a SHA-256 repository) | the local clone the configuration names for the repository |
+| `<owner>/<repo>@<commit>` as the whole item | the same, for a configured repository | the same |
+| `url:<https URL>#sha256=<digest>` | the exact bytes the URL served | a fetch of the URL, only when fetching is turned on |
+
+`KAJERO_EVIDENCE` names an EDN file that configures them, for `serve`,
+`mcp` and the command line:
+
+```clojure
+{:git {:repositories {"metio/kajero" {:path "/srv/git/kajero" :branch "origin/main"}}}
+ :url {:fetch true
+       :hosts #{"github.com" "raw.githubusercontent.com"}
+       :max-bytes 4194304 :timeout-ms 10000 :max-redirects 3}}
+```
+
+A repository in evidence is a name the file maps to a clone, never a path,
+so a writer cannot make the server read a directory the operator did not
+list. A commit is `verified` when the clone holds it and it is reachable
+from the repository's `:branch` (by default `origin/HEAD`, else `HEAD`);
+it `failed` when the clone holds no such commit, the id names another kind
+of object, it is not reachable, or git reports its signature bad; it is
+`unverifiable` when the name is not configured or git cannot read the
+clone. git runs without the network (no lazy fetch, every transport
+refused), with replace refs ignored and a deadline per call. Results carry
+the branch, whether the commit is reachable, and git's signature verdict
+(`good`, `none`, `cannot-check`, ...). Keep the clones fetched, since a
+commit pushed after the last fetch reads as missing.
+
+A URL is fetched only with `:fetch true`, because fetching opens
+connections that writers chose. Every fetch is https only, resolves the
+host once and refuses it unless every address is public (no loopback,
+private, carrier-grade NAT, link-local, multicast or reserved range;
+IPv4-mapped and NAT64 addresses are judged by the IPv4 address they
+carry), connects to the checked address so a second DNS answer cannot
+move it, follows at most `:max-redirects` redirects to https URLs that
+pass the same checks, and stops at `:max-bytes` and `:timeout-ms`.
+`:hosts` narrows the hosts further, redirects included. A URL is
+`verified` when it answers 200 with the pinned digest, `failed` (with the
+digest it served) for other bytes, and `unverifiable` for anything else.
+Limits have ceilings (64 MiB, 60 s, 5 redirects), and an unknown key in
+the file refuses the start, so nothing in it can turn off https or the
+address check.
+
+The checks are advisory and never refuse a write. A read never waits for
+them: `kajero_get` and `/e/<id>.edn` list each checked item under
+`evidence-checks` with `verification` `pending` until one background
+thread per kind has checked it, one item at a time, and then `verified`,
+`failed` or `unverifiable` with a `reason`; `kajero get --verify` waits.
+A result is reused for ten minutes (commits) or an hour (URLs), a failure
+included, so readers cannot make the server fetch a URL more often than
+that. An entry without checked items has no `evidence-checks` key.
+
 ## Storage
 
 A notebook lives in one SQLite database (`KAJERO_DB`, default `notes.db`),
