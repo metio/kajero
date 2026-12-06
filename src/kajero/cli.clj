@@ -15,7 +15,8 @@
                      `get` shows a cited ticket as :verification :pending
                      unless --verify makes it wait for the verdicts
      KAJERO_EVIDENCE the EDN file configuring the resolvers that check Git
-                     commits and digest-pinned URLs cited as evidence (see
+                     commits, digest-pinned URLs and GitHub pull requests
+                     and issues cited as evidence (see
                      kajero.evidence.config); `get` shows their results
                      pending unless --verify waits for them too
      KAJERO_CHECKPOINT_PUBKEY, KAJERO_CHECKPOINT_DIR

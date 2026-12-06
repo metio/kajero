@@ -2,7 +2,7 @@
 type: decision
 status: proposed
 date: 2026-12-06
-title: Evidence is checked by one small resolver per kind; Git commits against configured clones, digest-pinned URLs only when fetching is turned on, all advisory and never on the read path
+title: Evidence is checked by one small resolver per kind; Git commits against configured clones, digest-pinned URLs only when fetching is turned on, GitHub pull requests and issues through the API with a token file, all advisory and never on the read path
 supersedes: null
 ---
 
@@ -13,9 +13,9 @@ supersedes: null
 **Each kind of evidence kajero checks is one resolver: a pure reader that
 recognises the items of its kind, an admission check before a write, and a
 check whose result a read shows at once, pending until it is known.** tik
-tickets are the first kind and keep every rule they had. Git commits and
-digest-pinned URLs are the next two. An item no configured resolver reads
-stays opaque text.
+tickets are the first kind and keep every rule they had. Git commits,
+digest-pinned URLs and GitHub pull requests and issues are the next
+three. An item no configured resolver reads stays opaque text.
 
 1. **The interface.** `kajero.evidence/Resolver` has `kind`, `cites` (one
    evidence string to the reference it cites, or nil), `admit!` (may
@@ -69,6 +69,43 @@ stays opaque text.
    file can turn off https, the address check or the pinning; only code
    can, and only tests do.
 
+6. **GitHub pull requests and issues are read only as the exact URL.**
+   `https://github.com/<owner>/<repo>/pull/<n>` or `/issues/<n>`, with
+   at most a trailing slash, is the whole item; that is the form of the
+   379 distinct items the survey found. A fragment
+   (`#issuecomment-...`), a query, a sub-page or surrounding prose leaves
+   the item opaque, because the check vouches for the pull request or
+   issue and for nothing it holds. The resolver asks the GitHub REST API
+   at `api.github.com` and no other host, through briko.http with
+   `:public-only?` and redirects allowed only to `https://api.github.com`
+   (a renamed repository, a transferred issue), at most 1 MiB by default
+   (ceiling 4 MiB) within 10 s. The read-only token comes from the file
+   `:token-file` names, which only its owner may read; it is checked when
+   the server starts and read again for every request, and it goes into
+   the Authorization header only, never into a result, a reason, a log
+   line or an error. An optional `:owners` set limits the owners asked
+   about.
+
+   A pull request or issue GitHub answers is `verified`, with its state,
+   and for a pull request whether it merged, its merge commit and its
+   head. A pull request closed without merging is `verified` too, with
+   `merged` false: the item claims the pull request exists, not that it
+   merged, and a notebook that records wrong turns cites closed pull
+   requests on purpose. 404 and 410 fail, although GitHub answers 404 also
+   when the token cannot see a private repository, which the reason says.
+   Everything else is `unverifiable`.
+
+   GitHub's limits are kept, never probed: one request at a time, at
+   least a second apart; after a rate limit nothing is sent until the wait
+   GitHub named (at least a minute, at most an hour); once an answer
+   leaves 100 or fewer requests of the hour, nothing is sent until the
+   quota resets, so other users of the token keep a reserve; after any
+   other failure the wait doubles from 30 s to 15 minutes. Results are
+   reused for ten minutes, a merged pull request for a day, and a result
+   made while requests are held back only until they resume.
+   `kajero.evidence/checked` gained `:ttl-of` for these per-result
+   lifetimes.
+
 ## Alternatives considered
 
 - **Repository paths in evidence** (`git:/srv/git/x@...`): matches what a
@@ -87,17 +124,29 @@ stays opaque text.
 - **An HTTP client of kajero's own** (sockets, pinned addresses): briko.http
   already implements public-only fetching with pinned connections and is
   tested there; one implementation is easier to review than two.
+- **Accepting GitHub URLs with a fragment or a sub-page**: a
+  `#issuecomment-...` item would read `verified` while only the pull
+  request was checked. Checking comments would need another request per
+  item and a rule for deleted comments. Left opaque.
+- **Failing a pull request closed without merging**: it would mark
+  legitimate citations of abandoned attempts as contradicted. The state
+  and `merged` are reported instead.
+- **Asking GitHub without a token**: 60 requests an hour per address,
+  which a few pages exhaust, and no private repositories. A token file is
+  required.
+- **Retrying inside the request** (briko.http.json's retry pauses): it
+  would hold the one checker thread for up to a minute per item and send
+  more requests under a limit. The resolver holds requests back instead
+  and answers `unverifiable` with `retry-at`.
 - **Moving tik onto `checked`**: tik verifies in batches against a trust
   base and keys verdicts by event ids and trust files. Its lookup stays as
   it is and is wrapped as a resolver, so its behaviour does not change.
 
 ## Open items
 
-- GitHub pull requests and issues: a resolver reading
-  `https://github.com/<owner>/<repo>/pull/<n>` (379 distinct items in the
-  survey are exactly such a URL) and checking state, merge commit and head
-  through the GitHub API with a read-only token, behind the same
-  `checked` machinery and a per-host rate limit.
+- GitHub items with a comment fragment: whether `#issuecomment-<id>`
+  should check the comment exists, once a survey counts how often the
+  notebook cites one.
 - gumshoe recordings: a resolver reading a recording by its digest from a
   configured recordings directory and checking the signature and the
   findings it holds.

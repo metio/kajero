@@ -267,12 +267,21 @@ few seconds instead of reading the refusal as "none".
   - `url:<https URL>#sha256=<hex digest of the body>`, for a page or file
     whose exact bytes back the claim (`curl -sL <url> | sha256sum`). The
     fragment is the pin and never reaches the server.
+  - `https://github.com/<owner>/<repo>/pull/<n>` or `.../issues/<n>`,
+    exactly that URL and nothing else in the item, for a pull request or
+    an issue. A URL with a fragment (`#issuecomment-...`), a query or a
+    sub-page (`/files`), or one inside a sentence, stays plain text: the
+    check vouches for the pull request or issue only. Its result names
+    the `state`, and for a pull request whether it `merged`, its
+    `merge-commit` and its `head`; a pull request closed without merging
+    is still `verified`, with `merged` false.
 
   Where the server is configured for them, `kajero_get` lists these under
   `evidence-checks`, each with `verification` - `verified`, `failed` (the
-  commit is missing or off the default branch, or the page now serves
-  other bytes), `unverifiable` (the server could not check it) or
-  `pending` - and a `reason`. The checks are advisory: a write is never
+  commit is missing or off the default branch, the page now serves
+  other bytes, or GitHub knows no such pull request or issue),
+  `unverifiable` (the server could not check it, for instance under a
+  GitHub rate limit, with `retry-at`) or `pending` - and a `reason`. The checks are advisory: a write is never
   refused for them, and other evidence stays as you wrote it. Keep the
   prose around a commit (what it changed, which pull request) in the
   body, so a reader without the check still understands it.

@@ -337,8 +337,8 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
         (when (seq problems) [:span.problem (str "no stage shown: " (str/join ", " problems))])])]))
 
 (defn- evidence-chips
-  "What the evidence resolvers say about an entry's Git commits and
-   digest-pinned URLs."
+  "What the evidence resolvers say about an entry's Git commits,
+   digest-pinned URLs and GitHub pull requests and issues."
   [checks]
   (when (seq checks)
     [:div {:style "margin:.4rem 0"}

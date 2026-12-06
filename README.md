@@ -541,16 +541,17 @@ a one-shot command has no later read; `kajero get --verify ID` waits for
 the verdicts instead. A citation in a write is checked for existence only
 and never waits for verification.
 
-## Git commits and digest-pinned URLs as evidence
+## Git commits, digest-pinned URLs and GitHub links as evidence
 
-Two more kinds of evidence are checked when the operator configures them;
-without a configuration their items are plain text like any other.
+Three more kinds of evidence are checked when the operator configures
+them; without a configuration their items are plain text like any other.
 
 | Evidence item | Cites | Checked against |
 |---|---|---|
 | `git:<repository>@<commit>` | a commit by its full id (40 hex digits, or 64 in a SHA-256 repository) | the local clone the configuration names for the repository |
 | `<owner>/<repo>@<commit>` as the whole item | the same, for a configured repository | the same |
 | `url:<https URL>#sha256=<digest>` | the exact bytes the URL served | a fetch of the URL, only when fetching is turned on |
+| `https://github.com/<owner>/<repo>/pull/<n>` or `/issues/<n>` as the whole item | a pull request or an issue | the GitHub REST API at api.github.com, with the operator's read-only token |
 
 `KAJERO_EVIDENCE` names an EDN file that configures them, for `serve`,
 `mcp` and the command line:
@@ -559,7 +560,9 @@ without a configuration their items are plain text like any other.
 {:git {:repositories {"metio/kajero" {:path "/srv/git/kajero" :branch "origin/main"}}}
  :url {:fetch true
        :hosts #{"github.com" "raw.githubusercontent.com"}
-       :max-bytes 4194304 :timeout-ms 10000 :max-redirects 3}}
+       :max-bytes 4194304 :timeout-ms 10000 :max-redirects 3}
+ :github {:token-file "/etc/kajero/github-token"
+          :owners #{"metio"}}}
 ```
 
 A repository in evidence is a name the file maps to a clone, never a path,
@@ -589,6 +592,41 @@ digest it served) for other bytes, and `unverifiable` for anything else.
 Limits have ceilings (64 MiB, 60 s, 5 redirects), and an unknown key in
 the file refuses the start, so nothing in it can turn off https or the
 address check.
+
+A GitHub item is read only when it is exactly the URL of a pull request
+or an issue, with at most a trailing slash; a fragment such as
+`#issuecomment-1`, a query, a sub-page such as `/files` or surrounding
+prose leaves it plain text, because the check vouches for the pull
+request or issue and nothing it holds. The resolver asks
+`https://api.github.com/repos/<owner>/<repo>/pulls/<n>` (or `/issues/<n>`)
+and no other host: the same public-address check and pinned connection
+as for URLs, redirects only to api.github.com (a renamed repository, a
+transferred issue), at most `:max-bytes` (1 MiB, ceiling 4 MiB) within
+`:timeout-ms`. The token comes from `:token-file`, a file only its owner
+may read, whose first line is a read-only token (a fine-grained token
+with read access to the repositories' pull requests and issues is
+enough). It is read for every request, so it can be rotated in place,
+and it appears only in the Authorization header, never in a result,
+reason, log line or error. `:owners` limits the owners asked about; an
+item of another owner is `unverifiable` without a request.
+
+A pull request or issue is `verified` when GitHub answers it. A pull
+request's result carries `state` (`open` or `closed`), `merged`, and once
+merged `merge-commit`, plus `head`; a pull request closed without
+merging is `verified` with `merged` false, since the item cites it and
+does not claim a merge. An issue carries `state` and `state-reason`. It
+`failed` when GitHub answers 404 or 410, which GitHub also answers when
+the token cannot see a private repository. Anything else is
+`unverifiable`: a rate limit, a refused token, a server error, a body
+over the limit or a deadline. Requests go out one at a time, at least
+`:min-interval-ms` (1 s) apart. After a rate limit (429, or 403 with
+`Retry-After` or no requests left) nothing is sent until the wait GitHub
+named, at least a minute and at most an hour; once an answer leaves
+`:reserve` (100) or fewer requests of the hour, nothing is sent until the
+quota resets; after another failure the wait doubles from 30 s to 15
+minutes. Meanwhile results are `unverifiable` with `retry-at` and are
+reused only until then. A result is reused for `:ttl-ms` (ten minutes),
+a merged pull request for a day.
 
 The checks are advisory and never refuse a write. A read never waits for
 them: `kajero_get` and `/e/<id>.edn` list each checked item under

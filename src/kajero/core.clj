@@ -113,8 +113,9 @@
    kajero.tik/store-lookup.
 
    :evidence-config names the resolvers that check the other kinds of
-   evidence - Git commits, digest-pinned URLs - as a map or the path of an
-   EDN file (see kajero.evidence.config); :tik-verify :sync makes them
+   evidence - Git commits, digest-pinned URLs, GitHub pull requests and
+   issues - as a map or the path of an EDN file (see
+   kajero.evidence.config); :tik-verify :sync makes them
    check in the calling thread too. :resolvers replaces the resolvers it
    builds, for tests.
 
