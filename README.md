@@ -318,6 +318,89 @@ their EDN, `mcp` for the tools, or `http,mcp`. Without it, the server
 offers `http`, and `mcp` too when a token store or token file is given; a surface left
 out answers 404.
 
+## Operating the server
+
+`kajero serve` rate limits its clients, counts what it does for Prometheus,
+answers health checks and writes its log as text or JSON lines. None of it
+applies to stdio MCP, whose one client is the process that started it.
+
+### Rate limits
+
+Each limit is a token bucket: it holds at most its burst, refills at its rate,
+and every admitted request takes one token. Buckets refill on the monotonic
+clock, so changing the system time neither empties nor fills them.
+
+| Variable | Counts | Per | Default |
+|---|---|---|---|
+| `KAJERO_RATE_MCP_REQUESTS` | every authenticated request on `/mcp` | actor | `600/m,burst=120` |
+| `KAJERO_RATE_MCP_WRITES` | every call of a tool that writes, on top of its request | actor | `60/m,burst=30` |
+| `KAJERO_RATE_PAGES` | every request of the pages and their EDN | all pages together | `600/m,burst=120` |
+
+A value is `<count>/<s|m|h>`, optionally followed by `,burst=<n>` (the burst is
+the count when left out), or `off`. A malformed value fails the start. The
+actor is the one the request's bearer token maps to, never anything the client
+names, so one agent spending its budget leaves every other agent's alone.
+
+- A request over its actor's request budget is answered 429 before MCP reads
+  it, with `Retry-After` in seconds and the JSON-RPC error -32029, whose
+  `data` holds `reason` `rate-limited`, `limit` `mcp-requests` and
+  `retry_after_seconds`.
+- A tool call over its actor's write budget is a tool result with `isError`,
+  `refused` `rate-limited` and `retry_after_seconds`, and writes nothing.
+  `kajero_observe_many` counts as one write whatever its length.
+- A page request over the pages' budget is answered 429 with `Retry-After`.
+  The pages have no login yet, so they share one bucket.
+- Requests refused for their token are not limited: they carry no actor to
+  key a bucket on. At most 64 requests run on `/mcp` at once.
+- `/healthz`, `/readyz` and `/metrics` are never limited.
+
+### Health
+
+`GET /healthz` answers 200 while the server serves. `GET /readyz` answers 200
+when every check holds and 503 otherwise, one line per check (`notebook ok`,
+`tokens failed`): `notebook` (its store answers), and with MCP `skills` (the
+staged skill loads) and `tokens` (the token store reads, when one is
+configured). The answer names checks, never why one failed; the log says why.
+Neither needs a token.
+
+### Metrics
+
+With `KAJERO_METRICS_TOKEN_FILE`, `GET /metrics` answers the Prometheus text
+format to a request bearing that token; without it the endpoint answers 404.
+The file is read like the MCP token file: owner-only, at least 32 characters.
+The metrics token reads nothing else, and no MCP token reads the metrics. A
+scrape configuration names it as `authorization: {credentials_file: ...}`.
+
+| Metric | Labels |
+|---|---|
+| `kajero_http_requests_total` | `route`, `status` |
+| `kajero_http_request_duration_seconds` (histogram) | `route` |
+| `kajero_mcp_requests_total` | `actor` |
+| `kajero_mcp_tool_calls_total` | `tool`, `outcome` (`ok` or the refusal reason: `secret`, `stale-base`, `rate-limited`, `unknown-parameter`, ...) |
+| `kajero_mcp_tool_call_duration_seconds` (histogram) | `tool` |
+| `kajero_auth_refusals_total` | `reason` (`origin`, `no-token`, `unknown`, `revoked`, `key-not-granted`, `store-unreadable`) |
+| `kajero_rate_limited_total` | `limit`, `actor` (empty for the pages) |
+| `kajero_metrics_refusals_total` | |
+| `kajero_entries`, `kajero_records`, `kajero_warm_up_ready` | |
+| `kajero_jvm_heap_used_bytes`, `kajero_process_start_time_seconds` | |
+
+A route is a fixed name (`mcp`, `home`, `view`, `entry`, `page`, `edn`, ...),
+never a path, so no entry id or query reaches a label. Every label value is
+one the server chose, and a value that is not a short identifier is written
+as `other`. The metrics never hold an entry's title or content, a selector or
+a token; they do name actors, which is why they need a token.
+
+### Log
+
+The server logs one line per request (method, path without its query, status,
+milliseconds and the actor of an authenticated MCP request), each refused
+bearer token with its reason and, when it named a record, the token id and
+actor, and every internal error with its stack trace. `KAJERO_LOG_FORMAT=json`
+writes each line as one JSON object with `ts`, `level`, `event`, `msg` and the
+event's fields (`method`, `path`, `route`, `status`, `ms`, `actor`, `reason`,
+`token-id`); kajero's own warnings become events named `message`. No line
+holds a token, a header, a query, a request body or an entry's content.
+
 ## Reading the notebook from tools
 
 The pages answer with EDN instead of HTML when the path ends in `.edn`, for
@@ -793,6 +876,13 @@ The toolchain comes from breto: `eval "$(breto env)"`, then `bb test` and
 `bb lint`.
 
 ## Upgrading
+
+### 2026.12.6
+
+`kajero serve` rate limits `/mcp` per actor and the pages as a whole by
+default (see [Rate limits](#rate-limits)). A client over a budget gets 429 or
+a `rate-limited` tool error where it used to be served. Raise a budget with
+its variable, or set it to `off` to serve as before.
 
 ### 2026.11.30
 

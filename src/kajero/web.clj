@@ -17,7 +17,11 @@
             [kajero.checkpoint :as checkpoint]
             [kajero.core :as k]
             [kajero.data :as data]
+            [kajero.limits :as limits]
+            [kajero.log :as log]
             [kajero.mcp :as mcp]
+            [kajero.metrics :as metrics]
+            [kajero.ops :as ops]
             [kajero.print :as kp]
             [kajero.provenance :as provenance]
             [kajero.skills :as skills]
@@ -790,28 +794,32 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
       (throw (ex-info "KAJERO_SURFACES=mcp needs KAJERO_MCP_TOKENS or KAJERO_MCP_TOKEN_FILE" {})))
     s))
 
-(defn- log!
-  "A line on stderr, which the service hands to the journal."
-  [& parts]
-  (binding [*out* *err*] (apply println parts)))
+(defn request-event
+  "The log event of one request: method, path without its query, its
+   route, status, milliseconds and, for an authenticated MCP request, the
+   actor its token maps to. The query is left out so search words stay
+   out of the log, and no header is logged, so a token never is."
+  [method path status ms actor]
+  {:event "http-request" :level "info"
+   :msg (str/join " " (cond-> [method path status (str ms "ms")] actor (conj (str "actor=" actor))))
+   :method method :path path :route (ops/route path) :status status :ms ms :actor actor})
 
 (defn- log-request!
-  "One line per request: method, path without its query, status,
-   milliseconds and, for an authenticated MCP request, the actor its token
-   maps to. The query is left out so search words stay out of the log, and
-   no header is logged, so a token never is."
   [^HttpExchange ex status started actor]
-  (apply log! (.getRequestMethod ex) (.getRawPath (.getRequestURI ex)) status
-         (str (quot (- (System/nanoTime) started) 1000000) "ms")
-         (when actor [(str "actor=" actor)])))
+  (log/emit! (request-event (.getRequestMethod ex) (.getRawPath (.getRequestURI ex)) status
+                            (quot (- (System/nanoTime) (long started)) 1000000) actor)))
 
 (defn- log-error!
   "An internal error with its stack trace; the client sees only the message,
    so this is the server's record of it."
   [^HttpExchange ex ^Throwable t]
-  (let [trace (java.io.StringWriter.)]
+  (let [trace (java.io.StringWriter.)
+        method (.getRequestMethod ex)
+        path (.getRawPath (.getRequestURI ex))]
     (.printStackTrace t (java.io.PrintWriter. trace))
-    (log! "internal error on" (.getRequestMethod ex) (.getRawPath (.getRequestURI ex)) "\n" (str trace))))
+    (log/emit! {:event "internal-error" :level "error"
+                :msg (str/join " " ["internal error on" method path "\n" (str trace)])
+                :method method :path path :route (ops/route path) :trace (str trace)})))
 
 (defn mcp-config
   "What /mcp serves with for the notebook `nb`, from the environment `env`
@@ -839,6 +847,9 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
     (when-not (or store legacy)
       (throw (ex-info "MCP needs KAJERO_MCP_TOKENS or KAJERO_MCP_TOKEN_FILE" {})))
     {:authenticate (tokens/authenticator {:store store :legacy legacy :verifier (:verifier nb)})
+     ;; ready while the token store reads, as a request would read it
+     :checks (cond-> [["skills" #(do @skills/served true)]]
+               store (conj ["tokens" #(do (tokens/records store) true)]))
      :writer (:writer legacy)
      :sign-as (if (env "KAJERO_MCP_ACTOR")
                 {:actor (env "KAJERO_MCP_ACTOR") :key (env "KAJERO_MCP_KEY")}
@@ -846,21 +857,57 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
      :store? (some? store)
      :legacy? (some? legacy)}))
 
+(defn- too-many-page-requests
+  "The 429 answer of a page request over the pages' budget."
+  [denied]
+  {:status 429
+   :headers {"Content-Type" "text/plain; charset=utf-8"
+             "Retry-After" (str (limits/retry-after-seconds denied))}
+   :body "too many requests to the pages; retry after the seconds Retry-After names\n"})
+
+(defn operations
+  "What `start!` serves operators with, from the environment `env`: the
+   rate limits of kajero.limits, an empty metrics registry over the gauges
+   of `nb`, and the token of /metrics (see kajero.ops). A malformed limit
+   or an insecure token file fails the start."
+  [nb env]
+  {:limiter (limits/limiter (limits/budgets env))
+   :metrics (metrics/registry (ops/gauges nb (System/currentTimeMillis)))
+   :metrics-token (ops/metrics-token env)})
+
 (defn start!
   "Starts the server on 127.0.0.1:`port`; returns it, for `.stop`. With
    `mcp`, it also serves MCP on /mcp (kajero.mcp/http-endpoint);
-   with `pages?` false, it serves nothing but that. `mcp` is what
-   kajero.mcp/http-endpoint takes, as `mcp-config` returns it."
-  ^HttpServer [nb writer port & [mcp pages?]]
+   with `pages?` false, it serves nothing but that and the operator
+   endpoints. `mcp` is what kajero.mcp/http-endpoint takes, as
+   `mcp-config` returns it.
+
+   `ops` holds what `operations` returns: :limiter, the rate limits of
+   /mcp and the pages; :metrics, the registry every request is counted
+   in; :metrics-token, which serves /metrics to a request bearing it.
+   Without `ops` the limits are kajero.limits/defaults, the registry is
+   new, and /metrics is not served. /healthz and /readyz are always
+   served and never limited."
+  ^HttpServer [nb writer port & [mcp pages? ops]]
   (let [token (.formatHex (HexFormat/of) (let [b (byte-array 24)] (.nextBytes (SecureRandom.) b) b))
-        mcp-endpoint (when mcp (mcp/http-endpoint nb (assoc mcp :port port)))
+        {:keys [limiter metrics-token] reg :metrics} (merge {:limiter (limits/limiter limits/defaults)
+                                                             :metrics (metrics/registry (ops/gauges nb (System/currentTimeMillis)))}
+                                                            ops)
+        mcp-endpoint (when mcp (mcp/http-endpoint nb (assoc mcp :port port :limiter limiter :metrics reg)))
+        checks (into (ops/notebook-checks nb) (:checks mcp))
         cfg (guard-config port)
-        route (fn [request]
+        route (fn [{:keys [path] :as request}]
                 (cond
-                  (= "/mcp" (:path request)) (when mcp-endpoint
-                                               (mcp-endpoint (assoc request :body (:raw request))))
+                  (= "/healthz" path) (ops/healthz request)
+                  (= "/readyz" path) (ops/readyz checks request)
+                  (= "/metrics" path) (ops/metrics-response reg metrics-token request)
+                  (= "/mcp" path) (when mcp-endpoint
+                                    (mcp-endpoint (assoc request :body (:raw request))))
                   (false? pages?) nil
-                  :else (respond nb writer token request)))
+                  :else (if-let [denied (limits/take! limiter :pages "")]
+                          (do (metrics/inc! reg "kajero_rate_limited_total" {:limit :pages :actor ""})
+                              (too-many-page-requests denied))
+                          (respond nb writer token request))))
         server (HttpServer/create (InetSocketAddress. "127.0.0.1" (int port)) 0)]
     ;; One virtual thread per request, so a slow request - a full search,
     ;; a page citing many tik tickets - never holds up the others. The
@@ -886,6 +933,10 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                                          (send! ex {:status 500 :body (str "internal error: " (ex-message t))})
                                          500)
                                        (finally (.close ex)))]
+                          (let [route-name (ops/route (.getRawPath (.getRequestURI ex)))]
+                            (metrics/inc! reg "kajero_http_requests_total" {:route route-name :status status})
+                            (metrics/observe! reg "kajero_http_request_duration_seconds" {:route route-name}
+                                              (/ (double (- (System/nanoTime) started)) 1e9)))
                           (log-request! ex status started @actor)))))
     (.start server)
     server))
@@ -894,6 +945,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
   "kajero serve: the pages, and MCP on /mcp with KAJERO_MCP_TOKENS or KAJERO_MCP_TOKEN_FILE, on 127.0.0.1:KAJERO_PORT."
   [& _]
   (let [env #(not-empty (System/getenv %))
+        _ (log/configure! (log/format-of (env "KAJERO_LOG_FORMAT")))
         port (Long/parseLong (or (env "KAJERO_PORT") "7270"))
         store {:dir (env "KAJERO_DIR") :path (or (env "KAJERO_DB") "notes.db")}
         nb (k/notebook (assoc store
@@ -905,13 +957,14 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                               ;; by verify-in-background!, while we answer
                               :warm-up :background))
         offered (surfaces (env "KAJERO_SURFACES") (some? (or (env "KAJERO_MCP_TOKENS") (env "KAJERO_MCP_TOKEN_FILE"))))
-        mcp (when (offered "mcp") (mcp-config nb env))]
+        mcp (when (offered "mcp") (mcp-config nb env))
+        ops (operations nb env)]
     ;; A staged skill MCP cannot serve is a broken build: fail the start
     ;; instead of the first request.
     (when mcp @skills/served)
     (k/keep-flushing! nb)
     (k/keep-checkpointing! nb)
-    (start! nb {:actor (env "KAJERO_ACTOR") :key (env "KAJERO_KEY")} port mcp (contains? offered "http"))
+    (start! nb {:actor (env "KAJERO_ACTOR") :key (env "KAJERO_KEY")} port mcp (contains? offered "http") ops)
     ;; The index answers the current revisions from memory, so the
     ;; checkpoint warm-up and the verdicts run on a second thread.
     (k/verify-in-background! nb)
@@ -922,4 +975,8 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                                  (str/join " and " (cond-> []
                                                      (:store? mcp) (conj "per-agent tokens")
                                                      (:legacy? mcp) (conj "the token of KAJERO_MCP_TOKEN_FILE")))
-                                 ")"))))))
+                                 ")"))
+                  "; rate limits "
+                  (str/join ", " (for [[k b] (sort-by key (:budgets (:limiter ops)))]
+                                   (str (name k) " " (limits/describe b))))
+                  (when (:metrics-token ops) "; /metrics with KAJERO_METRICS_TOKEN_FILE")))))

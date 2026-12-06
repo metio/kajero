@@ -45,6 +45,9 @@
             [kajero.checkpoint :as checkpoint]
             [kajero.core :as k]
             [kajero.data :as data]
+            [kajero.limits :as limits]
+            [kajero.log :as log]
+            [kajero.metrics :as metrics]
             [kajero.print :as kp]
             [kajero.skills :as skills]
             [kajero.tokens :as tokens]))
@@ -227,9 +230,10 @@
    findings that name where it sits without its text. briko's refusals of
    arguments carry their reason too, such as unknown-parameter."
   [e]
-  (let [{:keys [reason current]} (ex-data e)]
+  (let [{:keys [reason current retry-after-seconds]} (ex-data e)]
     (cond-> {:refused (some-> reason name) :message (ex-message e)}
       current (assoc :current current)
+      retry-after-seconds (assoc :retry_after_seconds retry-after-seconds)
       (= :kajero/secret reason) (merge (select-keys (ex-data e) [:field :rule :findings])))))
 
 (defn- refusal-text
@@ -259,9 +263,27 @@
    skill files change only with a new build."
   {:ttlMs 300000 :cacheScope "public"})
 
-(def ^:private read-only-tools
+(def read-only-tools
+  "The tools that only read; every other tool writes a record."
   #{"kajero_search" "kajero_get" "kajero_history" "kajero_labels" "kajero_checkpoint"
     "kajero_verify_citations"})
+
+(def ^:private tool-names (set (map :name tools)))
+
+(defn- outcome
+  "The outcome of a refused call as the metrics name it: its reason."
+  [e]
+  (or (some-> (:reason (ex-data e)) name) "refused"))
+
+(defn- rate-limited!
+  "Throws the refusal of a write over its actor's budget, `denied` as
+   kajero.limits/take! returned it."
+  [denied]
+  (let [secs (limits/retry-after-seconds denied)]
+    (refuse! :kajero/rate-limited
+             (str "this actor wrote faster than its write budget allows; wait " secs
+                  " s (retry_after_seconds) and send the call again")
+             {:retry-after-seconds secs})))
 
 (defn- annotations
   "The annotations of the tool `tool-name`. A writer is not destructive:
@@ -278,14 +300,40 @@
    correct the call, also logged at warning. Searches and reads count for
    the request's session while kajero.usage keeps it live: the stdio
    connection, or the legacy HTTP session; a modern request over HTTP
-   belongs to none."
-  [nb writer tool-name]
+   belongs to none.
+
+   `admit`, when given, is asked before a tool that writes runs: nil lets
+   it run, {:retry-after-ms n} refuses it as rate-limited with
+   retry_after_seconds, and nothing is written. Every call is counted in
+   the registry `reg` by tool and outcome and timed."
+  [nb writer tool-name admit reg]
   (fn [args request]
-    (try
-      {:text (result-text (call-tool nb writer (k/live-session nb (:session request)) tool-name args))}
-      (catch clojure.lang.ExceptionInfo e
-        (logging/log! request "warning" {:tool tool-name :refused (refusal e)} {:logger "kajero"})
-        {:text (refusal-text e) :error? true}))))
+    (metrics/time!
+     reg "kajero_mcp_tool_call_duration_seconds" {:tool tool-name}
+     (fn []
+       (try
+         (when-let [denied (and admit (not (read-only-tools tool-name)) (admit tool-name))]
+           (metrics/inc! reg "kajero_rate_limited_total" {:limit :mcp-writes :actor (:actor writer)})
+           (rate-limited! denied))
+         (let [text (result-text (call-tool nb writer (k/live-session nb (:session request)) tool-name args))]
+           (metrics/inc! reg "kajero_mcp_tool_calls_total" {:tool tool-name :outcome "ok"})
+           {:text text})
+         (catch clojure.lang.ExceptionInfo e
+           (metrics/inc! reg "kajero_mcp_tool_calls_total" {:tool tool-name :outcome (outcome e)})
+           (logging/log! request "warning" {:tool tool-name :refused (refusal e)} {:logger "kajero"})
+           {:text (refusal-text e) :error? true}))))))
+
+(defn- argument-refusal
+  "briko's :refusal of arguments that do not fit a tool's input schema:
+   the refusal's JSON text, counted in `reg` under the tool and the
+   reason."
+  [reg]
+  (fn [e]
+    (let [{:keys [tool reason]} (ex-data e)]
+      (metrics/inc! reg "kajero_mcp_tool_calls_total"
+                    {:tool (if (tool-names tool) tool "unknown")
+                     :outcome (or (some-> reason name) "refused")}))
+    (refusal-text e)))
 
 (defn manifest-signer
   "The skill catalog's :sign for `writer`: a manifest entry to the _meta
@@ -298,7 +346,9 @@
    writing as `writer` {:actor :key}, each the real implementation: the
    skill catalog the build put on the classpath, the writer's manifest
    signer, a session registry whose ids are kajero.usage sessions, an
-   in-flight registry and a log limiter."
+   in-flight registry and a log limiter. Over HTTP, kajero.mcp/http-endpoint
+   adds :admit, the write budget of the writer, and :metrics, the
+   registry calls are counted in."
   [nb writer]
   {:nb nb
    :writer writer
@@ -313,9 +363,9 @@
    skills of `catalog` signed by `sign`, logging and cancellation. The
    skill methods exist only when the catalog holds a skill, so without
    one they answer -32601 like any unknown method. `opts` as `options`
-   returns them; :catalog, :sessions, :inflight and :limiter are
-   optional."
-  [{:keys [nb writer catalog sign sessions inflight limiter]}]
+   returns them; :catalog, :sessions, :inflight, :limiter, :admit and
+   :metrics are optional."
+  [{:keys [nb writer catalog sign sessions inflight limiter admit metrics]}]
   (rpc/server
    {:server-info server-info
     :cache cache-hints
@@ -323,9 +373,9 @@
     :features (cond-> [(rpc/tools (mapv (fn [{tool-name :name :as t}]
                                           (assoc t
                                                  :annotations (annotations tool-name)
-                                                 :call (tool-call nb writer tool-name)))
+                                                 :call (tool-call nb writer tool-name admit metrics)))
                                         tools)
-                                  {:refusal refusal-text})
+                                  {:refusal (argument-refusal metrics)})
                        (logging/feature (cond-> {} sessions (assoc :sessions sessions) limiter (assoc :limiter limiter)))]
                 catalog (conj (sc/feature catalog {:sign sign}))
                 inflight (conj (inflight/feature inflight)))}))
@@ -371,10 +421,26 @@
 
 ;; ------------------------------------------------------------ over HTTP
 
-(defn- log-line!
-  "A line on stderr, which the service hands to the journal."
-  [line]
-  (binding [*out* *err*] (println line)))
+(defn- log-event!
+  "An event of the server's log - see kajero.log."
+  [event]
+  (log/emit! event))
+
+(defn- too-many-requests
+  "The 429 answer of a request over its actor's request budget, `denied`
+   as kajero.limits/take! returned it: Retry-After in seconds, and a
+   JSON-RPC error without an id, since the request was not read, whose
+   data names the reason and the seconds to wait."
+  [denied]
+  (let [secs (limits/retry-after-seconds denied)]
+    {:status 429
+     :headers {"Content-Type" "application/json" "Retry-After" (str secs)}
+     :body (bj/write-string {:jsonrpc "2.0" :id nil
+                             :error {:code -32029
+                                     :message (str "rate limited: this actor sent requests faster than its budget allows; retry after "
+                                                   secs " s")
+                                     :data {:reason "rate-limited" :limit "mcp-requests"
+                                            :retry_after_seconds secs}}})}))
 
 (defn http-endpoint
   "The handler of /mcp, MCP's Streamable HTTP transport through
@@ -393,7 +459,19 @@
    A refused token is answered 401 with `WWW-Authenticate: Bearer` and the
    same fixed body whatever the reason, so a client learns nothing about
    which tokens exist; the reason, and the token's id and actor when it
-   named a record, go to `log` (stderr unless given), never the token.
+   named a record, go to `log` as an event of kajero.log (the server's
+   log unless given), never the token, and are counted in `metrics` by
+   reason.
+
+   `limiter` (kajero.limits) rate limits per actor: an authenticated
+   request over the actor's :mcp-requests budget is answered 429 with
+   Retry-After before MCP reads it, and a tool that writes over the
+   actor's :mcp-writes budget is refused as a tool error with reason
+   rate-limited and retry_after_seconds. Without a limiter nothing is
+   limited. Unauthenticated requests are not limited: they carry no
+   principal to key a bucket on, and a shared bucket would let one client
+   lock every other out; each costs a digest and a scan, and the
+   in-flight registry bounds how many run at once.
 
    Every writer gets its own MCP server and its own session registry, so
    a session one agent opened answers 404 to every other agent. The skill
@@ -416,17 +494,18 @@
    without a session runs in a scope of its own, so two clients sending
    the same id neither collide nor cancel each other."
   ([nb cfg] (http-endpoint nb cfg nil))
-  ([nb {:keys [token writer port authenticate sign-as log] :or {log log-line!}} overrides]
+  ([nb {:keys [token writer port authenticate sign-as log limiter metrics] :or {log log-event!}} overrides]
    (let [authenticate (or authenticate
                           (tokens/authenticator {:legacy {:token (loopback/token token) :writer writer}
                                                  :verifier (:verifier nb)}))
-         {:keys [inflight] :as base} (merge (options nb (or sign-as writer)) overrides)
+         {:keys [inflight] :as base} (merge (options nb (or sign-as writer)) {:metrics metrics} overrides)
          origin (loopback/config {:host "127.0.0.1" :port port})
          build (fn [w]
                  (let [sessions (if (contains? overrides :sessions)
                                   (:sessions overrides)
                                   (session/registry {:new-id #(k/start-session! nb)}))]
-                   (http/handler (server (assoc base :writer w :sessions sessions))
+                   (http/handler (server (assoc base :writer w :sessions sessions
+                                                :admit (fn [_] (limits/take! limiter :mcp-writes (:actor w)))))
                                  (cond-> {:guard (constantly nil)
                                           :max-message-bytes max-message-bytes
                                           :sessions sessions}
@@ -436,12 +515,20 @@
                        (or (get @handlers w)
                            (get (swap! handlers #(if (contains? % w) % (assoc % w (build w)))) w)))]
      (fn [request]
-       (or (loopback/origin-refusal origin request)
-           (let [who (authenticate (get-in request [:headers "authorization"]))]
-             (if-let [w (:writer who)]
-               (assoc ((handler-for w) request) :kajero/actor (:actor w))
-               (do (log (tokens/refusal-line who))
-                   (:bearer loopback/refusals)))))))))
+       (if-let [refused (loopback/origin-refusal origin request)]
+         (do (metrics/inc! metrics "kajero_auth_refusals_total" {:reason "origin"})
+             refused)
+         (let [who (authenticate (get-in request [:headers "authorization"]))]
+           (if-let [{:keys [actor] :as w} (:writer who)]
+             (do (metrics/inc! metrics "kajero_mcp_requests_total" {:actor actor})
+                 (assoc (if-let [denied (limits/take! limiter :mcp-requests actor)]
+                          (do (metrics/inc! metrics "kajero_rate_limited_total" {:limit :mcp-requests :actor actor})
+                              (too-many-requests denied))
+                          ((handler-for w) request))
+                        :kajero/actor actor))
+             (do (metrics/inc! metrics "kajero_auth_refusals_total" {:reason (:refused who)})
+                 (log (tokens/refusal-event who))
+                 (:bearer loopback/refusals)))))))))
 
 (defn -main
   "kajero mcp: the MCP server over stdio for the notebook KAJERO_DIR or

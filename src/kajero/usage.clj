@@ -33,7 +33,9 @@
   (:require [briko.edn :as bedn]
             [briko.fs :as bfs]
             [clojure.edn :as edn]
-            [clojure.java.io :as io])
+            [clojure.java.io :as io]
+            [clojure.string :as str]
+            [kajero.log :as log])
   (:import (java.io File)
            (java.security SecureRandom)
            (java.sql Connection PreparedStatement ResultSet)
@@ -79,9 +81,9 @@
   (str (.minusDays (LocalDate/parse d) (long n))))
 
 (defn log!
-  "A line on stderr, which the service hands to the journal."
+  "A line of the server's log - see kajero.log."
   [& parts]
-  (binding [*out* *err*] (apply println parts)))
+  (log/emit! {:event "message" :level "warning" :msg (str/join " " parts)}))
 
 (defprotocol Log
   (add! [log day counts]

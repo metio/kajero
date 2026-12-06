@@ -40,6 +40,20 @@ bb kajero search 'label:system=calico not disputed'   # from a checkout
 
 Never write as another actor.
 
+The service rate limits each actor on `/mcp`, so a runaway session spends
+its own budget and nobody else's. Over the request budget, the HTTP answer
+is 429 with a `Retry-After` header in seconds and a JSON-RPC error
+(-32029) whose `data` holds `reason` `rate-limited` and
+`retry_after_seconds`; nothing ran. Over the write budget (every tool but
+`kajero_search`, `kajero_get`, `kajero_history`, `kajero_labels`,
+`kajero_checkpoint` and `kajero_verify_citations`), the call is a tool error with `refused`
+`rate-limited` and `retry_after_seconds`, and nothing was written; reads
+still work meanwhile. Either way, wait the seconds it names, then send the
+same call once more. Never retry in a tight loop, and never switch to
+another agent's token to get around it. A limit you keep hitting means the
+work should batch its writes (`kajero_observe_many` takes up to 500
+observations as one write), or the operator should raise the budget.
+
 An operator issues and revokes the tokens with `kajero token issue ACTOR
 --key FILE`, `kajero token list` and `kajero token revoke ID` (store in
 `KAJERO_MCP_TOKENS`, actors file in `KAJERO_ACTORS`). A new token is shown

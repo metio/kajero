@@ -387,3 +387,11 @@
   (str "mcp: refused a bearer token: " (name refused)
        (when id (str " (token " id " of " actor ")"))
        (when message (str ": " message))))
+
+(defn refusal-event
+  "The event of kajero.log for a refused authentication: `refusal-line`
+   as its text, and the reason, token id and actor as fields. Never the
+   token."
+  [{:keys [refused id actor] :as who}]
+  {:event "mcp-auth-refused" :level "warning" :msg (refusal-line who)
+   :reason (name refused) :token-id (when (string? id) id) :actor actor})
