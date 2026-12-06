@@ -22,7 +22,8 @@
   "Usage: kajero serve | mcp | <command> [args]
 
   serve       the pages on http://127.0.0.1:7270 (KAJERO_PORT), and MCP on
-              /mcp when KAJERO_MCP_TOKEN_FILE names a token file
+              /mcp when KAJERO_MCP_TOKENS names a token store or
+              KAJERO_MCP_TOKEN_FILE a token file
   mcp         the MCP server over stdio
   help        this text
 

@@ -19,7 +19,8 @@
             [kajero.data :as data]
             [kajero.mcp :as mcp]
             [kajero.print :as kp]
-            [kajero.skills :as skills])
+            [kajero.skills :as skills]
+            [kajero.tokens :as tokens])
   (:import (com.sun.net.httpserver HttpExchange HttpHandler HttpServer)
            (java.net InetSocketAddress URLDecoder URLEncoder)
            (java.nio.charset StandardCharsets)
@@ -776,7 +777,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
 
 (defn surfaces
   "What a server offers: the names in `given` (comma-separated http and
-   mcp), else http, plus mcp when MCP has a token."
+   mcp), else http, plus mcp when MCP has a token file or a token store."
   [given token?]
   (let [s (if (str/blank? given)
             (cond-> #{"http"} token? (conj "mcp"))
@@ -784,7 +785,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
     (when-let [unknown (seq (remove #{"http" "mcp"} s))]
       (throw (ex-info (str "KAJERO_SURFACES knows http and mcp, not " (str/join "," unknown)) {})))
     (when (and (s "mcp") (not token?))
-      (throw (ex-info "KAJERO_SURFACES=mcp needs KAJERO_MCP_TOKEN_FILE" {})))
+      (throw (ex-info "KAJERO_SURFACES=mcp needs KAJERO_MCP_TOKENS or KAJERO_MCP_TOKEN_FILE" {})))
     s))
 
 (defn- log!
@@ -793,11 +794,14 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
   (binding [*out* *err*] (apply println parts)))
 
 (defn- log-request!
-  "One line per request: method, path without its query, status and
-   milliseconds. The query is left out so search words stay out of the log."
-  [^HttpExchange ex status started]
-  (log! (.getRequestMethod ex) (.getRawPath (.getRequestURI ex)) status
-        (str (quot (- (System/nanoTime) started) 1000000) "ms")))
+  "One line per request: method, path without its query, status,
+   milliseconds and, for an authenticated MCP request, the actor its token
+   maps to. The query is left out so search words stay out of the log, and
+   no header is logged, so a token never is."
+  [^HttpExchange ex status started actor]
+  (apply log! (.getRequestMethod ex) (.getRawPath (.getRequestURI ex)) status
+         (str (quot (- (System/nanoTime) started) 1000000) "ms")
+         (when actor [(str "actor=" actor)])))
 
 (defn- log-error!
   "An internal error with its stack trace; the client sees only the message,
@@ -808,19 +812,43 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
     (log! "internal error on" (.getRequestMethod ex) (.getRawPath (.getRequestURI ex)) "\n" (str trace))))
 
 (defn mcp-config
-  "What /mcp serves with, from the environment `env` (a function of a
-   variable's name): the bearer token in the file KAJERO_MCP_TOKEN_FILE
-   names, read by briko.loopback/read-token-file, which refuses a file its
-   group or others can reach and a token shorter than 32 characters, and
-   the writer KAJERO_MCP_ACTOR and KAJERO_MCP_KEY name."
-  [env]
-  {:token (loopback/read-token-file (env "KAJERO_MCP_TOKEN_FILE"))
-   :writer {:actor (env "KAJERO_MCP_ACTOR") :key (env "KAJERO_MCP_KEY")}})
+  "What /mcp serves with for the notebook `nb`, from the environment `env`
+   (a function of a variable's name):
+   - KAJERO_MCP_TOKENS, the token store of per-agent tokens (see
+     kajero.tokens), read once here so a missing or insecure store fails
+     the start, and again whenever it changes;
+   - KAJERO_MCP_TOKEN_FILE, the single bearer token of a server that has
+     not moved to per-agent tokens, read by briko.loopback/read-token-file,
+     which refuses a file its group or others can reach and a token
+     shorter than 32 characters; it writes as KAJERO_MCP_ACTOR, signed
+     with KAJERO_MCP_KEY.
+   Either or both may be set; a token of the store writes as its own
+   actor. The skill manifest is signed as KAJERO_MCP_ACTOR when it is
+   set, else as the pages' KAJERO_ACTOR."
+  [nb env]
+  (let [store-path (env "KAJERO_MCP_TOKENS")
+        token-file (env "KAJERO_MCP_TOKEN_FILE")
+        legacy (when token-file
+                 {:token (loopback/read-token-file token-file)
+                  :writer {:actor (env "KAJERO_MCP_ACTOR") :key (env "KAJERO_MCP_KEY")}})
+        store (when store-path
+                (tokens/read-store store-path)
+                (tokens/source store-path))]
+    (when-not (or store legacy)
+      (throw (ex-info "MCP needs KAJERO_MCP_TOKENS or KAJERO_MCP_TOKEN_FILE" {})))
+    {:authenticate (tokens/authenticator {:store store :legacy legacy :verifier (:verifier nb)})
+     :writer (:writer legacy)
+     :sign-as (if (env "KAJERO_MCP_ACTOR")
+                {:actor (env "KAJERO_MCP_ACTOR") :key (env "KAJERO_MCP_KEY")}
+                {:actor (env "KAJERO_ACTOR") :key (env "KAJERO_KEY")})
+     :store? (some? store)
+     :legacy? (some? legacy)}))
 
 (defn start!
   "Starts the server on 127.0.0.1:`port`; returns it, for `.stop`. With
-   `mcp` {:token :writer}, it also serves MCP on /mcp (kajero.mcp/http-endpoint);
-   with `pages?` false, it serves nothing but that."
+   `mcp`, it also serves MCP on /mcp (kajero.mcp/http-endpoint);
+   with `pages?` false, it serves nothing but that. `mcp` is what
+   kajero.mcp/http-endpoint takes, as `mcp-config` returns it."
   ^HttpServer [nb writer port & [mcp pages?]]
   (let [token (.formatHex (HexFormat/of) (let [b (byte-array 24)] (.nextBytes (SecureRandom.) b) b))
         mcp-endpoint (when mcp (mcp/http-endpoint nb (assoc mcp :port port)))
@@ -840,10 +868,12 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                     (reify HttpHandler
                       (handle [_ ex]
                         (let [started (System/nanoTime)
+                              actor (volatile! nil)
                               status (try
                                        (let [response (or (handle cfg max-body route (exchange->request ex) (.getRequestBody ex))
                                                           {:status 404 :body (layout {:title "Not found"} [:h1 "Not found"]
                                                                                      [:p.empty "No such page or entry."])})]
+                                         (vreset! actor (:kajero/actor response))
                                          (send! ex response)
                                          (:status response 200))
                                        ;; The HTTP boundary: any failure, an Error included,
@@ -854,12 +884,12 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                                          (send! ex {:status 500 :body (str "internal error: " (ex-message t))})
                                          500)
                                        (finally (.close ex)))]
-                          (log-request! ex status started)))))
+                          (log-request! ex status started @actor)))))
     (.start server)
     server))
 
 (defn -main
-  "kajero serve: the pages, and MCP on /mcp with KAJERO_MCP_TOKEN_FILE, on 127.0.0.1:KAJERO_PORT."
+  "kajero serve: the pages, and MCP on /mcp with KAJERO_MCP_TOKENS or KAJERO_MCP_TOKEN_FILE, on 127.0.0.1:KAJERO_PORT."
   [& _]
   (let [env #(not-empty (System/getenv %))
         port (Long/parseLong (or (env "KAJERO_PORT") "7270"))
@@ -872,9 +902,8 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                               ;; the checkpoint is read and the tree built
                               ;; by verify-in-background!, while we answer
                               :warm-up :background))
-        token-file (env "KAJERO_MCP_TOKEN_FILE")
-        offered (surfaces (env "KAJERO_SURFACES") (some? token-file))
-        mcp (when (offered "mcp") (mcp-config env))]
+        offered (surfaces (env "KAJERO_SURFACES") (some? (or (env "KAJERO_MCP_TOKENS") (env "KAJERO_MCP_TOKEN_FILE"))))
+        mcp (when (offered "mcp") (mcp-config nb env))]
     ;; A staged skill MCP cannot serve is a broken build: fail the start
     ;; instead of the first request.
     (when mcp @skills/served)
@@ -887,4 +916,8 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
     (println (str "kajero on http://127.0.0.1:" port ":"
                   (when (offered "http") " pages")
                   (when (= 2 (count offered)) " and")
-                  (when mcp " MCP on /mcp")))))
+                  (when mcp (str " MCP on /mcp ("
+                                 (str/join " and " (cond-> []
+                                                     (:store? mcp) (conj "per-agent tokens")
+                                                     (:legacy? mcp) (conj "the token of KAJERO_MCP_TOKEN_FILE")))
+                                 ")"))))))

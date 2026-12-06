@@ -17,8 +17,12 @@
      KAJERO_CHECKPOINT_PUBKEY, KAJERO_CHECKPOINT_DIR
                      the pinned checkpoint key and where checkpoints live -
                      see kajero.checkpoint/settings; the command line reads
-                     checkpoints and never signs one"
+                     checkpoints and never signs one
+     KAJERO_MCP_TOKENS
+                     the token store `token issue|list|revoke` change (see
+                     kajero.tokens); they open no notebook"
   (:require [briko.cli :as cli]
+            [briko.fs :as bfs]
             [briko.json :as bj]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -26,7 +30,8 @@
             [kajero.core :as k]
             [kajero.data :as data]
             [kajero.print :as kp]
-            [kajero.skills :as skills])
+            [kajero.skills :as skills]
+            [kajero.tokens :as tokens])
   (:gen-class))
 
 (def ^:private option-specs
@@ -47,6 +52,9 @@
    :since {:name :since :ref "DAY" :coerce #(re-matches #"[0-9]{4}-[0-9]{2}-[0-9]{2}" %)}
    :min {:name :min :ref "N" :coerce #(when (re-matches #"[1-9][0-9]{0,8}" %) (parse-long %))}
    :root {:name :root :ref "DIR"}
+   :key {:name :key :ref "FILE"}
+   :note {:name :note :ref "TEXT"}
+   :token-file {:name :token-file :ref "FILE"}
    :verify {:name :verify :coerce :boolean}})
 
 (def ^:private commands
@@ -83,7 +91,13 @@
    {:path ["skill" "verify"] :args "[FILE]" :max-args 1 :options [:root]
     :desc (str "check the manifest signature of every skill entry in FILE (JSON or EDN: an entry, a skills/list"
                " or skills/get result or response; - or none reads stdin) against KAJERO_ACTORS, and with DIR,"
-               " a directory of skill directories, each file's bytes; exits 1 unless every entry verifies")}])
+               " a directory of skill directories, each file's bytes; exits 1 unless every entry verifies")}
+   {:path ["token" "issue"] :args "ACTOR" :max-args 1 :options [:key :note :token-file]
+    :desc (str "a new MCP bearer token for ACTOR, who signs with the private key FILE, which KAJERO_ACTORS must"
+               " grant to ACTOR; the token is printed once (or written to a new owner-only --token-file) and never again")}
+   {:path ["token" "list"] :max-args 0 :options [] :desc "every token of KAJERO_MCP_TOKENS, without its digest"}
+   {:path ["token" "revoke"] :args "ID" :max-args 1 :options [:reason]
+    :desc "revoke one token; its record stays, marked revoked, and no other token changes"}])
 
 (defn- synopsis
   "The usage line of command: its words, positionals and options."
@@ -247,6 +261,33 @@
   ([getenv args] (skill-command getenv skills/served args))
   ([getenv served args] (run-skill getenv served (parse (cons "skill" args)))))
 
+(defn- run-token
+  "The result of the parsed token command. `getenv` reads the
+   environment. With --token-file the new token is written to that file,
+   created owner-only and never over an existing one, and left out of the
+   result."
+  [getenv [command pos flags]]
+  (let [store (or (getenv "KAJERO_MCP_TOKENS")
+                  (throw (ex-info "KAJERO_MCP_TOKENS must name the token store" {:reason :kajero/no-token-store})))]
+    (case (second (:path command))
+      "issue" (let [out (one flags :token-file)
+                    _ (when (and out (.exists (io/file out)))
+                        (throw (ex-info (str out " exists; --token-file writes a new file only") {:reason :kajero/exists})))
+                    issued (tokens/issue! store {:actor (first pos) :key (one flags :key) :note (one flags :note)
+                                                 :actors (getenv "KAJERO_ACTORS")})]
+                (if out
+                  (do (bfs/write-private! out (str (:token issued) "\n"))
+                      (-> issued (dissoc :token) (assoc :token-file out)))
+                  issued))
+      "list" (tokens/listing store)
+      "revoke" (tokens/revoke! store (first pos) {:reason (one flags :reason)}))))
+
+(defn token-command
+  "The result of the token command args (the words after `token`), see
+   `run-token`."
+  [getenv args]
+  (run-token getenv (parse (cons "token" args))))
+
 (defn- run-notebook
   "The result of the parsed notebook command on nb."
   [nb [command pos flags]]
@@ -291,14 +332,20 @@
     ;; the arguments are read before any notebook is opened, so a mistyped
     ;; command line never creates or touches one
     (let [parsed (parse args)]
-      (if (= "skill" (first (:path (first parsed))))
+      (case (first (:path (first parsed)))
         ;; a skill command reads no notebook, so it opens none
+        "skill"
         (let [result (run-skill env skills/served parsed)]
           (print (kp/pretty result))
           (flush)
           (shutdown-agents)
           (when (= 1 (:kajero/exit (meta result)))
             (System/exit 1)))
+        ;; nor does a token command: the token store lives outside it
+        "token"
+        (do (print (kp/pretty (run-token env parsed)))
+            (flush)
+            (shutdown-agents))
         (let [store {:dir (env "KAJERO_DIR") :path (or (env "KAJERO_DB") "notes.db")}
               nb (k/notebook (assoc store
                                     :signing (keyword (or (env "KAJERO_SIGNING") "optional"))

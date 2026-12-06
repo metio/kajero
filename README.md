@@ -121,24 +121,101 @@ are data only; a migration can not run a function.
 
 ## MCP over HTTP
 
-With `KAJERO_MCP_TOKEN_FILE` set, the page server also speaks MCP on `/mcp`,
-so one long-running service serves every client:
+With `KAJERO_MCP_TOKENS` or `KAJERO_MCP_TOKEN_FILE` set, the page server
+also speaks MCP on `/mcp`, so one long-running service serves every client.
+A request writes as the actor its bearer token maps to, and nothing else the
+client sends can change that.
+
+### Per-agent tokens
+
+Every agent gets its own actor, its own signing key and its own bearer
+token, so each write names the agent that made it and one agent can be
+locked out without touching the others. `KAJERO_MCP_TOKENS` names the token
+store, an EDN file outside the notebook that holds, per token, its public
+id, its actor, the path of the actor's private key, when it was issued and,
+once revoked, when and why. It keeps the SHA-256 of each token and never the
+token itself.
 
 ```sh
+export KAJERO_MCP_TOKENS=~/.config/kajero/mcp-tokens.edn
+export KAJERO_ACTORS=~/.config/kajero/allowed_signers
+ssh-keygen -t ed25519 -N '' -C '' -f ~/.config/kajero/keys/claude-ci
+echo "claude-ci namespaces=\"kajero\" $(cat ~/.config/kajero/keys/claude-ci.pub)" >> "$KAJERO_ACTORS"
+kajero token issue claude-ci --key ~/.config/kajero/keys/claude-ci \
+  --note 'CI runner' --token-file ~/.config/kajero/claude-ci.token
 claude mcp add --scope user --transport http kajero http://127.0.0.1:7270/mcp \
-  --header "Authorization: Bearer $(cat /path/to/mcp-token)"
+  --header "Authorization: Bearer $(cat ~/.config/kajero/claude-ci.token)"
+kajero token list
+kajero token revoke 3f9a0c1b2d4e --reason 'runner retired'
 ```
 
-The token file must be readable by its owner only (`chmod 600`); serve
-refuses to start with one its group or others can read, and with a token
-shorter than 32 characters of letters, digits and `-._~+/`. Only its first
-line is read. A request needs that bearer token.
+- `kajero token issue ACTOR --key FILE` refuses unless `KAJERO_ACTORS`
+  grants the key to the actor for kajero signatures: it signs a random
+  challenge with the key and verifies it as the actor, as every record is
+  verified. It prints the new token once, or with `--token-file` writes it
+  to a new file only its owner can read and leaves it out of the output.
+  No command shows a token again.
+- `kajero token list` prints every record without its digest, each marked
+  `:live` or `:revoked`.
+- `kajero token revoke ID` marks one token revoked and keeps its record for
+  the audit trail. The server reads the store again whenever the file
+  changes, so the next request with that token is refused, without a
+  restart.
+- A token is `kajero_<id>_<secret>`, with 32 random bytes of secret, so a
+  scanner can recognise one that leaked. A presented token is compared with
+  every live record in constant time.
+- A token authenticates only while its record is live and the actors file
+  still grants the record's key to its actor. Removing an agent's line from
+  the actors file therefore also locks its token out, and every write made
+  with a token is signed with a key the notebook vouches for.
+- The store must be a regular file owned by the service user that its
+  group and others cannot reach (`rw-------`), in a directory nobody else
+  can write. Serve refuses to start with a store that is missing, reachable
+  by others or malformed. One that turns so while serving admits no token
+  of the store until it is fixed, and the log says why.
+- A refused token is answered 401 with `WWW-Authenticate: Bearer` and the
+  same body whatever the reason. The server's log names the reason
+  (`no-token`, `unknown`, `revoked`, `key-not-granted` or
+  `store-unreadable`) and, for a token of the store, its id and actor; the
+  request log names the actor of every accepted request. No log line holds
+  a token.
+- A session opened over the `initialize` handshake belongs to the agent
+  that opened it; another agent naming its id is answered 404.
+- The skill manifest is signed as `KAJERO_MCP_ACTOR` with `KAJERO_MCP_KEY`
+  when they are set, else as the pages' `KAJERO_ACTOR` with `KAJERO_KEY`,
+  whichever agent asks.
+
+### The single token file
+
+`KAJERO_MCP_TOKEN_FILE` names a file holding one bearer token, which writes
+as `KAJERO_MCP_ACTOR`, signed with `KAJERO_MCP_KEY`. It keeps working, alone
+or beside `KAJERO_MCP_TOKENS`, so a server can move its agents one at a
+time. The token file must be readable by its owner only (`chmod 600`);
+serve refuses to start with one its group or others can read, and with a
+token shorter than 32 characters of letters, digits and `-._~+/`. Only its
+first line is read.
+
+To move a server from the single token to per-agent tokens:
+
+1. Create a key and an actors line for each agent, and issue each agent a
+   token with `kajero token issue`, as above.
+2. Add `KAJERO_MCP_TOKENS` to the service's environment beside
+   `KAJERO_MCP_TOKEN_FILE` and restart it. Both kinds of token work now.
+3. Point each client at its own token, for Claude Code by registering the
+   server again with that token's header, and check that its writes show
+   its own actor.
+4. Remove `KAJERO_MCP_TOKEN_FILE`, `KAJERO_MCP_ACTOR` and `KAJERO_MCP_KEY`
+   from the environment, restart, and delete the old token file. To keep
+   the manifest signed by the same actor, leave `KAJERO_MCP_ACTOR` and
+   `KAJERO_MCP_KEY` set; without the token file they only sign it.
+
+### Requests
 
 Every request, to the pages and to `/mcp`, must name the server in `Host`
 as `127.0.0.1:<port>` or `localhost:<port>` (421 otherwise), and one whose
 `Origin` is not the server's own is refused (403). A body whose
-`Content-Length` exceeds 16 MiB is refused with 413 before it is read. Writes over MCP name `KAJERO_MCP_ACTOR` and are signed with
-`KAJERO_MCP_KEY`; the pages keep writing as `KAJERO_ACTOR`. The endpoint
+`Content-Length` exceeds 16 MiB is refused with 413 before it is read. The
+pages keep writing as `KAJERO_ACTOR`, whoever writes over MCP. The endpoint
 answers each JSON-RPC message with JSON, or, when the request sent log
 messages and its `Accept` header lists `text/event-stream`, with one event
 stream holding those messages and then the response. `GET /mcp` answers
@@ -201,7 +278,7 @@ A request is held to the JSON-RPC and MCP rules before any tool runs:
 
 `KAJERO_SURFACES` picks what the server offers: `http` for the pages and
 their EDN, `mcp` for the tools, or `http,mcp`. Without it, the server
-offers `http`, and `mcp` too when a token file is given; a surface left
+offers `http`, and `mcp` too when a token store or token file is given; a surface left
 out answers 404.
 
 ## Reading the notebook from tools
@@ -566,9 +643,9 @@ serves exactly the files of its commit; a run from the checkout with
 
 The extension's manifest gives each file's sha256 digest and size, which
 tells a client the files it read are the ones listed, but not who listed
-them. kajero therefore signs each manifest with the key the server writes
-with (`KAJERO_MCP_KEY` on `/mcp`, `KAJERO_KEY` over stdio), under the
-`ssh-keygen -Y` namespace `kajero-skill-manifest`, and carries the signature
+them. kajero therefore signs each manifest with the server's key (on
+`/mcp`, `KAJERO_MCP_KEY` when set, else `KAJERO_KEY`; over stdio,
+`KAJERO_KEY`), under the `ssh-keygen -Y` namespace `kajero-skill-manifest`, and carries the signature
 in the skill entry's `_meta` under `wtf.metio/skill-manifest`. A server
 without a key serves the manifest with `"signed": false` and the reason. To
 check a listing, save the `skills/list` or `skills/get` result and run
@@ -607,7 +684,7 @@ The first argument picks what runs, and every surface reads the same
 environment as `clojure -M:web`, `-M:mcp` and `-M:run`:
 
 ```sh
-kajero serve                  # the pages, and MCP on /mcp with KAJERO_MCP_TOKEN_FILE
+kajero serve                  # the pages, and MCP on /mcp with KAJERO_MCP_TOKENS or KAJERO_MCP_TOKEN_FILE
 kajero mcp                    # the MCP server over stdio
 kajero search 'label:kind=gotcha'   # any command of the command line
 java --enable-native-access=ALL-UNNAMED -jar kajero.jar serve

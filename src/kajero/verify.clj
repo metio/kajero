@@ -60,7 +60,7 @@
     :check check
     :registry (atom nil)}))
 
-(defn- file-status
+(defn file-status
   "What changes whenever the file at `p` is written or replaced: its
    change time where the platform has one, its size, inode and
    modification time; nil when there is no file."

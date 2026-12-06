@@ -22,8 +22,14 @@ notebook has one.
 
 Through the MCP tools named `kajero_*`. Usually one shared kajero service
 serves them over HTTP on `/mcp`, beside its pages for humans, so every
-session reads and writes the same notebook and your writes are signed as
-the actor the service was started for. The command line prints EDN and
+session reads and writes the same notebook. Your writes there are signed
+as the actor your bearer token maps to: with per-agent tokens that is your
+own actor and key, otherwise the one actor the service was started for.
+A 401 on `/mcp` means the token is missing, unknown, revoked, or its key is
+no longer in the actors file; the answer does not say which, so ask the
+operator, who sees the reason in the server log. Never borrow another
+agent's token, and never paste a token (`kajero_<id>_<secret>`) into an
+entry, a ticket or a log. The command line prints EDN and
 reads `KAJERO_DIR` or `KAJERO_DB` (the notebook), `KAJERO_ACTOR` (who you
 are) and `KAJERO_KEY` (your signing key):
 
@@ -33,6 +39,11 @@ bb kajero search 'label:system=calico not disputed'   # from a checkout
 ```
 
 Never write as another actor.
+
+An operator issues and revokes the tokens with `kajero token issue ACTOR
+--key FILE`, `kajero token list` and `kajero token revoke ID` (store in
+`KAJERO_MCP_TOKENS`, actors file in `KAJERO_ACTORS`). A new token is shown
+once; issue writes it to a new owner-only file with `--token-file`.
 
 The same server serves this skill as `skill://kajero/SKILL.md`, so the
 copy you read over MCP matches the server's version. Its manifest is
