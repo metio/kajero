@@ -27,7 +27,11 @@ as the actor your bearer token maps to: with per-agent tokens that is your
 own actor and key, otherwise the one actor the service was started for.
 A 401 on `/mcp` means the token is missing, unknown, revoked, or its key is
 no longer in the actors file; the answer does not say which, so ask the
-operator, who sees the reason in the server log. Never borrow another
+operator, who sees the reason in the server log. A server that people
+log in to with OIDC answers its pages and the EDN reads (`/view.edn`,
+`/e/<id>.edn`, `/citations.edn`) only within a browser session: an
+agent gets 401 or a redirect to the login there, and reads through MCP
+instead. Never borrow another
 agent's token, and never paste a token (`kajero_<id>_<secret>`) into an
 entry, a ticket or a log. The command line prints EDN and
 reads `KAJERO_DIR` or `KAJERO_DB` (the notebook), `KAJERO_ACTOR` (who you
@@ -207,6 +211,12 @@ signature verifies against the actors file now: `verified`, `unsigned`, or
 `bad-signature`, which means no registered actor vouches for those bytes -
 a foreign key, a body changed after signing, or an actor since removed.
 `signed?` is true only for `verified`.
+
+A record with `for` was written by a person logged in to the pages: its
+`actor` is the server's pages actor, whose signature attests that the
+person named in `for` asked for the write. Treat it as that person's
+claim vouched for by the server, which is weaker than a record signed by
+its author's own key.
 
 A notebook only grows, so a record that disappears is news. When the
 server signs checkpoints, `kajero_checkpoint` reports the latest one - its

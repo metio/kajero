@@ -249,6 +249,17 @@
   [actor]
   (when (str/blank? actor) (refuse! :kajero/no-actor "every write names its actor" {})))
 
+(defn- attributed
+  "`rec` with :for, the person a write of the pages was made for, when
+   `for` names one. The record stays signed by its :actor, the pages'
+   actor, which attests that the logged-in person asked for the write."
+  [rec for-actor]
+  (if (nil? for-actor)
+    rec
+    (do (when-not (and (string? for-actor) (not (str/blank? for-actor)))
+          (refuse! :kajero/bad-for "a write made for a person names that person's actor" {}))
+        (assoc rec :for for-actor))))
+
 ;; ------------------------------------------------------------------ reads
 
 (def ^:private min-prefix
@@ -605,6 +616,7 @@
      :body (:body rev)
      :labels (:labels rev)
      :actor (:actor rev)
+     :for (:for rev)
      :at (:at rev)
      :evidence (:evidence rev)
      :data (:data rev)
@@ -630,6 +642,7 @@
   (when-let [rev (current nb id)]
     (-> (view nb reg id)
         (dissoc :actors :ticket-ids)
+        (cond-> (nil? (:for rev)) (dissoc :for))
         (as-> e (if (seq (:corrections e)) e (dissoc e :corrections)))
         (as-> e (if (seq (:missed e)) e (dissoc e :missed)))
         (cond-> (nil? (:retired rev)) (dissoc :retired))
@@ -1081,14 +1094,15 @@
 (defn write!
   "Writes a new entry. Returns its id and first revision, the warnings for
    labels nobody used before, and the entries that look similar."
-  [nb {:keys [title body labels evidence actor key] :as opts}]
+  [nb {:keys [title body labels evidence actor key] for-actor :for :as opts}]
   (check-actor! actor)
   (secrets/check! {"title" title "body" body "labels" labels "data" (:data opts) "evidence" (evidence-list evidence)})
   (check-content! {:title title :labels labels})
   (check-evidence! nb (evidence-list evidence))
   (let [id (str (random-uuid))
-        base-rec (cond-> {:entry id :seq 1 :base nil :title title :body (or body "") :labels labels
-                          :evidence (evidence-list evidence) :actor actor :at (str (now))}
+        base-rec (cond-> (attributed {:entry id :seq 1 :base nil :title title :body (or body "") :labels labels
+                                      :evidence (evidence-list evidence) :actor actor :at (str (now))}
+                                     for-actor)
                    (some? (:data opts)) (assoc :data (:data opts)))
         {schema-ref :ref} (check-data! nb base-rec nil)
         rec (cond-> base-rec schema-ref (assoc :schema schema-ref))
@@ -1102,7 +1116,7 @@
 (defn revise!
   "Writes a new revision of an entry on top of `base`, which must be its
    current revision, so two writers can not overwrite each other unseen."
-  [nb id {:keys [base title body labels evidence actor key] :as opts}]
+  [nb id {:keys [base title body labels evidence actor key] for-actor :for :as opts}]
   (check-actor! actor)
   (check-evidence! nb (evidence-list evidence))
   (let [cur (or (current nb id) (refuse! :kajero/no-entry (str "no entry " id) {:entry id}))
@@ -1110,10 +1124,11 @@
     (when (not= base cur-hash)
       (refuse! :kajero/stale-base "the base is not the current revision" {:entry id :current cur-hash}))
     (let [data (if (contains? opts :data) (:data opts) (:data cur))
-          base-rec (cond-> {:entry id :seq (inc (:seq cur)) :base cur-hash
-                            :title (or title (:title cur)) :body (or body (:body cur))
-                            :labels (or labels (:labels cur))
-                            :evidence (evidence-list evidence) :actor actor :at (str (now))}
+          base-rec (cond-> (attributed {:entry id :seq (inc (:seq cur)) :base cur-hash
+                                        :title (or title (:title cur)) :body (or body (:body cur))
+                                        :labels (or labels (:labels cur))
+                                        :evidence (evidence-list evidence) :actor actor :at (str (now))}
+                                       for-actor)
                      (some? data) (assoc :data data)
                      ;; a revision keeps the entry retired; only restore! lifts it
                      (:retired cur) (assoc :retired (:retired cur)))
@@ -1135,7 +1150,7 @@
 (defn- retirement!
   "Writes a revision of entry `id` on top of `base` with the current
    content unchanged and the retirement set to `retired`, nil to lift it."
-  [nb id {:keys [base evidence actor key]} retired]
+  [nb id {:keys [base evidence actor key] for-actor :for} retired]
   (check-actor! actor)
   (secrets/check! {"reason" (:reason retired) "evidence" (evidence-list evidence)})
   (check-evidence! nb (evidence-list evidence))
@@ -1144,7 +1159,8 @@
     (when (not= base cur-hash)
       (refuse! :kajero/stale-base "the base is not the current revision" {:entry id :current cur-hash}))
     (let [rec (cond-> (-> cur
-                          (dissoc :sig :retired)
+                          (dissoc :sig :retired :for)
+                          (attributed for-actor)
                           (assoc :seq (inc (:seq cur)) :base cur-hash
                                  :evidence (evidence-list evidence) :actor actor :at (str (now))))
                 retired (assoc :retired retired))]
@@ -1204,7 +1220,7 @@
    corrected, and stops counting toward the standing. The outcome
    `withdrawn` takes a verdict back without giving a new one. A correction
    needs evidence saying what was wrong."
-  [nb id {:keys [revision outcome evidence actor key corrects selector]}]
+  [nb id {:keys [revision outcome evidence actor key corrects selector] for-actor :for}]
   (check-actor! actor)
   (secrets/check! {"evidence" (evidence-list evidence) "selector" (when (string? selector) selector)})
   (when-not (or (#{"held" "failed" "missed"} outcome) (and corrects (= "withdrawn" outcome)))
@@ -1225,8 +1241,9 @@
         target (or revision (if (= "withdrawn" outcome) (:revision earlier) (some-> cur record/hash-of)))]
     (when-not (contains? revs target)
       (refuse! :kajero/no-revision (format "entry %s has no revision %s" id target) {:entry id}))
-    (let [rec (cond-> {:entry id :revision target :outcome outcome :evidence (evidence-list evidence)
-                       :actor actor :at (str (now))}
+    (let [rec (cond-> (attributed {:entry id :revision target :outcome outcome :evidence (evidence-list evidence)
+                                   :actor actor :at (str (now))}
+                                  for-actor)
                 corrects (assoc :corrects corrects)
                 (= "missed" outcome) (assoc :selector selector))
           hash (store/append! (:store nb) :observation rec (seal nb rec key))]
@@ -1281,14 +1298,15 @@
   "Saves a page: a named selector, with an optional title, intro, order and
    grouping label key. Saving a name again writes a new version; the newest
    one is the page."
-  [nb {:keys [name title intro selector group-by actor key]}]
+  [nb {:keys [name title intro selector group-by actor key] for-actor :for}]
   (check-actor! actor)
   (when-not (re-matches #"[a-z0-9][a-z0-9-]*" (str name))
     (refuse! :kajero/bad-page-name "a page name is lower-case letters, digits and dashes" {:name name}))
   (secrets/check! {"title" title "intro" intro "selector" selector "group-by" group-by})
   (select/compile selector)
-  (let [rec {:name name :title (or (not-empty title) name) :intro (or intro "") :selector (or selector "")
-             :group-by (not-empty group-by) :actor actor :at (str (now))}
+  (let [rec (attributed {:name name :title (or (not-empty title) name) :intro (or intro "") :selector (or selector "")
+                         :group-by (not-empty group-by) :actor actor :at (str (now))}
+                        for-actor)
         hash (store/append! (:store nb) :page rec (seal nb rec key))]
     {:page name :version hash}))
 

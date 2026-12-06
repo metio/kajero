@@ -476,7 +476,10 @@
    Every writer gets its own MCP server and its own session registry, so
    a session one agent opened answers 404 to every other agent. The skill
    manifest is signed as `sign-as` (default `writer`), the server's actor,
-   whichever agent asks. `port` is the port served. A legacy initialize
+   whichever agent asks. `port` is the port served; `origin`, a
+   briko.loopback guard configuration, names the origins a request may
+   come from when the server is reached at a public URL (kajero.web/site-guard)
+   rather than at 127.0.0.1:`port`. A legacy initialize
    opens a session, whose id later requests must name in Mcp-Session-Id;
    `overrides` replaces any of `options`, for tests; a :sessions override
    is shared by every writer.
@@ -494,12 +497,12 @@
    without a session runs in a scope of its own, so two clients sending
    the same id neither collide nor cancel each other."
   ([nb cfg] (http-endpoint nb cfg nil))
-  ([nb {:keys [token writer port authenticate sign-as log limiter metrics] :or {log log-event!}} overrides]
+  ([nb {:keys [token writer port origin authenticate sign-as log limiter metrics] :or {log log-event!}} overrides]
    (let [authenticate (or authenticate
                           (tokens/authenticator {:legacy {:token (loopback/token token) :writer writer}
                                                  :verifier (:verifier nb)}))
          {:keys [inflight] :as base} (merge (options nb (or sign-as writer)) {:metrics metrics} overrides)
-         origin (loopback/config {:host "127.0.0.1" :port port})
+         origin (or origin (loopback/config {:host "127.0.0.1" :port port}))
          build (fn [w]
                  (let [sessions (if (contains? overrides :sessions)
                                   (:sessions overrides)

@@ -16,11 +16,13 @@
      - :mcp-requests, every authenticated request on /mcp, per actor;
      - :mcp-writes, every call of a tool that writes, per actor, on top of
        its request;
-     - :pages, every request of the pages, one bucket for all of them,
-       since the pages know no principal yet.
-   A principal is the actor a bearer token maps to, never anything the
-   client names itself, so the number of buckets is bounded by the token
-   store. A bucket that has refilled to its burst is the same as no bucket,
+     - :pages, every request of the pages: without an OIDC login one
+       bucket for all of them, since the pages know no principal; with
+       one, a bucket per logged-in actor, and one per client address for
+       requests without a session.
+   A principal is the actor a bearer token or a session maps to, or the
+   address a connection comes from (as a trusted proxy reports it),
+   never anything the client names itself. A bucket that has refilled to its burst is the same as no bucket,
    so `take!` drops such buckets once more than `max-buckets` are held."
   (:require [briko.clock :as clock]
             [clojure.math :as math]
@@ -31,8 +33,8 @@
 (def defaults
   "The budget of each limit unless configured: 10 requests a second per
    actor on /mcp with bursts of 120, one write a second per actor with
-   bursts of 30, and 10 page requests a second with bursts of 120 for the
-   pages as a whole."
+   bursts of 30, and 10 page requests a second with bursts of 120 per
+   bucket of the pages."
   {:mcp-requests {:per-second 10.0 :burst 120}
    :mcp-writes {:per-second 1.0 :burst 30}
    :pages {:per-second 10.0 :burst 120}})

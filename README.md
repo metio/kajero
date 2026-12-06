@@ -321,8 +321,92 @@ out answers 404.
 ## Operating the server
 
 `kajero serve` rate limits its clients, counts what it does for Prometheus,
-answers health checks and writes its log as text or JSON lines. None of it
-applies to stdio MCP, whose one client is the process that started it.
+answers health checks and writes its log as text or JSON lines. With an OIDC
+provider configured, people log in to the pages, and the server may listen
+beyond loopback. None of it applies to stdio MCP, whose one client is the
+process that started it.
+
+### Logins and network access
+
+Without `KAJERO_OIDC_ISSUER`, `kajero serve` listens on 127.0.0.1 and the
+pages need no login, as every process of the machine can read the notebook
+files anyway. With it, every page and every EDN read needs a session, and
+people log in with the authorization code flow of any OpenID Connect provider:
+
+| Variable | Holds |
+|---|---|
+| `KAJERO_OIDC_ISSUER` | the provider's issuer URL, https (plain http only to a provider on the same machine) |
+| `KAJERO_OIDC_CLIENT_ID` | the client id registered at the provider |
+| `KAJERO_OIDC_CLIENT_SECRET_FILE` | a file holding the client secret on its first line, owner-only; leave it out for a public client |
+| `KAJERO_OIDC_USERS` | the users file: which subjects may log in, as which actor |
+| `KAJERO_PUBLIC_URL` | the URL people open the pages at, such as `https://kajero.example.org` |
+| `KAJERO_OIDC_ALGS` | the ID token algorithms admitted, comma-separated; default every one kajero knows (RS256, RS384, RS512, ES256, ES384, ES512, EdDSA) |
+| `KAJERO_SESSION_IDLE`, `KAJERO_SESSION_MAX` | when a session ends: after this long without a request (default `30m`), and this long after the login (default `12h`) |
+
+Register `<KAJERO_PUBLIC_URL>/auth/callback` as the redirect URI at the
+provider, and `<KAJERO_PUBLIC_URL>/auth/logged-out` as the post-logout
+redirect URI when it offers RP-initiated logout. A confidential client (with a
+secret) is the stronger choice; a public client is protected by PKCE alone.
+The client secret is read from its file only, never from the environment or
+the command line.
+
+The users file names subjects, the identifier the provider never reassigns,
+and maps each to the actor its page writes are attributed to:
+
+```clojure
+{:users [{:subject "8f1c2b9e-0c55-4d1b-a7a2-1b9f3c2e7d10" :actor "seb"}]}
+```
+
+A subject the file does not name is refused at login; the refusal page shows
+the person their subject, and the log records it, so the operator can add it.
+The file must belong to the service user and be writable by nobody else. It is
+re-read when it changes, and taking a subject out ends that person's access at
+their next request.
+
+A page write is still signed by `KAJERO_ACTOR` with `KAJERO_KEY` (both are
+required with a login), and the record carries the logged-in person's actor as
+`:for`. The pages show it as "seb (attested by kajero-pages)": the server
+vouches that the person asked for the write, which is weaker than an agent's
+own signature. People hold no signing keys.
+
+Sessions live in the server's memory only: a restart logs everybody out. The
+session cookie is `__Host-kajero-session` (HttpOnly, Secure, SameSite=Lax,
+Path=/), every form carries the session's own CSRF token, and the logout
+button ends the session at the provider too when its metadata names an
+`end_session_endpoint`. A browser opens the pages only over https; for a
+provider and pages on the same machine during development, `http://127.0.0.1`
+URLs work because browsers treat loopback as secure.
+
+`KAJERO_BIND` (an IP address, default `127.0.0.1`) chooses where the server
+listens. Any address that is not loopback needs a login and either TLS of the
+server's own or a reverse proxy that terminates TLS:
+
+| Variable | Holds |
+|---|---|
+| `KAJERO_TLS_CERT`, `KAJERO_TLS_KEY` | a PEM certificate chain and its unencrypted PKCS#8 key (owner-only); TLS 1.3 and 1.2. A renewed certificate takes effect at the next restart |
+| `KAJERO_TRUSTED_PROXIES` | the addresses or networks (`10.0.0.5`, `fd00::/8`) of the reverse proxies, comma-separated |
+
+Without TLS of its own, a server on a network address answers only its trusted
+proxies (403 to anybody else), so nobody reaches it in plain text around the
+proxy. `X-Forwarded-For` and `X-Forwarded-Host` count only from a trusted
+proxy; the client is the rightmost forwarded address that is not a trusted
+proxy. The redirect URI and the origin that forms must come from are built
+from `KAJERO_PUBLIC_URL`, never from a header. Requests must name the public
+host in `Host` (or `X-Forwarded-Host` from a proxy); on a loopback address the
+loopback names stay accepted too, so agents on the same machine keep using
+`http://127.0.0.1:<port>/mcp`. `/mcp` keeps its bearer tokens and needs no
+login, and `/healthz`, `/readyz` and `/metrics` need none either.
+
+A Caddy site in front of a server on 127.0.0.1:
+
+```
+kajero.example.org {
+	reverse_proxy 127.0.0.1:7270
+}
+```
+
+with `KAJERO_TRUSTED_PROXIES=127.0.0.1` and
+`KAJERO_PUBLIC_URL=https://kajero.example.org`.
 
 ### Rate limits
 
@@ -334,7 +418,7 @@ clock, so changing the system time neither empties nor fills them.
 |---|---|---|---|
 | `KAJERO_RATE_MCP_REQUESTS` | every authenticated request on `/mcp` | actor | `600/m,burst=120` |
 | `KAJERO_RATE_MCP_WRITES` | every call of a tool that writes, on top of its request | actor | `60/m,burst=30` |
-| `KAJERO_RATE_PAGES` | every request of the pages and their EDN | all pages together | `600/m,burst=120` |
+| `KAJERO_RATE_PAGES` | every request of the pages and their EDN | all pages together without a login; with one, each logged-in actor, and each client address before login | `600/m,burst=120` |
 
 A value is `<count>/<s|m|h>`, optionally followed by `,burst=<n>` (the burst is
 the count when left out), or `off`. A malformed value fails the start. The
@@ -348,8 +432,9 @@ names, so one agent spending its budget leaves every other agent's alone.
 - A tool call over its actor's write budget is a tool result with `isError`,
   `refused` `rate-limited` and `retry_after_seconds`, and writes nothing.
   `kajero_observe_many` counts as one write whatever its length.
-- A page request over the pages' budget is answered 429 with `Retry-After`.
-  The pages have no login yet, so they share one bucket.
+- A page request over its budget is answered 429 with `Retry-After`. Without
+  a login the pages share one bucket; with one, every person has their own,
+  and requests without a session are bucketed by client address.
 - Requests refused for their token are not limited: they carry no actor to
   key a bucket on. At most 64 requests run on `/mcp` at once.
 - `/healthz`, `/readyz` and `/metrics` are never limited.
@@ -379,7 +464,8 @@ scrape configuration names it as `authorization: {credentials_file: ...}`.
 | `kajero_mcp_tool_calls_total` | `tool`, `outcome` (`ok` or the refusal reason: `secret`, `stale-base`, `rate-limited`, `unknown-parameter`, ...) |
 | `kajero_mcp_tool_call_duration_seconds` (histogram) | `tool` |
 | `kajero_auth_refusals_total` | `reason` (`origin`, `no-token`, `unknown`, `revoked`, `key-not-granted`, `store-unreadable`) |
-| `kajero_rate_limited_total` | `limit`, `actor` (empty for the pages) |
+| `kajero_logins_total` | `outcome` (`ok` or the refusal reason: `unknown-state`, `unknown-subject`, `bad-nonce`, `expired`, ...) |
+| `kajero_rate_limited_total` | `limit`, `actor` (empty for page requests without a session) |
 | `kajero_metrics_refusals_total` | |
 | `kajero_entries`, `kajero_records`, `kajero_warm_up_ready` | |
 | `kajero_jvm_heap_used_bytes`, `kajero_process_start_time_seconds` | |
@@ -393,7 +479,9 @@ a token; they do name actors, which is why they need a token.
 ### Log
 
 The server logs one line per request (method, path without its query, status,
-milliseconds and the actor of an authenticated MCP request), each refused
+milliseconds and the actor of an authenticated MCP request or page session),
+each login, logout and refused login with its reason (and the subject of one
+the users file does not name), each refused
 bearer token with its reason and, when it named a record, the token id and
 actor, and every internal error with its stack trace. `KAJERO_LOG_FORMAT=json`
 writes each line as one JSON object with `ts`, `level`, `event`, `msg` and the
@@ -415,6 +503,9 @@ probes and scripts that read the same data the pages show:
 | `/citations.edn?cite=…` | the check of a list of citations `<entry>@<revision>`, separated by commas or spaces (see [Answer provenance](#answer-provenance)) |
 
 A selector the notebook refuses answers 400 with `{:refused … :message …}`.
+With an OIDC login these reads need a session like the pages, and answer 401
+with `{:refused "unauthenticated"}` without one; tools read through MCP
+instead.
 
 ## tik tickets as evidence
 
@@ -823,8 +914,10 @@ spelling.
 page), each entry with its standing, evidence, links and history, and the
 labels in use. The pages follow the system's light or dark setting, and the
 moon button switches between them. Forms write, revise and observe as
-`KAJERO_ACTOR`, signed with `KAJERO_KEY`; the server listens on the loopback
-interface only and refuses forms from other sites.
+`KAJERO_ACTOR`, signed with `KAJERO_KEY`, and refuse forms from other sites.
+Without a login the server listens on the loopback interface only; with one,
+people log in first and their writes carry their actor as `:for` (see
+[Logins and network access](#logins-and-network-access)).
 
 ## MCP server
 
@@ -936,6 +1029,14 @@ The toolchain comes from breto: `eval "$(breto env)"`, then `bb test` and
 ## Upgrading
 
 ### 2026.12.6
+
+A server without `KAJERO_OIDC_ISSUER` on 127.0.0.1 behaves as before. Setting
+it puts every page and EDN read behind a login and needs `KAJERO_ACTOR`,
+`KAJERO_KEY`, `KAJERO_OIDC_CLIENT_ID`, `KAJERO_OIDC_USERS` and
+`KAJERO_PUBLIC_URL` (see [Logins and network access](#logins-and-network-access));
+scripts that read `.edn` paths then need MCP instead. `KAJERO_BIND` with an
+address that is not loopback fails the start unless a login and TLS or
+`KAJERO_TRUSTED_PROXIES` are configured.
 
 `kajero serve` rate limits `/mcp` per actor and the pages as a whole by
 default (see [Rate limits](#rate-limits)). A client over a budget gets 429 or

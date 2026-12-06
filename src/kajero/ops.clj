@@ -38,6 +38,7 @@
       (= "/readyz" p) "readyz"
       (= "/metrics" p) "metrics"
       (= "/" p) "home"
+      (str/starts-with? p "/auth/") "auth"
       (str/ends-with? p ".edn") "edn"
       (= "/view" p) "view"
       (= "/labels" p) "labels"
