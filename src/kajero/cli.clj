@@ -27,6 +27,12 @@
                      the token store `token issue|list|revoke` change (see
                      kajero.tokens); they open no notebook
 
+     KAJERO_S3_ENDPOINT, KAJERO_S3_REGION, KAJERO_S3_PATH_STYLE,
+     KAJERO_S3_SSE, KAJERO_S3_SSE_KMS_KEY_ID, KAJERO_S3_PARALLELISM
+                     where `sync` finds an s3:// location, with the AWS
+                     credentials of the environment or the shared
+                     credentials file (see kajero.s3)
+
    `store migrate` and `sync` open the notebooks they name as stores, with
    no index, checkpoint or usage counting, and never create one."
   (:require [briko.cli :as cli]
@@ -34,6 +40,8 @@
             [briko.json :as bj]
             [clojure.java.io :as io]
             [clojure.string :as str]
+            [kajero.blob :as blob]
+            [kajero.blob-store :as blob-store]
             [kajero.checkpoint :as checkpoint]
             [kajero.core :as k]
             [kajero.data :as data]
@@ -42,6 +50,7 @@
             [kajero.print :as kp]
             [kajero.provenance :as provenance]
             [kajero.replica :as replica]
+            [kajero.s3 :as s3]
             [kajero.skills :as skills]
             [kajero.store :as store]
             [kajero.tokens :as tokens]
@@ -117,8 +126,9 @@
    {:path ["sync"] :args "FROM TO" :max-args 2 :options [:dry-run :allow-unsigned]
     :desc (str "copy every record and signature of notebook FROM that notebook TO lacks, after checking each"
                " name and signature against KAJERO_ACTORS (--allow-unsigned also copies unsigned ones); a"
-               " directory is a flat-file notebook, a file a SQLite one; exits 1 and writes nothing when a"
-               " record fails")}
+               " directory is a flat-file notebook, a file a SQLite one, s3://BUCKET/PREFIX a copy in"
+               " S3-compatible object storage (KAJERO_S3_* and the AWS credentials, see the README), to or from"
+               " which the newest checkpoint travels too; exits 1 and writes nothing when a record fails")}
    {:path ["skill" "manifest"] :max-args 0 :options []
     :desc "the skill entries the MCP server serves, signed as KAJERO_ACTOR with KAJERO_KEY when both are set"}
    {:path ["skill" "verify"] :args "[FILE]" :max-args 1 :options [:root]
@@ -365,21 +375,40 @@
     (try (layout/migrate! s {:dry-run? (not (:apply flags))})
          (finally (when-let [c (:conn s)] (.close ^java.sql.Connection c))))))
 
+(defn- open-side
+  "{:store :checkpoints} of the sync side `p`: an S3 location
+   (s3://bucket/prefix) as a kajero.blob-store over the bucket with its
+   checkpoints under <prefix>/checkpoints/, else a directory or SQLite
+   notebook (see notebook-path) with its checkpoints beside it."
+  [getenv p {:keys [read-only? must-exist?]}]
+  (if (s3/location? p)
+    (let [cfg (s3/config getenv p)]
+      {:store (blob-store/open (s3/bucket cfg) {:read-only? read-only? :parallelism (:parallelism cfg)})
+       :checkpoints (s3/bucket cfg "checkpoints/")})
+    (let [o (notebook-path p must-exist?)]
+      {:store (store/open (assoc o :read-only? read-only?))
+       :checkpoints (blob/directory (checkpoint/beside o))})))
+
 (defn- run-sync
-  "The result of `kajero sync FROM TO`."
+  "The result of `kajero sync FROM TO`. A sync to or from an S3 location
+   also carries FROM's newest checkpoint, after the records."
   [getenv [_ [from to] flags]]
   (when-not (and from to)
     (throw (ex-info "kajero sync needs FROM and TO" {:reason :kajero/usage})))
   (let [actors (or (getenv "KAJERO_ACTORS")
                    (throw (ex-info "KAJERO_ACTORS must name the actors file signatures are checked against"
                                    {:reason :kajero/no-actors})))
-        src (store/open (assoc (notebook-path from true) :read-only? true))
-        dst (store/open (assoc (notebook-path to false) :read-only? (boolean (:dry-run flags))))]
+        dry-run? (boolean (:dry-run flags))
+        src (open-side getenv from {:read-only? true :must-exist? true})
+        dst (open-side getenv to {:read-only? dry-run? :must-exist? false})]
     (try
-      (replica/sync! src dst (verify/verifier actors)
-                     {:dry-run? (boolean (:dry-run flags)) :allow-unsigned? (boolean (:allow-unsigned flags))})
+      (let [result (replica/sync! (:store src) (:store dst) (verify/verifier actors)
+                                  {:dry-run? dry-run? :allow-unsigned? (boolean (:allow-unsigned flags))})]
+        (if (and (not (:refused result)) (some s3/location? [from to]))
+          (assoc result :checkpoint (replica/sync-checkpoint! (:checkpoints src) (:checkpoints dst) {:dry-run? dry-run?}))
+          result))
       (finally
-        (doseq [s [src dst]] (when-let [c (:conn s)] (.close ^java.sql.Connection c)))))))
+        (doseq [s [(:store src) (:store dst)]] (when-let [c (:conn s)] (.close ^java.sql.Connection c)))))))
 
 (defn- run-notebook
   "The result of the parsed notebook command on nb."

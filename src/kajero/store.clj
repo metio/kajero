@@ -58,8 +58,17 @@
     "Adds a record exactly as it is, whatever the entry's heads, unless
      the store holds its hash already, and adds the signature `sig` to a
      record held without one. Never replaces a record or a signature.
-     Returns :added, :signed or :present. For kajero sync and the
-     migration; every write of a writer goes through append!."))
+     A store that keeps a record and its signature apart writes the
+     signature first, so a put cut off halfway leaves a signature beside
+     no record - which no listing reads and the next put replaces -
+     rather than a record that reads as unsigned. Returns :added, :signed
+     or :present. For kajero sync and the migration; every write of a
+     writer goes through append!."))
+
+(defprotocol Inventory
+  (inventory [store]
+    "{hash signed?} of every readable record the store holds: what a sync
+     into it needs to know to copy only what is missing."))
 
 (defprotocol Feed
   (changes [store cursor]
@@ -99,6 +108,13 @@
   (heads [store entry] (revs/heads record/hash-of (revisions store entry)))
   (authorship [store entry] (summarize (revisions store entry))))
 
+(extend-protocol Inventory
+  Object
+  (inventory [store]
+    (into {} (keep (fn [{:keys [record]}]
+                     (when record [(record/hash-of record) (some? (:sig record))])))
+          (listing store))))
+
 (defprotocol Generation
   (generation [store]
     "A number that grows whenever the records the store answers with
@@ -123,7 +139,7 @@
   (when-not (= (set (revs/bases-of rec)) (set (keys (revs/heads record/hash-of held))))
     (seq-taken! rec)))
 
-(defn- layout-refused!
+(defn layout-refused!
   "Refuses to put a revision into a store of layout 1, which names
    revisions by :seq and so can not hold two revisions of one depth."
   []
@@ -492,6 +508,32 @@
     (assoc (edn/read-string (slurp f))
            :sig (when (.isFile sig) (Files/readAllBytes (.toPath sig))))))
 
+(defn parse-record
+  "The record in the UTF-8 EDN bytes `bs`, with `sig` (bytes or nil) as
+   :sig, as read-file reads a file."
+  [^bytes bs sig]
+  (assoc (edn/read-string (String. bs java.nio.charset.StandardCharsets/UTF_8)) :sig sig))
+
+(def ^:private entry-name #"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
+
+(defn plain-entry?
+  "Whether `s` may name an entry's directory: letters, digits, `.`, `_`
+   and `-`, starting with a letter or digit, so it never climbs out of
+   entries/ nor names a hidden file."
+  [s]
+  (boolean (and (string? s) (re-matches entry-name s))))
+
+(defn record-key
+  "The path below a flat-file notebook of layout 2 - and the object key
+   below a bucket's prefix - of the record `rec` of `kind` whose hash is
+   `hash`."
+  [kind rec hash]
+  (case kind
+    :revision (str "entries/" (:entry rec) "/revisions/" hash ".edn")
+    :observation (str "entries/" (:entry rec) "/observations/" hash ".edn")
+    :link (str "links/" hash ".edn")
+    :page (str "pages/" hash ".edn")))
+
 (defn- edn-files
   "The .edn files in `dir`, sorted by name; staged and signature files
    are left out."
@@ -634,13 +676,16 @@
     (let [rec (dissoc rec :sig)
           f (io/file (home dir kind rec) (str (record/hash-of rec) ".edn"))
           sig-file (io/file (str f ".sig"))]
+      ;; the signature lands before its record, so a sync cut off between
+      ;; the two leaves a signature nobody lists rather than a record that
+      ;; reads as unsigned
       (cond
-        (created? ops f (.getBytes ^String (kp/edn-str rec) "UTF-8"))
-        (do (when sig (created? ops sig-file sig)) :added)
+        (.isFile f)
+        (if (and sig (not (.isFile sig-file)) (created? ops sig-file sig)) :signed :present)
 
-        (and sig (not (.isFile sig-file)) (created? ops sig-file sig)) :signed
-
-        :else :present)))
+        :else
+        (do (when sig (io/make-parents sig-file) (put-whole! ops sig-file sig))
+            (if (created? ops f (.getBytes ^String (kp/edn-str rec) "UTF-8")) :added :present)))))
   Feed
   (changes [_ cursor]
     (file-changes dir cursor (System/currentTimeMillis))))

@@ -17,6 +17,7 @@
    the whole sync before anything is written, so a tampered copy can not
    leak part of itself into another."
   (:require [clojure.string :as str]
+            [kajero.blob :as blob]
             [kajero.record :as record]
             [kajero.revisions :as revs]
             [kajero.store :as store]
@@ -52,11 +53,18 @@
 (defn name-problem
   "Why the name a store keeps the record of `item` - see
    kajero.store/listing - under does not fit it, or nil. `h` is the
-   record's hash."
+   record's hash. A revision or observation must name its entry by a
+   plain name (kajero.store/plain-entry?), since a flat-file or bucket
+   copy keeps it in a directory of that name."
   [{:keys [kind key record]} h]
-  (if (str/includes? (str key) "/")
+  (cond
+    (and (#{:revision :observation} kind) (not (store/plain-entry? (:entry record))))
+    "the record's entry id is not a plain name"
+
+    (str/includes? (str key) "/")
     (flat-name-problem kind key record h)
-    (when (not= key h) "the stored hash is not the record's hash")))
+
+    :else (when (not= key h) "the stored hash is not the record's hash")))
 
 (defn examine
   "Every record of `store` as {:kind :key :hash :record :verdict} with
@@ -100,7 +108,11 @@
 (defn- wanted
   "The records of `examined` that `held` - {hash signed?} of the receiving
    store - lacks, or holds without the signature they carry; each hash
-   once, its signed copy preferred, in the order of `kinds`."
+   once, its signed copy preferred, in the order of `kinds`. Revisions go
+   shallowest :seq first, so every revision lands after the one it builds
+   on: a sync cut off midway leaves each entry with a prefix of its
+   history rather than with revisions whose base is missing, which would
+   read as heads of a fork nobody wrote."
   [examined held]
   (let [best (reduce (fn [m {:keys [hash record] :as i}]
                        (if (and (contains? m hash) (or (:sig (:record (m hash))) (nil? (:sig record)))) m (assoc m hash i)))
@@ -108,7 +120,7 @@
                      examined)
         by-kind (group-by :kind (vals best))]
     (for [k kinds
-          {:keys [hash record] :as i} (sort-by :hash (by-kind k))
+          {:keys [hash record] :as i} (sort-by (juxt #(or (:seq (:record %)) 0) :hash) (by-kind k))
           :when (or (not (contains? held hash)) (and (:sig record) (not (held hash))))]
       i)))
 
@@ -132,9 +144,7 @@
       (with-meta (assoc report :refused true :dry-run? (boolean dry-run?)
                         :added {} :signed 0 :forked [])
         {:kajero/exit 1})
-      (let [held (into {} (keep (fn [{:keys [record]}]
-                                  (when record [(record/hash-of record) (some? (:sig record))])))
-                       (store/listing to))
+      (let [held (store/inventory to)
             todo (wanted examined held)
             results (mapv (fn [{:keys [kind hash record]}]
                             [kind (if dry-run?
@@ -153,3 +163,32 @@
                    (filterv #(revs/forked? (store/heads to %)) touched))
          :dry-run? (boolean dry-run?)
          :refused false}))))
+
+(def ^:private checkpoint-name #"[0-9A-Za-z]+-[0-9a-f]+\.checkpoint")
+
+(defn sync-checkpoint!
+  "Copies the newest checkpoint of the kajero.blob/Blobs `from` - a
+   <time>-<root>.checkpoint with its .sig, see kajero.checkpoint - to the
+   Blobs `to` unless it holds that checkpoint already: the signature
+   first, then the checkpoint only if absent, so `to` never holds a
+   checkpoint without its signature. Nothing is checked here; a reader
+   trusts a checkpoint only under its pinned key. Run after the records
+   are synced, so a copy holds a checkpoint only once it holds the records
+   the checkpoint covers, and a sync cut off before then leaves the
+   older checkpoint, under which kajero store verify reports the records
+   it covers as missing if any are. Returns {:checkpoint name :copied
+   bool}, with :checkpoint nil when `from` has none."
+  [from to {:keys [dry-run?]}]
+  (let [ks (set (blob/keys-under from ""))
+        newest (last (sort (filter #(and (re-matches checkpoint-name %) (ks (str % ".sig"))) ks)))]
+    (cond
+      (nil? newest) {:checkpoint nil :copied false}
+      (blob/present? to newest) {:checkpoint newest :copied false}
+      dry-run? {:checkpoint newest :copied false :would-copy true}
+      :else (let [sig (blob/fetch from (str newest ".sig"))
+                  body (blob/fetch from newest)]
+              (when-not (and sig body)
+                (throw (ex-info (str "the checkpoint " newest " vanished while it was copied") {:reason :kajero/checkpoint-gone})))
+              (blob/put-blob! to (str newest ".sig") sig false)
+              (blob/put-blob! to newest body true)
+              {:checkpoint newest :copied true}))))
