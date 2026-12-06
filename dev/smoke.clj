@@ -210,9 +210,12 @@
   (let [notes (str (fs/path tmp "notes"))
         human (keypair! tmp "human")
         agent (keypair! tmp "agent")
+        courier (keypair! tmp "courier")
         verifier (keypair! tmp "checkpoint")
         actors (str (fs/path tmp "allowed_signers"))
         token-file (str (fs/path tmp "mcp-token"))
+        token-store (str (fs/path tmp "mcp-tokens.edn"))
+        courier-file (str (fs/path tmp "courier.token"))
         token (apply str (repeatedly 48 #(rand-nth "0123456789abcdef")))
         port (free-port)
         base (str "http://127.0.0.1:" port)
@@ -223,12 +226,20 @@
               (let [proc (apply p/process (merge {:dir (str tmp) :extra-env {} :env env} opts) (concat command args))]
                 (swap! procs conj proc)
                 proc))]
-    (spit actors (str (:actor human) " " (:public human) "\n" (:actor agent) " " (:public agent) "\n"))
+    (spit actors (str (:actor human) " " (:public human) "\n" (:actor agent) " " (:public agent) "\n"
+                      (:actor courier) " namespaces=\"kajero\" " (:public courier) "\n"))
+    ;; a per-agent token, written to a file and never printed
+    (let [{:keys [exit out err]} @(run {:env (assoc env "KAJERO_MCP_TOKENS" token-store) :out :string :err :string}
+                                       "token" "issue" (:actor courier) "--key" (:key courier)
+                                       "--token-file" courier-file)]
+      (check! (zero? exit) "kajero token issue wrote a token for" (:actor courier) err)
+      (check! (not (str/includes? out (str/trim (slurp courier-file)))) "and did not print it"))
     ;; serve refuses a token file its group or others can read
     (fs/create-file token-file {:posix-file-permissions "rw-------"})
     (spit token-file token)
     ;; serve, with the pages and MCP on /mcp
     (let [server (run {:env (assoc env "KAJERO_PORT" (str port) "KAJERO_MCP_TOKEN_FILE" token-file
+                                   "KAJERO_MCP_TOKENS" token-store
                                    "KAJERO_MCP_ACTOR" (:actor agent) "KAJERO_MCP_KEY" (:key agent)
                                    "KAJERO_CHECKPOINT_KEY" (:key verifier))
                        :out :inherit :err :inherit}
@@ -266,6 +277,20 @@
                     (check! (and (= "verified" (:signature got)) (= (:actor agent) (:actor got)))
                             "MCP kajero_get reads it as verified, written by" (:actor got))
                     (check! (= [{:host "w-1" :cpus 8}] (edn/read-string (:data_edn got))) "the data came back as written")
+                    (let [ctoken (str/trim (slurp courier-file))
+                          csession (:session (rpc url ctoken nil {:jsonrpc "2.0" :id 1 :method "initialize"
+                                                                  :params {:protocolVersion "2025-06-18"}}))
+                          cid (:entry (tool url ctoken csession 2 "kajero_write"
+                                            {:title "Courier entry" :labels {:kind "fact" :system "smoke-courier"}
+                                             :evidence ["dev/smoke.clj"]}))
+                          cgot (tool url ctoken csession 3 "kajero_get" {:entry cid})
+                          refused (http/post url {:throw false
+                                                  :headers {"Authorization" (str "Bearer kajero_000000000000_" (subs ctoken 20))
+                                                            "Content-Type" "application/json"}
+                                                  :body "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"})]
+                      (check! (and (= "verified" (:signature cgot)) (= (:actor courier) (:actor cgot)))
+                              "a per-agent token writes as its own actor, verified:" (:actor cgot))
+                      (check! (= 401 (:status refused)) "an unknown per-agent token is refused with 401"))
                     (let [{:keys [status body]} (http/get (str base "/e/" id) {:throw false})]
                       (check! (= 200 status) "the entry page renders")
                       (check! (and (str/includes? body "<input type=\"checkbox\" disabled=\"\" checked=\"\"> written")
@@ -290,7 +315,7 @@
                                           :out :string :err :string}
                                          "checkpoint")
             latest (when (zero? exit) (:latest (edn/read-string out)))]
-        (check! (= 1 (:leaves latest)) "serve ran its shutdown hooks on SIGTERM: its last checkpoint holds the entry"
+        (check! (= 2 (:leaves latest)) "serve ran its shutdown hooks on SIGTERM: its last checkpoint holds both entries"
                 (pr-str latest) err))
         ;; the stdio MCP server
       (let [requests (concat [{:jsonrpc "2.0" :id 1 :method "initialize" :params {:protocolVersion "2025-06-18"}}

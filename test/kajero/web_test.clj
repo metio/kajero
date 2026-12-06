@@ -289,15 +289,19 @@
 (deftest the-mcp-token-file-must-be-the-owners-alone
   (let [f (str (temp/temp-dir) "/mcp-token")
         token (str/join (repeat 32 "a"))
-        env {"KAJERO_MCP_TOKEN_FILE" f "KAJERO_MCP_ACTOR" "claude"}]
+        env {"KAJERO_MCP_TOKEN_FILE" f "KAJERO_MCP_ACTOR" "claude"}
+        nb (notebook)]
     (spit f (str token "\n"))
     (set-mode! f "rw-r--r--")
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"owner only" (web/mcp-config env))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"owner only" (web/mcp-config nb env))
         "a token file others can read is refused")
     (set-mode! f "rw-------")
-    (is (= {:token token :writer {:actor "claude" :key nil}} (web/mcp-config env)))
+    (let [cfg (web/mcp-config nb env)]
+      (is (= {:actor "claude" :key nil} (:writer cfg)))
+      (is (= {:writer {:actor "claude" :key nil} :id :legacy} ((:authenticate cfg) (str "Bearer " token))))
+      (is (= {:refused :unknown} ((:authenticate cfg) (str "Bearer " (str/join (repeat 32 "b")))))))
     (spit f "short\n")
-    (is (thrown? clojure.lang.ExceptionInfo (web/mcp-config env)) "a short token is refused")))
+    (is (thrown? clojure.lang.ExceptionInfo (web/mcp-config nb env)) "a short token is refused")))
 
 ;; ------------------------------------------------- through a real server
 

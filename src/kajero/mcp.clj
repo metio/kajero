@@ -4,9 +4,10 @@
   "An MCP server over stdio and on /mcp: the notebook's reads and writes as
    tools.
 
-   Writes name the actor of KAJERO_ACTOR and, with KAJERO_KEY set, are signed
-   with that key, so every write an agent makes through the server is its
-   own record. A refusal answers as a tool error with its reason, also sent
+   Over stdio, writes name the actor of KAJERO_ACTOR and, with KAJERO_KEY
+   set, are signed with that key; on /mcp they name the actor the request's
+   bearer token maps to (see kajero.tokens), so every write an agent makes
+   through the server is its own record. A refusal answers as a tool error with its reason, also sent
    as a warning log message, and a line the server can not read answers as
    a JSON-RPC error, so the session survives whatever the client sends.
 
@@ -29,6 +30,7 @@
    in an answer is written as \\uXXXX."
   (:require [briko.json :as bj]
             [briko.mcp :as rpc]
+            [briko.loopback :as loopback]
             [briko.mcp.http :as http]
             [briko.mcp.inflight :as inflight]
             [briko.mcp.logging :as logging]
@@ -44,7 +46,8 @@
             [kajero.core :as k]
             [kajero.data :as data]
             [kajero.print :as kp]
-            [kajero.skills :as skills]))
+            [kajero.skills :as skills]
+            [kajero.tokens :as tokens]))
 
 (def ^:private entry-arg {:entry {:type "string" :description "The entry id"}})
 
@@ -358,37 +361,77 @@
 
 ;; ------------------------------------------------------------ over HTTP
 
+(defn- log-line!
+  "A line on stderr, which the service hands to the journal."
+  [line]
+  (binding [*out* *err*] (println line)))
+
 (defn http-endpoint
   "The handler of /mcp, MCP's Streamable HTTP transport through
    briko.mcp.http/handler: a function from `{:method :headers :body}`,
    headers lower-cased, to the response map, answered whole on the thread
-   that calls it. Writes are made as the MCP `writer`, never as the writer
-   of the pages. `token` is the bearer token, refused unless it is an RFC
-   6750 token of at least 32 characters; `port` the port served. A legacy
-   initialize opens a session, whose id later requests must name in
-   Mcp-Session-Id; `overrides` replaces any of `options`, for tests.
+   that calls it. A response to an authenticated request carries the
+   actor it wrote as under :kajero/actor, for the request log.
 
-   Anything on this machine can reach 127.0.0.1, so
-   briko.mcp.http/loopback-guard refuses a request carrying an Origin
-   other than this server's own (403), which keeps a web page from
-   driving it through DNS rebinding, and then one without the token
-   (401). The Host is the page server's to check
+   Who a request writes as comes from its bearer token, never from
+   anything else the client sends, and never the writer of the pages:
+   - `authenticate`, a function from the Authorization header value to
+     {:writer {:actor :key}} or {:refused reason} (see
+     kajero.tokens/authenticator), decides when given;
+   - otherwise `token` is the one bearer token, refused unless it is an
+     RFC 6750 token of at least 32 characters, and writes as `writer`.
+   A refused token is answered 401 with `WWW-Authenticate: Bearer` and the
+   same fixed body whatever the reason, so a client learns nothing about
+   which tokens exist; the reason, and the token's id and actor when it
+   named a record, go to `log` (stderr unless given), never the token.
+
+   Every writer gets its own MCP server and its own session registry, so
+   a session one agent opened answers 404 to every other agent. The skill
+   manifest is signed as `sign-as` (default `writer`), the server's actor,
+   whichever agent asks. `port` is the port served. A legacy initialize
+   opens a session, whose id later requests must name in Mcp-Session-Id;
+   `overrides` replaces any of `options`, for tests; a :sessions override
+   is shared by every writer.
+
+   Anything on this machine can reach 127.0.0.1, so a request carrying an
+   Origin other than this server's own is refused first (403), which keeps
+   a web page from driving it through DNS rebinding and tells it nothing
+   about tokens. The Host is the page server's to check
    (kajero.web/request-guard).
 
-   Requests run under the in-flight registry of `options`: at most its
-   :max-requests at once (503 beyond), each answered with an error past
-   its deadline. A request of a legacy session is cancelled by
-   `notifications/cancelled` on that session; a request without a session
-   runs in a scope of its own, so two clients sending the same id neither
-   collide nor cancel each other."
+   Requests run under the in-flight registry of `options`, shared by every
+   writer: at most its :max-requests at once (503 beyond), each answered
+   with an error past its deadline. A request of a legacy session is
+   cancelled by `notifications/cancelled` on that session; a request
+   without a session runs in a scope of its own, so two clients sending
+   the same id neither collide nor cancel each other."
   ([nb cfg] (http-endpoint nb cfg nil))
-  ([nb {:keys [token writer port]} overrides]
-   (let [{:keys [sessions inflight] :as opts} (merge (options nb writer) overrides)]
-     (http/handler (server opts)
-                   (cond-> {:guard (http/loopback-guard {:port port :token token})
-                            :max-message-bytes max-message-bytes
-                            :sessions sessions}
-                     inflight (assoc :inflight inflight))))))
+  ([nb {:keys [token writer port authenticate sign-as log] :or {log log-line!}} overrides]
+   (let [authenticate (or authenticate
+                          (tokens/authenticator {:legacy {:token (loopback/token token) :writer writer}
+                                                 :verifier (:verifier nb)}))
+         {:keys [inflight] :as base} (merge (options nb (or sign-as writer)) overrides)
+         origin (loopback/config {:host "127.0.0.1" :port port})
+         build (fn [w]
+                 (let [sessions (if (contains? overrides :sessions)
+                                  (:sessions overrides)
+                                  (session/registry {:new-id #(k/start-session! nb)}))]
+                   (http/handler (server (assoc base :writer w :sessions sessions))
+                                 (cond-> {:guard (constantly nil)
+                                          :max-message-bytes max-message-bytes
+                                          :sessions sessions}
+                                   inflight (assoc :inflight inflight)))))
+         handlers (atom {})
+         handler-for (fn [w]
+                       (or (get @handlers w)
+                           (get (swap! handlers #(if (contains? % w) % (assoc % w (build w)))) w)))]
+     (fn [request]
+       (or (loopback/origin-refusal origin request)
+           (let [who (authenticate (get-in request [:headers "authorization"]))]
+             (if-let [w (:writer who)]
+               (assoc ((handler-for w) request) :kajero/actor (:actor w))
+               (do (log (tokens/refusal-line who))
+                   (:bearer loopback/refusals)))))))))
 
 (defn -main
   "kajero mcp: the MCP server over stdio for the notebook KAJERO_DIR or
