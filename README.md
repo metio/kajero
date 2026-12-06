@@ -329,6 +329,7 @@ probes and scripts that read the same data the pages show:
 | `/e/<id>.edn` | one entry with its data, standing, links and cited tickets |
 | `/e/<id>/history.edn` | every revision, observation and link of the entry |
 | `/labels.edn` | every label with its value counts |
+| `/citations.edn?cite=…` | the check of a list of citations `<entry>@<revision>`, separated by commas or spaces (see [Answer provenance](#answer-provenance)) |
 
 A selector the notebook refuses answers 400 with `{:refused … :message …}`.
 
@@ -603,6 +604,41 @@ keeps it retired. `kajero restore <id> --base <rev>` (or `kajero_restore`)
 lifts the retirement. An entry that a better one replaces is linked as
 `supersedes` instead, so the reader finds the replacement.
 
+## Answer provenance
+
+An answer that rests on the notebook cites each entry it used as
+`<entry>@<revision>`: the entry's id (the full uuid, or a prefix of at
+least eight characters) and the full revision hash a read returned
+(`sha256-` and 64 hex digits), with the standing and signature verdict that
+read showed. The hash covers the revision's canonical bytes, which name the
+entry, so a citation names one record in every copy of the notebook.
+
+`kajero_verify_citations`, `GET /citations.edn?cite=…` and `kajero
+verify-citations` check such a list later. Each citation is answered on its
+own, in the order given:
+
+| `:status` | Meaning |
+|---|---|
+| `current` | the revision is the entry's current one |
+| `superseded` | a later revision exists; `:superseded-by` lists the revisions built on it, `:current-revision` names the current one |
+| `unknown-revision` | the entry has no revision with that hash |
+| `unknown-entry` | no entry has that id or prefix |
+| `ambiguous-entry` | the prefix fits several entries; cite the full id |
+| `malformed` | not `<entry>@sha256-<64 hex digits>` |
+
+A known revision also carries its `:signature` verdict, its `:standing`
+derived when asked from the observations of that revision, its `:actor` and
+`:at`, `:retired?` and `:superseded-by-entries`, the entries linked as
+superseding it. The answer names `:checked-at`, `:counts` per status, and
+`:intact?`, which holds when every citation is current, verified,
+undisputed, not retired and not superseded by another entry; the command
+exits 1 otherwise. A check returns no title, body, labels, data or evidence,
+of the cited entries or of any other, and counts nothing in the retrieval
+records. It takes at most 100 citations; a longer or empty list is refused
+whole, and a citation over 128 characters is answered `malformed` without
+being echoed. [ADR 0006](docs/decisions/0006-answer-provenance-contract.md)
+records the contract.
+
 ## Command line
 
 ```sh
@@ -616,6 +652,7 @@ bb kajero revise <id> --base <revision> --body -
 bb kajero labels
 bb kajero usage
 bb kajero checkpoint
+bb kajero verify-citations 0d3606b0@sha256-<64 hex digits> <entry>@<revision>
 ```
 
 `observe-many` records one observation per item and judges each on its own:
@@ -653,7 +690,8 @@ interface only and refuses forms from other sites.
 `bb mcp` serves the notebook over stdio to an MCP client, with the tools
 `kajero_search`, `kajero_get`, `kajero_history`, `kajero_labels`,
 `kajero_write`, `kajero_revise`, `kajero_observe`, `kajero_observe_many`, `kajero_retire`,
-`kajero_restore`, `kajero_link` and `kajero_migrate`. It reads
+`kajero_restore`, `kajero_link`, `kajero_migrate`, `kajero_checkpoint` and
+`kajero_verify_citations`. It reads
 the same environment as the command line; every write names `KAJERO_ACTOR`
 and is signed with `KAJERO_KEY` when it is set.
 
