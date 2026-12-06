@@ -229,20 +229,28 @@
                 ^ResultSet rs (.executeQuery st "PRAGMA user_version")]
       (if (and (.next rs) (<= 2 (.getLong rs 1))) 2 1))))
 
+(def ^:private busy-timeout-ms
+  "How long a connection waits for another connection's write lock."
+  10000)
+
 (defn transact!
-  "Runs `f` in one transaction on `conn`, holding its lock, rolled back
-   when it throws."
+  "Runs `f` in one write transaction on `conn`, holding its lock, rolled
+   back when it throws. The transaction takes SQLite's write lock when it
+   begins (BEGIN IMMEDIATE): a deferred one that reads first and writes
+   later fails with SQLITE_BUSY, without waiting, when another connection
+   wrote in between, while an immediate one waits out the busy timeout
+   for its turn and then reads what that writer left."
   [^Connection conn f]
   (locking conn
-    (.setAutoCommit conn false)
-    (try
-      (let [result (f)]
-        (.commit conn)
-        result)
-      (catch Exception e
-        (.rollback conn)
-        (throw e))
-      (finally (.setAutoCommit conn true)))))
+    (with-open [st (.createStatement conn)]
+      (.execute st "BEGIN IMMEDIATE")
+      (try
+        (let [result (f)]
+          (.execute st "COMMIT")
+          result)
+        (catch Exception e
+          (.execute st "ROLLBACK")
+          (throw e))))))
 
 (defn- sqlite-revisions
   [conn entry]
@@ -346,6 +354,8 @@
    (when (and read-only? (not (.isFile (io/file path))))
      (throw (ex-info (str "no notebook at " path) {:reason :kajero/no-notebook :path (str path)})))
    (let [conn (DriverManager/getConnection (str "jdbc:sqlite:" path))]
+     (with-open [st (.createStatement conn)]
+       (.execute st (str "PRAGMA busy_timeout = " busy-timeout-ms)))
      (when-not read-only?
        (let [fresh? (not (table-exists? conn "revisions"))]
          (with-open [st (.createStatement conn)]
