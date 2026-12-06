@@ -930,6 +930,105 @@ records `TO` held unsigned, and the entries that are forked afterwards.
 A flat-file notebook in git also replicates with `git pull` and `git push`,
 since two copies never write the same file with different bytes.
 
+## Backups to object storage
+
+`kajero sync` also copies a notebook to and from S3-compatible object
+storage - AWS S3, Hetzner Object Storage, Cloudflare R2, MinIO - named as
+`s3://<bucket>/<prefix>`. The bucket holds the flat-file layout of
+[Storage](#storage) as object keys under the prefix, each signature as the
+object beside its record with `.sig` appended, and the newest signed
+checkpoint under `<prefix>/checkpoints/`:
+
+```sh
+export KAJERO_ACTORS=~/.config/kajero/allowed_signers
+export KAJERO_S3_ENDPOINT=https://fsn1.your-objectstorage.com KAJERO_S3_REGION=fsn1
+export AWS_SHARED_CREDENTIALS_FILE=~/.config/kajero/s3-credentials   # owner-only
+kajero sync ~/notes s3://kajero-backups/team --dry-run
+kajero sync ~/notes s3://kajero-backups/team
+```
+
+A bucket copy is a backup and a replica, never a notebook a server writes
+to: a writer must land a revision against the entry's heads under a lock
+(ADR 0002), and object storage has none to take. Serve the notebook from a
+directory or SQLite and sync it to the bucket on a schedule.
+
+| Variable | Meaning |
+| --- | --- |
+| `KAJERO_S3_ENDPOINT` | the service's base URL; else `AWS_ENDPOINT_URL_S3`, else `AWS_ENDPOINT_URL`, else `https://s3.<region>.amazonaws.com` |
+| `KAJERO_S3_REGION` | the signing region; else `AWS_REGION`, `AWS_DEFAULT_REGION` or the profile's `region` in `~/.aws/config`; required |
+| `KAJERO_S3_PATH_STYLE` | `true` for `<endpoint>/<bucket>/<key>`, `false` for `<bucket>.<endpoint>/<key>`; `true` with an endpoint set, `false` for AWS |
+| `KAJERO_S3_SSE` | server-side encryption asked for every upload: `AES256`, `aws:kms` or `aws:kms:dsse` |
+| `KAJERO_S3_SSE_KMS_KEY_ID` | the KMS key of `aws:kms` and `aws:kms:dsse` |
+| `KAJERO_S3_PARALLELISM` | how many objects a listing reads at once, 8 |
+
+Credentials come from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`
+(with `AWS_SESSION_TOKEN`), else from the profile `AWS_PROFILE` (default
+`default`) of the shared credentials file `AWS_SHARED_CREDENTIALS_FILE`
+(default `~/.aws/credentials`), which must be accessible to its owner only.
+Nothing reads credentials from the command line or the location, and
+nothing prints them: errors name the method, bucket, key and S3 error code.
+The instance metadata service, SSO and `credential_process` are not read.
+Requests are signed with AWS Signature Version 4 over the SHA-256 of their
+body, so the service refuses an upload that arrives altered or cut short.
+They go over https only; plain http is accepted for an endpoint written as
+a loopback address (`http://127.0.0.1:9000`), for a local test server. The
+key needs `s3:ListBucket`, `s3:GetObject` and `s3:PutObject`; kajero never
+deletes an object.
+
+| Service | `KAJERO_S3_ENDPOINT` | `KAJERO_S3_REGION` |
+| --- | --- | --- |
+| Hetzner Object Storage | `https://<location>.your-objectstorage.com`, as the console shows it | the location, such as `fsn1` |
+| Cloudflare R2 | `https://<account id>.r2.cloudflarestorage.com` | `auto` |
+| MinIO | its URL, such as `http://127.0.0.1:9000` | `us-east-1` unless configured |
+| AWS S3 | unset | the bucket's region |
+
+The endpoints follow the forms the providers document and were not tested
+against the services themselves; kajero's tests run against an in-process
+S3 fake, and a backup and restore of a copy of a real notebook was
+rehearsed against MinIO. A Hetzner Storage Box speaks SFTP,
+SMB and WebDAV, not S3; it can hold a backup as a directory notebook
+(`kajero sync ~/notes /mnt/storage-box/notes` on a mounted box).
+
+A sync checks the bucket's records exactly as a directory's: a tampered,
+renamed or unsigned object refuses a restore whole, writing nothing. An
+object key under `entries/`, `links/` or `pages/` that fits no record of
+the layout, or names an entry directory that is not a plain name, refuses
+it too. A second sync of an unchanged notebook lists the bucket and
+uploads nothing. Each record is uploaded after its signature and only if
+its key is absent (`If-None-Match: *`, or a HEAD first where the service
+does not implement it), so a sync cut off at any point leaves a bucket
+whose every record is whole and signed. The checkpoint is uploaded after
+every record, so a bucket holds a checkpoint only once it holds the
+records the checkpoint covers; a cut-off sync leaves the bucket's older
+checkpoint, or none, and running the sync again finishes it.
+
+Server-side encryption is the service's: kajero passes the headers above
+and does not encrypt objects itself. Bucket versioning or object lock
+protect a backup against a key that can overwrite; a lifecycle rule on
+`<prefix>/checkpoints/` bounds the checkpoints that accumulate, one per
+sync that found a newer one.
+
+### Restoring a backup
+
+Restore into an empty directory, check it, then serve it:
+
+```sh
+kajero sync s3://kajero-backups/team ~/restore/notes
+KAJERO_DIR=~/restore/notes KAJERO_CHECKPOINT_PUBKEY=~/.config/kajero/checkpoint_ed25519.pub \
+  kajero store verify
+```
+
+The restored directory holds every record and signature of the bucket, and
+the bucket's newest checkpoint lands in `~/restore/notes.checkpoints`.
+`store verify` then shows the restored copy's records by kind, signature
+verdicts and forked entries, and how much of it that checkpoint covers:
+`:missing 0` says nothing the checkpoint held was lost, and `:covered`
+below `:records` counts what was written after the checkpoint was signed.
+Compare the counts with `store verify` on the live notebook, or keep the
+report of each backup. A restore cut off midway exits 1 and leaves the
+directory without the checkpoint, so `store verify` shows no coverage;
+running the restore again finishes it.
+
 ## Signed checkpoints
 
 A server can sign checkpoints of the notebook: a Merkle tree over every
@@ -977,7 +1076,9 @@ key the actors file grants is refused, and checkpoint signatures use their
 own namespace, `kajero-checkpoint`. The server signs a checkpoint once warm,
 every interval, after the given number of writes and when it stops; a
 notebook whose root did not change signs none. Checkpoints sit beside the
-store, never in it, so neither `git` nor a sync of the store carries them.
+store, never in it, so neither `git` nor a sync between two directories or
+databases carries them; a sync to or from object storage carries the newest
+one (see [Backups to object storage](#backups-to-object-storage)).
 The command line reads checkpoints with `KAJERO_CHECKPOINT_PUBKEY` set, and
 never signs one.
 
@@ -1187,6 +1288,7 @@ bb kajero verify-citations 0d3606b0@sha256-<64 hex digits> <entry>@<revision>
 bb kajero store verify
 bb kajero store migrate            # what --apply would change
 bb kajero sync <from> <to>
+bb kajero sync ~/notes s3://kajero-backups/team   # see Backups to object storage
 ```
 
 `store verify` reports the notebook's layout, its records by kind, their

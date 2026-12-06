@@ -101,8 +101,9 @@ that to revisions is the smallest change that makes a notebook mergeable.
 Points 1 to 5 are implemented in `kajero.revisions` (heads, forks and the
 current head), `kajero.store` (layouts, the write lock, `put!` and
 `listing`), `kajero.layout` (`kajero store migrate` and `store verify`)
-and `kajero.replica` (`kajero sync`). Point 6, the S3 store, is not. The
-choices the decision left open:
+and `kajero.replica` (`kajero sync`); point 6 in `kajero.blob`,
+`kajero.blob-store`, `kajero.s3` and `kajero.s3.sigv4`. The choices the
+decision left open:
 
 - **Layouts.** A flat-file notebook names its layout in `layout.edn`
   (`{:layout 2}`); one without it that holds `entries/` is of layout 1. A
@@ -138,3 +139,39 @@ choices the decision left open:
   layout 3, `put!` would gain a delete for payload keys only, and the
   sync's order of kinds (revisions, observations, links, pages) would put
   erasure records first.
+- **The S3 store is a replica.** `kajero.blob-store` keeps the layout over
+  the blob interface of point 6 and answers reads and `put!`; it refuses
+  `append!`. A writer's base check (point 4) needs the entry's heads and
+  the landing of the revision to be one atomic step, and object stores
+  offer no lock for it: a conditional write makes a key's creation atomic,
+  not a decision over several keys. Two servers writing one bucket would
+  fork every entry they both revise instead of refusing the second write.
+  Serving a notebook from a bucket stays open until a lock service or a
+  single-writer lease exists; until then a bucket is what `kajero sync`
+  backs a notebook up to and restores it from.
+- **Uploads.** The signature is uploaded before its record and the record
+  with `If-None-Match: *` (a HEAD first where the service answers 501), so
+  every listed record carries its signature and a cut-off sync leaves a
+  smaller valid copy. A sync into a bucket learns what it holds from the
+  key names, since a key names its content, and reads objects only for
+  layout-1 names.
+- **Checkpoints travel with object storage.** A sync to or from an
+  `s3://` location copies the newest checkpoint of `FROM`, after every
+  record, to `<prefix>/checkpoints/` or to the directory beside the
+  notebook. A restored copy then shows under `store verify` whether it
+  holds every record the checkpoint covered. A sync between two
+  directories or databases carries none, so a replica served under
+  another checkpoint key gets no foreign checkpoint.
+- **Signing and transport.** Signature Version 4 is implemented on the
+  JDK (`javax.crypto` HMAC-SHA256), checked against the AWS documentation's
+  example, and requests go through `briko.http`: https except to a
+  loopback address, no redirects, bounded deadlines and bodies, and no
+  header value in any error. An SDK would add dependencies and reflection
+  configuration to the native binary for four requests (list, get, head,
+  put). Listings are scanned for their few elements rather than parsed as
+  XML, so no entity or document type is ever resolved.
+- **Credentials** come from the AWS environment variables or an
+  owner-only shared credentials file, and print as redacted; network
+  sources (instance metadata, SSO) and `credential_process` are not read.
+  Server-side encryption headers pass through; client-side encryption
+  is F10.
