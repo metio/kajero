@@ -31,7 +31,19 @@
    - serve signs a checkpoint with a key of its own and reports it over
      MCP, a SIGTERM ends it with 143 after its shutdown hooks signed a last
      checkpoint, and the command line reports the changed revision's signed
-     bytes as a missing record.
+     bytes as a missing record;
+   - with an OIDC login, serve sends a page to the login, completes the
+     authorization code flow against an OpenID provider smoke runs on
+     loopback (discovery, the JWK set and the token endpoint, signing ID
+     tokens with an Ed25519 key minted for the run), serves the pages to
+     the session, writes an entry from the form as the server's actor for
+     the logged-in person, refuses a subject the users file does not name,
+     and answers /healthz and /readyz on its operator listener;
+   - serve with a certificate of its own, made with openssl, answers its
+     pages and its operator listener over https and nothing in plain text;
+   - the command line checks a git: citation against a clone the evidence
+     configuration names, verified for a commit the clone holds and failed
+     for one it does not.
 
    It exits 0 when every check held and 1 naming the first that failed.
    Whatever ends the run - a check that failed, a kajero that died, an
@@ -44,7 +56,8 @@
             [babashka.process :as p]
             [cheshire.core :as json]
             [clojure.edn :as edn]
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [org.httpkit.server :as hk]))
 
 (defn- words
   "The parts of msg that print as something."
@@ -202,6 +215,268 @@
     (fn [msg]
       (let [id (if (= "resources/read" (:method msg)) (read-ids (get-in msg [:params :uri])) (:id msg))]
         (or (by-id id) (fail! "stdio MCP wrote no answer to" (pr-str msg)))))))
+
+(defn- b64url
+  "The unpadded base64url text of the bytes b."
+  [^bytes b]
+  (.encodeToString (.withoutPadding (java.util.Base64/getUrlEncoder)) b))
+
+(defn- query-params
+  "The parameters of the query of URL u as a map."
+  [u]
+  (into {} (for [kv (str/split (or (.getRawQuery (java.net.URI. u)) "") #"&")
+                 :let [[k v] (str/split kv #"=" 2)]
+                 :when (seq k)]
+             [(java.net.URLDecoder/decode ^String k "UTF-8") (java.net.URLDecoder/decode (str v) "UTF-8")])))
+
+(defn- form-body
+  "The body of a request as a parameter map, for a form-encoded POST."
+  [body]
+  (query-params (str "http://x/?" (if (string? body) body (slurp body)))))
+
+(defn- start-provider!
+  "An OpenID provider on loopback for the login check: it answers
+   discovery, the JWK set and the token endpoint, and signs ID tokens with
+   an Ed25519 key minted for the run. `logins` is an atom of code to
+   {:sub :nonce :challenge :redirect-uri}, filled by `authorize!`.
+   Returns {:issuer :stop :logins}."
+  [client-id]
+  (let [kp (.generateKeyPair (java.security.KeyPairGenerator/getInstance "Ed25519"))
+        enc (.getEncoded (.getPublic kp))
+        jwk {"kty" "OKP" "crv" "Ed25519" "kid" "smoke-1" "use" "sig"
+             "x" (b64url (java.util.Arrays/copyOfRange enc (- (alength enc) 32) (alength enc)))}
+        logins (atom {})
+        issuer (promise)
+        sign (fn [claims]
+               (let [part #(b64url (.getBytes (json/generate-string %) "UTF-8"))
+                     input (str (part {"alg" "EdDSA" "kid" "smoke-1" "typ" "JWT"}) "." (part claims))
+                     sig (doto (java.security.Signature/getInstance "Ed25519")
+                           (.initSign (.getPrivate kp))
+                           (.update (.getBytes input "US-ASCII")))]
+                 (str input "." (b64url (.sign sig)))))
+        json-response (fn [status m] {:status status :headers {"Content-Type" "application/json"}
+                                      :body (json/generate-string m)})
+        handler (fn [{:keys [uri request-method body]}]
+                  (case [request-method uri]
+                    [:get "/.well-known/openid-configuration"]
+                    (json-response 200 {"issuer" @issuer
+                                        "authorization_endpoint" (str @issuer "/authorize")
+                                        "token_endpoint" (str @issuer "/token")
+                                        "jwks_uri" (str @issuer "/jwks")
+                                        "response_types_supported" ["code"]
+                                        "code_challenge_methods_supported" ["S256"]
+                                        "id_token_signing_alg_values_supported" ["EdDSA"]
+                                        "token_endpoint_auth_methods_supported" ["none"]})
+                    [:get "/jwks"] (json-response 200 {"keys" [jwk]})
+                    [:post "/token"]
+                    (let [form (form-body body)
+                          login (get @logins (get form "code"))
+                          verifier (str (get form "code_verifier"))
+                          challenge (b64url (.digest (java.security.MessageDigest/getInstance "SHA-256")
+                                                     (.getBytes verifier "US-ASCII")))]
+                      (swap! logins dissoc (get form "code"))
+                      (if (and login (= challenge (:challenge login)) (= (get form "redirect_uri") (:redirect-uri login)))
+                        (let [now (quot (System/currentTimeMillis) 1000)]
+                          (json-response 200 {"access_token" "opaque" "token_type" "Bearer"
+                                              "id_token" (sign {"iss" @issuer "aud" client-id "sub" (:sub login)
+                                                                "iat" now "exp" (+ now 300) "nonce" (:nonce login)})}))
+                        (json-response 400 {"error" "invalid_grant"})))
+                    {:status 404 :body "unknown"}))
+        server (hk/run-server handler {:ip "127.0.0.1" :port 0 :legacy-return-value? false})]
+    (deliver issuer (str "http://127.0.0.1:" (hk/server-port server)))
+    {:issuer @issuer :logins logins :stop #(hk/server-stop! server)}))
+
+(defn- authorize!
+  "What the provider does when the browser arrives at its authorization
+   URL `url` and the person logs in as `sub`: it keeps a code for the
+   login and returns the query of the redirect back to the client."
+  [{:keys [logins]} url sub]
+  (let [q (query-params url)
+        code (str "code-" (random-uuid))]
+    (swap! logins assoc code {:sub sub :nonce (get q "nonce") :challenge (get q "code_challenge")
+                              :redirect-uri (get q "redirect_uri")})
+    (str "code=" code "&state=" (java.net.URLEncoder/encode ^String (get q "state") "UTF-8"))))
+
+(def ^:private no-redirects
+  (delay (http/client {:follow-redirects :never})))
+
+(defn- fetch
+  "The answer of `method` on `url` with the cookie header `cookie`, the
+   form `form` and the headers `headers`, without following a redirect."
+  [method url & [{:keys [cookie form headers]}]]
+  (http/request {:method method :uri url :throw false :client @no-redirects
+                 :headers (cond-> (or headers {})
+                            cookie (assoc "Cookie" cookie)
+                            form (assoc "Content-Type" "application/x-www-form-urlencoded"))
+                 :body (when form
+                         (str/join "&" (for [[k v] form]
+                                         (str (java.net.URLEncoder/encode (str k) "UTF-8") "="
+                                              (java.net.URLEncoder/encode (str v) "UTF-8")))))}))
+
+(defn- set-cookies
+  "The cookies an answer sets, name to value."
+  [response]
+  (let [v (get-in response [:headers "set-cookie"])]
+    (into {} (for [c (if (string? v) [v] v)
+                   :let [[_ n value] (re-find #"^([^=;]+)=([^;]*)" c)]
+                   :when n]
+               [n value]))))
+
+(defn- log-in!
+  "Runs the login of `sub` at the server on `base` through `provider`;
+   the callback's answer."
+  [base provider sub]
+  (let [start (fetch :get (str base "/auth/login?next=%2F"))
+        login-cookie (get (set-cookies start) "__Host-kajero-login")
+        location (get-in start [:headers "location"])]
+    (check! (and (= 303 (:status start)) (str/starts-with? (str location) (str (:issuer provider) "/authorize?"))
+                 (some? login-cookie))
+            "the login sends the browser to the provider with a login cookie" (:status start) location)
+    (let [params (query-params location)]
+      (check! (and (= "S256" (get params "code_challenge_method")) (= "openid" (get params "scope"))
+                   (seq (get params "state")) (seq (get params "nonce")))
+              "the authorization request carries PKCE S256, state and nonce"))
+    (fetch :get (str base "/auth/callback?" (authorize! provider location sub))
+           {:cookie (str "__Host-kajero-login=" login-cookie)})))
+
+(defn- check-oidc-login!
+  "The login checks: a serve with an OIDC login against a provider on
+   loopback, and its operator listener."
+  [run env tmp]
+  (let [client-id "kajero-smoke"
+        provider (start-provider! client-id)
+        port (free-port)
+        ops-port (free-port)
+        base (str "http://127.0.0.1:" port)
+        users (str (fs/path tmp "users.edn"))]
+    (try
+      (fs/create-file users {:posix-file-permissions "rw-------"})
+      (spit users (pr-str {:users [{:subject "smoke-person" :actor "person"}]}))
+      (let [server (run {:env (-> env
+                                  (dissoc "KAJERO_DIR")
+                                  (assoc "KAJERO_DB" (str (fs/path tmp "notes-oidc.db"))
+                                         "KAJERO_PORT" (str port)
+                                         "KAJERO_OPS_PORT" (str ops-port)
+                                         "KAJERO_OIDC_ISSUER" (:issuer provider)
+                                         "KAJERO_OIDC_CLIENT_ID" client-id
+                                         "KAJERO_OIDC_USERS" users
+                                         "KAJERO_PUBLIC_URL" base))
+                         :out :inherit :err :inherit}
+                        "serve")]
+        (check! (wait-for server (str "http://127.0.0.1:" ops-port "/healthz") 60000)
+                "serve with an OIDC login answered /healthz on its operator listener")
+        (let [ready (http/get (str "http://127.0.0.1:" ops-port "/readyz") {:throw false})]
+          (check! (and (= 200 (:status ready)) (str/includes? (str (:body ready)) "notebook ok"))
+                  "the operator listener answers /readyz" (:body ready)))
+        (let [home (fetch :get (str base "/"))]
+          (check! (and (= 303 (:status home)) (str/starts-with? (str (get-in home [:headers "location"])) "/auth/login"))
+                  "a page without a session is sent to the login" (:status home)))
+        (check! (= 401 (:status (fetch :get (str base "/labels.edn")))) "an EDN read without a session is refused with 401")
+        (let [callback (log-in! base provider "smoke-person")
+              session (get (set-cookies callback) "__Host-kajero-session")
+              cookie (str "__Host-kajero-session=" session)]
+          (check! (and (= 303 (:status callback)) (some? session) (seq session))
+                  "the callback exchanged the code, verified the ID token and started a session" (:status callback)
+                  (:body callback))
+          (let [new-page (fetch :get (str base "/new") {:cookie cookie})
+                csrf (second (re-find #"<input[^>]*name=\"token\"[^>]*value=\"([^\"]+)\"" (str (:body new-page))))]
+            (check! (and (= 200 (:status new-page)) (some? csrf)) "the session reads the pages, with its own form token"
+                    (:status new-page))
+            (let [posted (fetch :post (str base "/new") {:cookie cookie :headers {"Origin" base}
+                                                         :form {"token" csrf "title" "Written after an OIDC login"
+                                                                "body" "From the smoke test." "labels" "kind=fact\nsystem=smoke-oidc"
+                                                                "evidence" "dev/smoke.clj"}})
+                  id (second (re-matches #"/e/(.+)" (str (get-in posted [:headers "location"]))))
+                  edn (when id (fetch :get (str base "/e/" id ".edn") {:cookie cookie}))
+                  got (when (= 200 (:status edn)) (edn/read-string (:body edn)))]
+              (check! (some? id) "the form wrote an entry for the logged-in person" (:status posted) (:body posted))
+              (check! (and (= "person" (:for got)) (= (get env "KAJERO_ACTOR") (:actor got)) (= "verified" (name (:signature got))))
+                      "the entry is signed by the pages' actor for the person, verified"
+                      (pr-str (select-keys got [:actor :for :signature]))))))
+        (let [refused (log-in! base provider "smoke-stranger")]
+          (check! (and (= 403 (:status refused)) (nil? (get (set-cookies refused) "__Host-kajero-session")))
+                  "a subject the users file does not name is refused without a session" (:status refused)))
+        (p/destroy server)
+        (deref server 10000 nil))
+      (finally ((:stop provider))))))
+
+(defn- check-tls!
+  "The TLS check: serve with a certificate of its own on loopback, made
+   for the run with openssl, answers its pages and its operator listener
+   over https. Skipped with a line when openssl is missing."
+  [run env tmp]
+  (let [cert (str (fs/path tmp "tls-cert.pem"))
+        key (str (fs/path tmp "tls-key.pem"))
+        made (try (p/shell {:out :string :err :string :continue true}
+                           "openssl" "req" "-x509" "-newkey" "ec" "-pkeyopt" "ec_paramgen_curve:P-256" "-nodes"
+                           "-keyout" key "-out" cert "-days" "1" "-subj" "/CN=127.0.0.1"
+                           "-addext" "subjectAltName=IP:127.0.0.1")
+                  (catch Exception _ nil))]
+    (if-not (and made (zero? (:exit made)))
+      (println "smoke: skipped: TLS, since openssl could not make a certificate")
+      (let [_ (fs/set-posix-file-permissions key "rw-------")
+            port (free-port)
+            ops-port (free-port)
+            insecure (http/client {:ssl-context {:insecure true}})
+            get-tls (fn [url] (try (http/get url {:client insecure :throw false :timeout 1000})
+                                   (catch Exception _ nil)))
+            server (run {:env (-> env
+                                  (dissoc "KAJERO_DIR")
+                                  (assoc "KAJERO_DB" (str (fs/path tmp "notes-tls.db"))
+                                         "KAJERO_PORT" (str port) "KAJERO_OPS_PORT" (str ops-port)
+                                         "KAJERO_TLS_CERT" cert "KAJERO_TLS_KEY" key))
+                         :out :inherit :err :inherit}
+                        "serve")
+            until (+ (System/currentTimeMillis) 60000)
+            health (loop []
+                     (let [r (get-tls (str "https://127.0.0.1:" ops-port "/healthz"))]
+                       (cond
+                         (= 200 (:status r)) r
+                         (not (p/alive? server)) (fail! "serve with TLS ended with" (:exit @server))
+                         (> (System/currentTimeMillis) until) r
+                         :else (do (Thread/sleep 100) (recur)))))]
+        (check! (= 200 (:status health)) "serve with TLS answers /healthz on its operator listener over https")
+        (check! (= 200 (:status (get-tls (str "https://127.0.0.1:" port "/")))) "and its pages over https")
+        (check! (nil? (try (http/get (str "http://127.0.0.1:" port "/") {:throw false :timeout 1000})
+                           (catch Exception _ nil)))
+                "and nothing in plain text")
+        (p/destroy server)
+        (deref server 10000 nil)))))
+
+(defn- check-git-evidence!
+  "The git evidence checks: a SQLite notebook whose evidence configuration
+   names a clone made for the run."
+  [run env tmp]
+  (let [repo (str (fs/path tmp "evidence-repo"))
+        config (str (fs/path tmp "evidence.edn"))
+        genv {"GIT_CONFIG_GLOBAL" "/dev/null" "GIT_CONFIG_NOSYSTEM" "1"
+              "GIT_AUTHOR_NAME" "smoke" "GIT_AUTHOR_EMAIL" "smoke@example.invalid"
+              "GIT_COMMITTER_NAME" "smoke" "GIT_COMMITTER_EMAIL" "smoke@example.invalid"}
+        git (fn [& args] (:out (apply p/shell {:dir repo :extra-env genv :out :string :err :string} "git" args)))
+        _ (fs/create-dirs repo)
+        _ (git "init" "-q" "-b" "main")
+        _ (spit (str (fs/path repo "README")) "evidence\n")
+        _ (git "add" "README")
+        _ (git "commit" "-q" "-m" "evidence")
+        commit (str/trim (git "rev-parse" "HEAD"))
+        missing (apply str (repeat 40 "e"))
+        _ (spit config (pr-str {:git {:repositories {"smoke/evidence" {:path repo :branch "main"}}}}))
+        nenv (-> env
+                 (dissoc "KAJERO_DIR")
+                 (assoc "KAJERO_DB" (str (fs/path tmp "notes-evidence.db")) "KAJERO_EVIDENCE" config))
+        cite (fn [c]
+               (let [{:keys [exit out err]} @(run {:env nenv :out :string :err :string}
+                                                  "write" "Git evidence" "--label" "kind=fact" "--label" "system=smoke-evidence"
+                                                  "--evidence" (str "git:smoke/evidence@" c))
+                     id (when (zero? exit) (:entry (edn/read-string out)))
+                     _ (check! (string? id) "the CLI wrote an entry citing a commit" err)
+                     got @(run {:env nenv :out :string :err :string} "get" id "--verify")]
+                 (:evidence-checks (edn/read-string (:out got)))))]
+    (let [[c] (cite commit)]
+      (check! (= "verified" (some-> (:verification c) name)) "get --verify reads a commit the clone holds as verified"
+              (pr-str c)))
+    (let [[c] (cite missing)]
+      (check! (= "failed" (some-> (:verification c) name)) "and one it does not hold as failed" (pr-str c)))))
 
 (defn- run-checks
   "Every check, run with `command` in the temporary directory `tmp`;
@@ -431,7 +706,10 @@
               status (when (zero? exit) (edn/read-string out))
               found @(run {:env pinned :out :string :err :string} "search" "missing-records")]
           (check! (and (:latest status) (= 1 (:missing status))) "the CLI reports the signed revision as missing" err)
-          (check! (= [entry] (map :entry (edn/read-string (:out found)))) "missing-records finds its entry" (:err found)))))
+          (check! (= [entry] (map :entry (edn/read-string (:out found)))) "missing-records finds its entry" (:err found))))
+      (check-oidc-login! run env tmp)
+      (check-tls! run env tmp)
+      (check-git-evidence! run env tmp))
     (println "smoke: every check held")))
 
 (defn -main

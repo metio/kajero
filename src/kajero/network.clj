@@ -18,6 +18,12 @@
    from a header, so a forwarded header can change neither the redirect
    URI of a login nor the origin forms are checked against.
 
+   KAJERO_OPS_PORT opens a second listener, on KAJERO_OPS_BIND
+   (127.0.0.1 by default), that serves /healthz, /readyz and /metrics and
+   nothing else. It reads no notebook content, so it may listen beyond
+   loopback without a login, and probes and scrapers reach it where the
+   pages answer only a proxy or only on loopback.
+
    Addresses are IP literals; no host name is ever resolved here."
   (:require [briko.net :as net]
             [clojure.string :as str])
@@ -63,9 +69,36 @@
                      (= (bit-and mask (aget a i)) (bit-and mask (aget bytes i)))))
                  (range (alength a))))))
 
+(defn- port-number
+  "The TCP port `text` names, 1-65535, or nil."
+  [text]
+  (when (and text (re-matches #"[0-9]{1,5}" text))
+    (let [p (Long/parseLong text)]
+      (when (<= 1 p 65535) p))))
+
+(defn ops-listener
+  "The operator listener of the environment `env`: {:bind :port} when
+   KAJERO_OPS_PORT is set, else nil. KAJERO_OPS_BIND without
+   KAJERO_OPS_PORT is refused, since it would open nothing."
+  [env]
+  (let [port (env "KAJERO_OPS_PORT")
+        bind (env "KAJERO_OPS_BIND")]
+    (cond
+      (and bind (not port))
+      (refuse! "KAJERO_OPS_BIND needs KAJERO_OPS_PORT, the port of the operator listener")
+
+      port
+      (let [bind (or bind "127.0.0.1")]
+        (when-not (port-number port)
+          (refuse! "KAJERO_OPS_PORT must be a port number, 1-65535"))
+        (when-not (ip-literal bind)
+          (refuse! "KAJERO_OPS_BIND must be an IP address, such as 127.0.0.1, 0.0.0.0 or ::"))
+        {:bind bind :port (port-number port)}))))
+
 (defn settings
   "The network settings of the environment `env` (a function of a
-   variable's name): {:bind :loopback? :tls {:cert :key} :proxies}."
+   variable's name): {:bind :loopback? :tls {:cert :key} :proxies :ops},
+   where :ops is the operator listener of `ops-listener`."
   [env]
   (let [bind (or (env "KAJERO_BIND") "127.0.0.1")
         cert (env "KAJERO_TLS_CERT")
@@ -77,7 +110,8 @@
     {:bind bind
      :loopback? (net/loopback-host? bind)
      :tls (when cert {:cert cert :key key})
-     :proxies (mapv parse-cidr (remove str/blank? (str/split (or (env "KAJERO_TRUSTED_PROXIES") "") #",")))}))
+     :proxies (mapv parse-cidr (remove str/blank? (str/split (or (env "KAJERO_TRUSTED_PROXIES") "") #",")))
+     :ops (ops-listener env)}))
 
 (defn check!
   "Refuses `settings` the server must not start with: an address that is

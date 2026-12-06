@@ -73,6 +73,22 @@
   (doseq [bad ["localhost" "example.org" "127.1" "0x7f000001" ""]]
     (is (some? (refusal-message #(network/settings {"KAJERO_BIND" bad}))) bad)))
 
+(deftest the-operator-listener-opens-only-with-its-port
+  (is (nil? (:ops (network/settings {}))))
+  (is (= {:bind "127.0.0.1" :port 7271} (:ops (network/settings {"KAJERO_OPS_PORT" "7271"}))))
+  (is (= {:bind "0.0.0.0" :port 9000} (:ops (network/settings {"KAJERO_OPS_PORT" "9000" "KAJERO_OPS_BIND" "0.0.0.0"}))))
+  (is (str/includes? (str (refusal-message #(network/settings {"KAJERO_OPS_BIND" "0.0.0.0"}))) "needs KAJERO_OPS_PORT"))
+  (doseq [bad ["0" "65536" "http" "-1" "7271 " "123456"]]
+    (is (some? (refusal-message #(network/settings {"KAJERO_OPS_PORT" bad}))) bad))
+  (doseq [bad ["localhost" "example.org" ""]]
+    (is (some? (refusal-message #(network/settings {"KAJERO_OPS_PORT" "7271" "KAJERO_OPS_BIND" bad}))) bad)))
+
+(deftest the-operator-listener-may-bind-beyond-loopback-without-a-login
+  (let [s (web/site {"KAJERO_OPS_PORT" "7271" "KAJERO_OPS_BIND" "0.0.0.0"})]
+    (is (nil? (:auth s)))
+    (is (true? (get-in s [:network :loopback?])) "the pages stay on loopback")
+    (is (= {:bind "0.0.0.0" :port 7271} (get-in s [:network :ops])))))
+
 ;; -------------------------------------------------------------- proxies
 
 (deftest cidrs-match-their-addresses

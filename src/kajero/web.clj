@@ -986,6 +986,72 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
   {:status 403 :headers {"Content-Type" "text/plain; charset=utf-8"}
    :body "this server answers only its trusted reverse proxies\n"})
 
+(defn- listener
+  "An unstarted server on `bind`:`port`, speaking TLS with `tls`
+   ({:cert :key}) when given. One virtual thread serves each request, so
+   a slow request - a full search, a page citing many tik tickets - never
+   holds up the others. The notebook is safe to share: see kajero.index
+   and kajero.store."
+  ^HttpServer [bind port tls]
+  (let [address (InetSocketAddress. (InetAddress/getByName bind) (int port))
+        ^HttpServer server (if-let [{:keys [cert key]} tls]
+                             (doto (HttpsServer/create address 0)
+                               (.setHttpsConfigurator (tls/configurator (tls/ssl-context cert key))))
+                             (HttpServer/create address 0))]
+    (.setExecutor server (Executors/newVirtualThreadPerTaskExecutor))
+    server))
+
+(def ^:private ops-not-found
+  {:status 404 :headers {"Content-Type" "text/plain; charset=utf-8"}
+   :body "the operator listener serves /healthz, /readyz and /metrics\n"})
+
+(defn ops-route
+  "The response of the operator listener to `request`: /healthz, /readyz
+   under `checks`, /metrics from the registry `reg` to a request bearing
+   `metrics-token`, and 404 for every other path."
+  [checks reg metrics-token {:keys [path] :as request}]
+  (case path
+    "/healthz" (ops/healthz request)
+    "/readyz" (ops/readyz checks request)
+    "/metrics" (ops/metrics-response reg metrics-token request)
+    ops-not-found))
+
+(defn start-ops!
+  "Starts the operator listener `ops-listener` ({:bind :port}, see
+   kajero.network/ops-listener) and returns it, for `.stop`. It serves
+   `ops-route` over `checks` and the :metrics and :metrics-token of
+   `ops`, with the TLS of `tls` when given.
+
+   It checks neither Host nor Origin and needs no login: it reads no
+   entry, its health answers name checks only, and /metrics keeps its
+   bearer token, which a page of another site cannot send. A request
+   body is never read. Requests are counted in the metrics but not
+   logged, so the probes of an orchestrator do not fill the log; an
+   internal error is logged."
+  ^HttpServer [{:keys [bind port]} checks {reg :metrics metrics-token :metrics-token} tls]
+  (let [server (listener bind port tls)]
+    (.createContext server "/"
+                    (reify HttpHandler
+                      (handle [_ ex]
+                        (let [started (System/nanoTime)
+                              status (try
+                                       (let [response (ops-route checks reg metrics-token (exchange->request ex))]
+                                         (send! ex response)
+                                         (:status response 200))
+                                       ;; The HTTP boundary, as in start!.
+                                       #_{:splint/disable [lint/catch-throwable]}
+                                       (catch Throwable t
+                                         (log-error! ex t)
+                                         (send! ex {:status 500 :body "internal error"})
+                                         500)
+                                       (finally (.close ex)))
+                              route-name (ops/route (.getRawPath (.getRequestURI ex)))]
+                          (metrics/inc! reg "kajero_http_requests_total" {:route route-name :status status})
+                          (metrics/observe! reg "kajero_http_request_duration_seconds" {:route route-name}
+                                            (/ (double (- (System/nanoTime) started)) 1e9))))))
+    (.start server)
+    server))
+
 (defn start!
   "Starts the server on 127.0.0.1:`port`; returns it, for `.stop`. With
    `mcp`, it also serves MCP on /mcp (kajero.mcp/http-endpoint);
@@ -1023,15 +1089,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                                     (mcp-endpoint (assoc request :body (:raw request))))
                   (false? pages?) nil
                   :else (serve-pages nb writer token limiter reg auth request)))
-        address (InetSocketAddress. (InetAddress/getByName (:bind net)) (int port))
-        ^HttpServer server (if-let [{:keys [cert key]} (:tls net)]
-                             (doto (HttpsServer/create address 0)
-                               (.setHttpsConfigurator (tls/configurator (tls/ssl-context cert key))))
-                             (HttpServer/create address 0))]
-    ;; One virtual thread per request, so a slow request - a full search,
-    ;; a page citing many tik tickets - never holds up the others. The
-    ;; notebook is safe to share: see kajero.index and kajero.store.
-    (.setExecutor server (Executors/newVirtualThreadPerTaskExecutor))
+        server (listener (:bind net) port (:tls net))]
     (.createContext server "/"
                     (reify HttpHandler
                       (handle [_ ex]
@@ -1101,13 +1159,16 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                               :warm-up :background))
         offered (surfaces (env "KAJERO_SURFACES") (some? (or (env "KAJERO_MCP_TOKENS") (env "KAJERO_MCP_TOKEN_FILE"))))
         mcp (when (offered "mcp") (mcp-config nb env))
-        ops (operations nb env)]
+        ops (operations nb env)
+        ops-listener (:ops network)]
     ;; A staged skill MCP cannot serve is a broken build: fail the start
     ;; instead of the first request.
     (when mcp @skills/served)
     (k/keep-flushing! nb)
     (k/keep-checkpointing! nb)
     (start! nb {:actor (env "KAJERO_ACTOR") :key (env "KAJERO_KEY")} port mcp (contains? offered "http") ops served)
+    (when ops-listener
+      (start-ops! ops-listener (into (ops/notebook-checks nb) (:checks mcp)) ops (:tls network)))
     ;; The index answers the current revisions from memory, so the
     ;; checkpoint warm-up and the verdicts run on a second thread.
     (k/verify-in-background! nb)
@@ -1124,6 +1185,9 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                   (str/join ", " (for [[k b] (sort-by key (:budgets (:limiter ops)))]
                                    (str (name k) " " (limits/describe b))))
                   (when (:metrics-token ops) "; /metrics with KAJERO_METRICS_TOKEN_FILE")
+                  (when-let [{:keys [bind port]} ops-listener]
+                    (str "; /healthz, /readyz and /metrics also on "
+                         (if (str/includes? bind ":") (str "[" bind "]") bind) ":" port))
                   (when-let [public (get-in served [:auth :settings :public-url])]
                     (str "; people log in with OIDC at " public))
                   (when (seq (:proxies network)) "; X-Forwarded-For and X-Forwarded-Host from KAJERO_TRUSTED_PROXIES")))))

@@ -48,9 +48,9 @@ jobs:
   native:
     needs: changes
     if: needs.changes.outputs.native == 'true'
-    # The uberjar and the native binary the release publishes, built and
-    # smoke-tested the way the release does it, so a change that breaks
-    # either fails here rather than after the merge.
+    # The uberjar, the native binary and the container image the release
+    # publishes, built and smoke-tested the way the release does it, so a
+    # change that breaks any of them fails here rather than after the merge.
     name: Native
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -69,6 +69,19 @@ jobs:
         run: bb dev/smoke.clj target/kajero
       - name: Smoke-test the uberjar
         run: bb dev/smoke.clj java --enable-native-access=ALL-UNNAMED -jar target/kajero.jar
+      - name: Lint the Containerfile and the image scripts
+        run: |
+          hadolint Containerfile
+          shellcheck container/collect.sh dev/image-smoke.sh
+      - name: Build the container image around the native binary
+        # The SQLite library comes from the uberjar the binary was built from.
+        run: |
+          unzip -p target/kajero.jar org/sqlite/native/Linux/x86_64/libsqlitejdbc.so > target/libsqlitejdbc.so
+          docker build --tag kajero:verify --file Containerfile .
+      - name: Smoke-test the container image
+        # The runner has libraries and programs the image may lack, so the
+        # binary passing above says nothing about the image.
+        run: sh dev/image-smoke.sh kajero:verify
   verify:
     # The single required check: new jobs only need to be listed here.
     name: Verify

@@ -42,6 +42,13 @@ class Rules(unittest.TestCase):
     def test_native_build_runs_native_alone(self):
         self.assertEqual(running(["dev/build-native.sh"]), {"native"})
 
+    def test_container_image_runs_native_alone(self):
+        for path in ("Containerfile", ".dockerignore", "container/collect.sh", "dev/image-smoke.sh"):
+            self.assertEqual(running([path]), {"native"}, path)
+
+    def test_operator_examples_run_no_job(self):
+        self.assertEqual(running(["contrib/systemd/kajero.service"]), set())
+
     def test_smoke_runs_every_job(self):
         self.assertEqual(running(["dev/smoke-tik/file/actors"]), set(ci_changes.JOBS))
 
