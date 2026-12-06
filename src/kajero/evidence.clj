@@ -119,15 +119,15 @@
    A check that throws gives :unverifiable with the reason \"internal
    error\", so one reference cannot fail every read citing it. A result
    never carries more than `check` returned, :evidence and :kind."
-  [{kind-name :kind :keys [cites check key ttl-ms bound verify clock]
-    :or {key identity bound default-bound verify :background}}]
+  [{kind-name :kind read-ref :cites key-of :key :keys [check ttl-ms bound verify clock]
+    :or {key-of identity bound default-bound verify :background}}]
   (let [results (lru/cache bound (cond-> {:ttl-ms ttl-ms} clock (assoc :clock clock)))
         shown (fn [ref r] (merge r {:evidence (:evidence ref) :kind kind-name}))
         check! (fn [ref]
                  (let [r (try (check ref)
                               (catch Exception _
                                 {:verification :unverifiable :reason "internal error"}))]
-                   (lru/put! results (key ref) r)))
+                   (lru/put! results (key-of ref) r)))
         queue (atom {:refs [] :queued #{} :running? false})
         executor (delay (daemon-executor (str "kajero-evidence-" kind-name)))
         drain (fn drain []
@@ -139,7 +139,7 @@
                   ;; meanwhile does not queue it twice; the worker stops only
                   ;; when nothing arrived meanwhile, so none is left waiting
                   (when (:running? (swap! queue (fn [q] (-> q
-                                                            (update :queued disj (some-> ref key))
+                                                            (update :queued disj (some-> ref key-of))
                                                             (assoc :running? (boolean (seq (:refs q))))))))
                     (recur))))
         enqueue! (fn [rs]
@@ -147,19 +147,19 @@
                          (swap-vals! queue
                                      (fn [q]
                                        (let [new (->> rs
-                                                      (remove #(contains? (:queued q) (key %)))
-                                                      (reduce (fn [acc r] (if (some #(= (key r) (key %)) acc) acc (conj acc r))) [])
+                                                      (remove #(contains? (:queued q) (key-of %)))
+                                                      (reduce (fn [acc r] (if (some #(= (key-of r) (key-of %)) acc) acc (conj acc r))) [])
                                                       (take (max 0 (- queue-bound (count (:queued q))))))]
                                          (-> q
                                              (update :refs into new)
-                                             (update :queued into (map key) new)
+                                             (update :queued into (map key-of) new)
                                              (assoc :running? (or (:running? q) (boolean (seq new))))))))]
                      (when (and (:running? after) (not (:running? before)))
                        (.execute ^java.util.concurrent.Executor @executor ^Runnable drain))))
-        fresh (fn [ref] (first (lru/lookup results (key ref))))]
+        fresh (fn [ref] (first (lru/lookup results (key-of ref))))]
     (reify Resolver
       (kind [_] kind-name)
-      (cites [_ item] (cites item))
+      (cites [_ item] (read-ref item))
       (admit! [_ _] nil)
       (prefetch! [_ rs]
         (if (= :sync verify)

@@ -51,24 +51,24 @@
 (def ^:private sha (str/join (repeat 40 "a")))
 
 (deftest the-reader-takes-full-ids-in-configured-names-only
-  (let [read (git/reader ["metio/kajero"])]
+  (let [parse (git/reader ["metio/kajero"])]
     (is (= {:evidence (str "git:metio/kajero@" sha) :repository "metio/kajero" :commit sha}
-           (read (str "git:metio/kajero@" sha))))
+           (parse (str "git:metio/kajero@" sha))))
     (testing "a prefixed item names any well-formed repository, configured or not"
-      (is (= "other/repo" (:repository (read (str "git:other/repo@" sha))))))
+      (is (= "other/repo" (:repository (parse (str "git:other/repo@" sha))))))
     (testing "the bare form is read only for a configured repository and as the whole item"
-      (is (= "metio/kajero" (:repository (read (str "metio/kajero@" sha)))))
-      (is (nil? (read (str "other/repo@" sha))))
-      (is (nil? (read (str "see metio/kajero@" sha)))))
+      (is (= "metio/kajero" (:repository (parse (str "metio/kajero@" sha)))))
+      (is (nil? (parse (str "other/repo@" sha))))
+      (is (nil? (parse (str "see metio/kajero@" sha)))))
     (testing "SHA-256 ids are read"
-      (is (some? (read (str "git:metio/kajero@" (str/join (repeat 64 "b")))))))
+      (is (some? (parse (str "git:metio/kajero@" (str/join (repeat 64 "b")))))))
     (testing "abbreviated, upper-case and over-long ids are not"
-      (is (nil? (read "git:metio/kajero@6b5fe5e")))
-      (is (nil? (read (str "git:metio/kajero@" (str/upper-case sha)))))
-      (is (nil? (read (str "git:metio/kajero@" sha "a")))))
+      (is (nil? (parse "git:metio/kajero@6b5fe5e")))
+      (is (nil? (parse (str "git:metio/kajero@" (str/upper-case sha)))))
+      (is (nil? (parse (str "git:metio/kajero@" sha "a")))))
     (testing "a name cannot be a path"
       (doseq [n ["../etc" "/etc/passwd" "./x" "a/../b" "a//b" "-c" ".git" "a b" "~/x"]]
-        (is (nil? (read (str "git:" n "@" sha))) n)
+        (is (nil? (parse (str "git:" n "@" sha))) n)
         (is (not (git/valid-name? n)) n)))))
 
 (deftest a-commit-reachable-from-the-branch-is-verified
