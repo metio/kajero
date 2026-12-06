@@ -73,6 +73,12 @@
    {:name "kajero_history"
     :description "Every revision, observation and link of an entry, oldest first, with hashes and authors."
     :inputSchema {:type "object" :properties entry-arg :required ["entry"]}}
+   {:name "kajero_verify_citations"
+    :description "Check citations an answer gave, later: each is <entry>@<revision>, the entry's full id (or a prefix of at least 8 characters that fits one entry) and the full revision hash (sha256-...) that kajero_get or kajero_search returned as revision. Per citation, in the order given: status current (still the entry's current revision), superseded (a later revision exists; superseded-by names the revisions built on it and current-revision the current one), unknown-revision, unknown-entry, ambiguous-entry (the prefix fits several entries) or malformed; for a known revision also its signature verdict, its standing derived now from the observations of that revision, who wrote it and when, whether the entry is retired, and the entries that supersede it. intact? is true when every citation is current, verified, undisputed, not retired and not superseded. Answers metadata only, never a title, body, label or data. At most 100 citations; a longer list is refused."
+    :inputSchema {:type "object"
+                  :properties {:citations {:type "array" :items {:type "string"}
+                                           :description "Citations <entry>@<revision>, at most 100"}}
+                  :required ["citations"]}}
    {:name "kajero_labels"
     :description "Every label in use with its count. Read it before writing, to reuse the labels others chose."
     :inputSchema {:type "object" :properties {}}}
@@ -182,7 +188,7 @@
 
 (defn- call-checked
   "The result of `tool` on the notebook, its ids resolved."
-  [nb writer session tool {:strs [selector entry title body labels evidence base outcome revision corrects source type target data_edn migration dry_run reason observations]}]
+  [nb writer session tool {:strs [selector entry title body labels evidence base outcome revision corrects source type target data_edn migration dry_run reason observations citations]}]
   (case tool
     "kajero_search" (k/search! nb session selector)
     "kajero_get" (let [e (or (k/open! nb session entry) (throw (ex-info (str "no entry " entry) {:reason :kajero/no-entry})))]
@@ -191,6 +197,7 @@
                      (contains? e :used-by) (-> (assoc :used_by (:used-by e)) (dissoc :used-by))))
     "kajero_history" (k/history nb entry)
     "kajero_labels" (k/labels nb)
+    "kajero_verify_citations" (k/verify-citations nb citations)
     "kajero_checkpoint" (k/checkpoint-status nb)
     "kajero_write" (k/write! nb (merge writer {:title title :body body :labels labels :evidence evidence}
                                        (when data_edn {:data (data/read-edn data_edn)})))
@@ -253,7 +260,8 @@
   {:ttlMs 300000 :cacheScope "public"})
 
 (def ^:private read-only-tools
-  #{"kajero_search" "kajero_get" "kajero_history" "kajero_labels" "kajero_checkpoint"})
+  #{"kajero_search" "kajero_get" "kajero_history" "kajero_labels" "kajero_checkpoint"
+    "kajero_verify_citations"})
 
 (defn- annotations
   "The annotations of the tool `tool-name`. A writer is not destructive:

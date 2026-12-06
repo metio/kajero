@@ -30,6 +30,7 @@
             [kajero.core :as k]
             [kajero.data :as data]
             [kajero.print :as kp]
+            [kajero.provenance :as provenance]
             [kajero.skills :as skills]
             [kajero.tokens :as tokens])
   (:gen-class))
@@ -84,6 +85,9 @@
     :desc "move entries onto the migration's schema"}
    {:path ["usage"] :max-args 0 :options [:since :min]
     :desc "entries no search returned (since DAY, YYYY-MM-DD) and entries returned at least N times (default 3) that nobody opened"}
+   {:path ["verify-citations"] :args "CITATION..." :max-args nil :options []
+    :desc (str "check citations <entry>@<revision> (at most 100, separated by spaces or commas): whether each"
+               " revision exists and is current, its signature and standing; exits 1 unless every one is intact")}
    {:path ["checkpoint"] :max-args 0 :options []
     :desc "the latest signed checkpoint: its root, age, the records it covers and those now missing"}
    {:path ["skill" "manifest"] :max-args 0 :options []
@@ -316,7 +320,9 @@
              (k/link! nb (merge (writer) {:source source :type type :target target})))
     "migrate" (k/migrate! nb (first pos) (assoc (writer) :dry-run? (= "dry-run" (second pos))))
     "usage" (usage-report nb (get flags :since) (get flags :min))
-    "checkpoint" (k/checkpoint-status nb)))
+    "checkpoint" (k/checkpoint-status nb)
+    "verify-citations" (let [result (k/verify-citations nb (into [] (mapcat provenance/split-list) pos))]
+                         (with-meta result {:kajero/exit (if (:intact? result) 0 1)}))))
 
 (defn run-command
   "The result of the notebook command args (its words, positionals and
@@ -355,11 +361,16 @@
                                     ;; verdict in, so only --verify waits for one
                                     :tik-verify (if (get (nth parsed 2) :verify) :sync :background)
                                     ;; reading checkpoints needs no signing key
-                                    :checkpoint (some-> (checkpoint/settings env store) (dissoc :key))))]
-          (try (print (kp/pretty (run-notebook nb parsed)))
-               (flush)
-               (finally (k/close! nb)))
-          (shutdown-agents))))
+                                    :checkpoint (some-> (checkpoint/settings env store) (dissoc :key))))
+              result (try (let [r (run-notebook nb parsed)]
+                            (print (kp/pretty r))
+                            (flush)
+                            r)
+                          (finally (k/close! nb)))]
+          (shutdown-agents)
+          ;; verify-citations exits 1 unless every citation is intact
+          (when (= 1 (:kajero/exit (meta result)))
+            (System/exit 1)))))
     (catch clojure.lang.ExceptionInfo e
       (binding [*out* *err*]
         (println (ex-message e))

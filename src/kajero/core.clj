@@ -18,6 +18,7 @@
             [kajero.index :as index]
             [kajero.merkle :as merkle]
             [kajero.migrate :as migrate]
+            [kajero.provenance :as provenance]
             [kajero.rank :as rank]
             [kajero.record :as record]
             [kajero.secrets :as secrets]
@@ -860,6 +861,85 @@
                       (merge extra)))))
          (sort-by :at)
          vec)))
+
+(defn- resolve-citation
+  "[status entry-id] for the entry part of a citation: the full id when it
+   names an entry, or the one entry a prefix fits. A prefix fitting
+   several entries is ambiguous and is never guessed."
+  [nb entry-ref]
+  (if (provenance/full-id? entry-ref)
+    (if (current nb entry-ref) [:found entry-ref] [:unknown-entry nil])
+    (try
+      (if-let [id (resolve-among (entry-ids nb) entry-ref)]
+        [:found id]
+        [:unknown-entry nil])
+      (catch clojure.lang.ExceptionInfo e
+        (if (= :kajero/ambiguous-id (:reason (ex-data e)))
+          [:ambiguous-entry nil]
+          (throw e))))))
+
+(defn- check-citation
+  "What the notebook says now about the citation `c` - see
+   kajero.provenance. Only metadata: no title, body, label or data."
+  [nb reg at c]
+  (let [{:keys [entry-ref revision malformed]} (provenance/parse c)
+        asked (cond-> {:citation (when (and (string? c) (<= (count c) provenance/max-citation-chars)) c)}
+                revision (assoc :revision revision))]
+    (if malformed
+      (assoc asked :status :malformed :message malformed)
+      (let [[found id] (resolve-citation nb entry-ref)]
+        (case found
+          :unknown-entry (assoc asked :status :unknown-entry :message "no entry has this id")
+          :ambiguous-entry (assoc asked :status :ambiguous-entry
+                                  :message (str "the prefix " entry-ref " fits several entries; cite the full id"))
+          (let [revs (revisions-of nb id)
+                cur (current nb id)
+                cur-hash (derived/hash-of cur)
+                entry-facts {:entry id
+                             :current-revision cur-hash
+                             :retired? (boolean (:retired cur))
+                             :superseded-by-entries (into [] (comp (filter #(and (= "supersedes" (:type %)) (= id (:target %))))
+                                                                   (map :source) (distinct))
+                                                          (links-of nb id))}
+                rec (some #(when (= revision (derived/hash-of %)) %) revs)]
+            (if-not rec
+              (merge asked entry-facts {:status :unknown-revision
+                                        :message "the entry has no revision with this hash"})
+              (let [{state :signature} (signature nb reg rec revision)
+                    of-rev (filter #(= revision (:revision %)) (counted (observations-of nb id)))]
+                (merge asked entry-facts
+                       {:status (if (= revision cur-hash) :current :superseded)
+                        :superseded-by (provenance/successors revs derived/hash-of revision)
+                        :actor (:actor rec)
+                        :at (:at rec)
+                        :signature state
+                        :signed? (= :verified state)
+                        :standing (standing/derive-standing rec of-rev at)}
+                       (when (:retired cur) {:retired (:retired cur)}))))))))))
+
+(defn verify-citations
+  "Checks a list of citations `<entry>@<revision>` against the notebook as
+   it is now - see kajero.provenance for the grammar and what each answer
+   holds. Each citation is judged on its own, in the order given, so a
+   malformed or unknown one leaves the others answered; a list that is
+   not a list of strings, is empty, or holds more than
+   provenance/max-citations is refused whole. Every signature is judged
+   under one reading of the actors file, and every standing is derived
+   for the same instant, which the answer names as :checked-at."
+  [nb citations]
+  (when-not (sequential? citations)
+    (refuse! :kajero/bad-citations "citations is a list of strings <entry>@<revision>" {}))
+  (when (empty? citations)
+    (refuse! :kajero/no-citations "verifying needs at least one citation" {}))
+  (when (< provenance/max-citations (count citations))
+    (refuse! :kajero/too-many-citations
+             (format "a check takes at most %d citations, got %d" provenance/max-citations (count citations))
+             {:count (count citations)}))
+  (when-not (every? string? citations)
+    (refuse! :kajero/bad-citations "citations is a list of strings <entry>@<revision>" {}))
+  (let [reg (registry nb)
+        at (now)]
+    (provenance/summarize (str at) (mapv #(check-citation nb reg at %) citations))))
 
 (defn labels
   "Every label of a current revision of an entry that is not retired, as

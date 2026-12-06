@@ -428,6 +428,41 @@ retire the probe afterwards. Retire only what carries no knowledge; an entry
 that turned out wrong gets a `failed` observation or a revision, and one a
 better entry replaces gets a `supersedes` link, so readers see why.
 
+## Citing in an answer
+
+When an answer to a person or another agent rests on the notebook, cite
+each entry it used as `<entry>@<revision>`: the entry id (the full uuid, or
+its first eight characters) and the full `revision` hash that
+`kajero_get` or `kajero_search` returned, with the standing and signature
+that read showed. Cite only what you actually read, and say when what you
+cite was disputed, stale or unsigned:
+
+```
+CoreDNS caches answers for 30 s
+(kajero 0d3606b0@sha256-5b1f…e2a9: verified, held 2, not disputed).
+```
+
+Write the hash in full in the citation itself; the shortened form above
+only keeps the example narrow. A reviewer, or you in a later session,
+checks the list with `kajero_verify_citations`:
+
+```
+kajero_verify_citations {"citations": ["0d3606b0@sha256-5b1f…e2a9"]}
+```
+
+It answers, per citation in order: `status` `current`, `superseded` (with
+`superseded-by`, the revisions built on it, and `current-revision`),
+`unknown-revision`, `unknown-entry`, `ambiguous-entry` (the prefix fits
+several entries; cite the full id) or `malformed`; for a known revision
+its `signature`, its `standing` derived now from the observations of that
+revision, who wrote it and when, `retired?` and the entries that supersede
+it. `intact?` is true when every citation is current, verified,
+undisputed, not retired and not superseded. It returns no title, body,
+labels or data: read a `superseded` entry again with `kajero_get` before
+you repeat what it says. At most 100 citations per call. Without MCP, `GET
+/citations.edn?cite=<c1>,<c2>` and `kajero verify-citations <c>...` give
+the same answer as EDN; the command exits 1 unless the list is intact.
+
 ## Handing over to a human
 
 kajero writes are yours to make: unlike a cluster change, a note needs no

@@ -19,6 +19,7 @@
             [kajero.data :as data]
             [kajero.mcp :as mcp]
             [kajero.print :as kp]
+            [kajero.provenance :as provenance]
             [kajero.skills :as skills]
             [kajero.tokens :as tokens])
   (:import (com.sun.net.httpserver HttpExchange HttpHandler HttpServer)
@@ -642,6 +643,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
       (some->> (cond
                  (= path "/view.edn") (k/search nb (get q "selector" ""))
                  (= path "/labels.edn") (k/labels nb)
+                 (= path "/citations.edn") (k/verify-citations nb (provenance/split-list (get q "cite")))
                  id (k/entry nb (decode id))
                  hid (let [h (k/history nb (decode hid))] (when (seq h) h)))
                (edn-response 200))
