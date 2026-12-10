@@ -100,7 +100,7 @@
                               ", so every signature is judged again")))]
     (run! log! warnings)
     (swap! ck (fn [c] (-> c
-                          (assoc :latest latest :seeded seeded)
+                          (assoc :latest latest :seeded seeded :ignored (vec (:warnings loaded)))
                           (update :warnings #(into (vec %) (remove (set %)) warnings)))))))
 
 (defn notebook
@@ -455,7 +455,9 @@
    of the records as they are now, the latest valid checkpoint with its
    root, time and age, how many records it covers unchanged, the records
    it held that are missing now (the first `missing-shown` of them
-   listed), the writes since it was signed, and every warning about the
+   listed), the writes since it was signed, the checkpoints newer than it
+   that were ignored because they are not valid under the pinned key
+   ({:file :reason} under :ignored), and every warning about the
    checkpoint key or a checkpoint that was ignored. While the notebook
    warms up, :missing is :pending and nothing is said about the root, the
    records covered or the missing records."
@@ -471,6 +473,7 @@
                :signing? (boolean (:key config))
                :warnings warnings}
         config (assoc :dir (:dir config)
+                      :ignored (vec (:ignored c))
                       :warm-up (warm-up-status c)
                       :seeded seeded
                       :writes-since writes)

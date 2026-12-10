@@ -28,7 +28,8 @@
                      kajero.tokens); they open no notebook
 
      KAJERO_S3_ENDPOINT, KAJERO_S3_REGION, KAJERO_S3_PATH_STYLE,
-     KAJERO_S3_SSE, KAJERO_S3_SSE_KMS_KEY_ID, KAJERO_S3_PARALLELISM
+     KAJERO_S3_SSE, KAJERO_S3_SSE_KMS_KEY_ID, KAJERO_S3_PARALLELISM,
+     KAJERO_S3_UPLOAD_PARALLELISM
                      where `sync` finds an s3:// location, with the AWS
                      credentials of the environment or the shared
                      credentials file (see kajero.s3)
@@ -355,17 +356,59 @@
   [result ok?]
   (vary-meta result assoc :kajero/exit (if ok? 0 1)))
 
+(defn- checkpoint-failures
+  "Why the checkpoint status `ck` of a notebook does not vouch for its
+   store, as sentences; empty when it does. `pinned?` says whether a
+   checkpoint key is pinned. Unpinned, only records missing from the
+   latest checkpoint count. Pinned, the store must also be covered: the
+   key is usable, a checkpoint valid under it exists, no newer checkpoint
+   was ignored because it does not verify, and the checkpoint covers at
+   least one record of a store that holds any. Records written after the
+   checkpoint do not count against it: each is checked by its own
+   signature, and a notebook signs its next checkpoint only after some
+   writes or some time, so a healthy store is often a few records ahead."
+  [ck pinned?]
+  (let [{:keys [enabled? records covered missing latest ignored warnings]} ck]
+    (cond-> []
+      (and (int? missing) (pos? (long missing)))
+      (conj (str missing " records of the latest checkpoint are missing from the store"))
+
+      (and pinned? (not enabled?))
+      (conj (str "a checkpoint key is pinned but checkpoints are off"
+                 (when (seq warnings) (str ": " (str/join "; " warnings)))))
+
+      (and pinned? enabled? (not (int? missing)))
+      (conj "the checkpoints were not compared with the store")
+
+      (and pinned? enabled? (int? missing) (nil? latest))
+      (conj "no checkpoint is valid under the pinned key, so nothing vouches that no record is missing")
+
+      (and pinned? enabled? (seq ignored))
+      (conj (str (count ignored) " checkpoints newer than the latest valid one do not verify under the pinned key: "
+                 (str/join ", " (map :file ignored))))
+
+      (and pinned? enabled? latest (int? records) (pos? (long records)) (zero? (long (or covered 0))))
+      (conj "the latest checkpoint covers none of the records of the store"))))
+
 (defn- store-check
   "What `kajero store verify` reports on nb: the layout check of its
-   store, and the coverage of its latest checkpoint."
+   store, and the coverage of its latest checkpoint, with the reasons it
+   fails under :checkpoint :failures - see checkpoint-failures. A
+   checkpoint key is pinned when the notebook was opened with checkpoint
+   settings."
   [nb]
   (let [s (index/inner (:store nb))
         checked (layout/check s (verify/verifier (:actors nb)))
         ck (k/checkpoint-status nb)
-        report (assoc checked :checkpoint (select-keys ck [:enabled? :records :covered :missing :root :latest :warnings]))]
+        failures (checkpoint-failures ck (some? (:checkpoints nb)))
+        report (assoc checked :checkpoint
+                      (cond-> (select-keys ck [:enabled? :records :covered :missing :root :latest :warnings])
+                        (and (int? (:records ck)) (int? (:covered ck)))
+                        (assoc :uncovered (- (long (:records ck)) (long (:covered ck))))
+                        (seq failures) (assoc :failures failures)))]
     (exit-unless report (and (zero? (long (:problems checked)))
                              (zero? (long (get-in checked [:signatures :bad-signature] 0)))
-                             (zero? (long (or (:missing ck) 0)))))))
+                             (empty? failures)))))
 
 (defn- run-store
   "The result of `kajero store migrate`, on the notebook the environment
@@ -384,7 +427,8 @@
   (if (s3/location? p)
     (let [cfg (s3/config getenv p)]
       {:store (blob-store/open (s3/bucket cfg) {:read-only? read-only? :parallelism (:parallelism cfg)})
-       :checkpoints (s3/bucket cfg "checkpoints/")})
+       :checkpoints (s3/bucket cfg "checkpoints/")
+       :uploads (:upload-parallelism cfg)})
     (let [o (notebook-path p must-exist?)]
       {:store (store/open (assoc o :read-only? read-only?))
        :checkpoints (blob/directory (checkpoint/beside o))})))
@@ -403,7 +447,9 @@
         dst (open-side getenv to {:read-only? dry-run? :must-exist? false})]
     (try
       (let [result (replica/sync! (:store src) (:store dst) (verify/verifier actors)
-                                  {:dry-run? dry-run? :allow-unsigned? (boolean (:allow-unsigned flags))})]
+                                  {:dry-run? dry-run? :allow-unsigned? (boolean (:allow-unsigned flags))
+                                   ;; only a bucket is written to from several threads
+                                   :parallelism (:uploads dst)})]
         (if (and (not (:refused result)) (some s3/location? [from to]))
           (assoc result :checkpoint (replica/sync-checkpoint! (:checkpoints src) (:checkpoints dst) {:dry-run? dry-run?}))
           result))
@@ -465,8 +511,10 @@
                               ;; a one-shot command has no later read to show a
                               ;; verdict in, so only --verify waits for one
                               :tik-verify (if (get (nth parsed 2) :verify) :sync :background)
-                              ;; reading checkpoints needs no signing key
-                              :checkpoint (some-> (checkpoint/settings env store) (dissoc :key))))]
+                              ;; reading checkpoints needs no signing key, and
+                              ;; only KAJERO_CHECKPOINT_PUBKEY pins the key they
+                              ;; are read under
+                              :checkpoint (checkpoint/settings #(when-not (= "KAJERO_CHECKPOINT_KEY" %) (env %)) store)))]
     (try (let [r (run-notebook nb parsed)]
            (print (kp/pretty r))
            (flush)

@@ -11,7 +11,10 @@
    exactly what it sends.
 
    `fail-puts-after` makes the server answer 500 to every PUT after the
-   first n, to cut a sync off midway."
+   first n, to cut a sync off midway; `fail-puts-matching` answers 500 to
+   every PUT of a key a predicate accepts, to fail one upload in the
+   middle of others; `in-flight-puts` tells the most PUTs it handled at
+   once."
   (:require [briko.http.fake-server :as fake-server]
             [clojure.string :as str]
             [kajero.s3.sigv4 :as sigv4])
@@ -34,7 +37,23 @@
    counting and failure injection, and the page size of listings."
   [& {:keys [buckets page-size conditional?] :or {page-size 1000 conditional? true}}]
   (atom {:buckets (or buckets {"backups" {}}) :puts 0 :fail-puts-after nil :page-size page-size
-         :conditional? conditional?}))
+         :conditional? conditional? :fail-put? nil :put-ms 0 :in-flight 0 :peak 0}))
+
+(defn fail-puts-matching
+  "Makes every PUT of a key (without the bucket) that `pred` accepts
+   answer 500; nil stops failing."
+  [state pred]
+  (swap! state assoc :fail-put? pred))
+
+(defn slow-puts
+  "Makes every PUT take `ms` milliseconds before it is answered."
+  [state ms]
+  (swap! state assoc :put-ms ms))
+
+(defn in-flight-puts
+  "The most PUTs the server handled at once."
+  [state]
+  (:peak @state))
 
 (defn fail-puts-after
   "Makes every PUT after the next `n` answer 500; nil stops failing."
@@ -132,14 +151,22 @@
       {:status (if (contains? (objects state bucket) key) 200 404)}
 
       (and (= "PUT" method) key)
-      (let [{:keys [puts fail-puts-after conditional?]} (swap! state update :puts inc)]
-        (cond
-          (and fail-puts-after (< (long fail-puts-after) (long puts))) (error 500 "InternalError")
-          (and (get headers "if-none-match") (not conditional?)) (error 501 "NotImplemented")
-          (and (= "*" (get headers "if-none-match")) (contains? (objects state bucket) key))
-          (error 412 "PreconditionFailed")
-          :else (do (swap! state assoc-in [:buckets bucket key] (or body-bytes (byte-array 0)))
-                    {:status 200})))
+      (let [{:keys [puts fail-puts-after conditional? fail-put? put-ms]}
+            (swap! state (fn [m]
+                           (let [m (-> m (update :puts inc) (update :in-flight inc))]
+                             (assoc m :peak (max (long (:peak m)) (long (:in-flight m)))))))]
+        (try
+          (when (pos? (long put-ms)) (Thread/sleep (long put-ms)))
+          (cond
+            (or (and fail-puts-after (< (long fail-puts-after) (long puts)))
+                (and fail-put? (fail-put? key)))
+            (error 500 "InternalError")
+            (and (get headers "if-none-match") (not conditional?)) (error 501 "NotImplemented")
+            (and (= "*" (get headers "if-none-match")) (contains? (objects state bucket) key))
+            (error 412 "PreconditionFailed")
+            :else (do (swap! state assoc-in [:buckets bucket key] (or body-bytes (byte-array 0)))
+                      {:status 200}))
+          (finally (swap! state update :in-flight dec))))
 
       :else (error 400 "InvalidRequest"))))
 
