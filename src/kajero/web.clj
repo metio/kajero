@@ -17,7 +17,8 @@
    as :for, attested by the server. Either way a request a browser marks
    as cross-site is refused, so another web page can not write into the
    notebook through the visitor's browser."
-  (:require [briko.http.server :as server]
+  (:require [briko.digest :as digest]
+            [briko.http.server :as server]
             [briko.loopback :as loopback]
             [clojure.string :as str]
             [hiccup2.core :as h]
@@ -31,12 +32,14 @@
             [kajero.mcp :as mcp]
             [kajero.metrics :as metrics]
             [kajero.network :as network]
+            [kajero.notebooks :as notebooks]
             [kajero.ops :as ops]
             [kajero.print :as kp]
             [kajero.provenance :as provenance]
             [kajero.skills :as skills]
             [kajero.tls :as tls]
-            [kajero.tokens :as tokens])
+            [kajero.tokens :as tokens]
+            [kajero.users :as users])
   (:import (com.sun.net.httpserver HttpExchange HttpHandler HttpServer HttpsServer)
            (java.net InetAddress InetSocketAddress URLDecoder URLEncoder)
            (java.nio.charset StandardCharsets)
@@ -45,6 +48,7 @@
            (java.util.concurrent Executors)
            (org.commonmark.ext.gfm.tables TablesExtension)
            (org.commonmark.ext.task.list.items TaskListItemsExtension)
+           (org.commonmark.node Emphasis Link Node Text)
            (org.commonmark.parser Parser)
            (org.commonmark.renderer.html HtmlRenderer)))
 
@@ -55,11 +59,88 @@
 (def ^:private ^HtmlRenderer renderer
   (-> (HtmlRenderer/builder) (.extensions extensions) (.escapeHtml true) (.sanitizeUrls true) .build))
 
+(def ^:dynamic *base*
+  "The path the pages of the notebook being rendered live under: \"\" on a
+   server of one notebook, \"/n/<name>\" on a server of several, and nil
+   for a page of a server of several that belongs to no notebook (the
+   list of notebooks, a refusal), which then shows no search box and no
+   notebook navigation."
+  "")
+
+(def ^:dynamic *references*
+  "A function from the id or id prefix of a [[...]] reference to the one
+   entry of the notebook being rendered it names, or nil; nil when the
+   references are not resolved. See `markdown`."
+  nil)
+
+(defn- within
+  "The path `parts` name within the notebook being rendered."
+  [& parts]
+  (apply str *base* parts))
+
+(def ^:private reference-pattern
+  #"\[\[([0-9a-fA-F][0-9a-fA-F-]{3,35})\]\]")
+
+(defn- merge-texts!
+  "Joins every run of adjacent Text children of `node` into one, so a
+   [[...]] reference the parser cut into pieces at its brackets is one
+   text again."
+  [^Node node]
+  (loop [^Node child (.getFirstChild node)]
+    (when child
+      (let [nxt (.getNext child)]
+        (if (and (instance? Text child) (instance? Text nxt))
+          (do (.setLiteral ^Text child (str (.getLiteral ^Text child) (.getLiteral ^Text nxt)))
+              (.unlink nxt)
+              (recur child))
+          (recur nxt))))))
+
+(defn- text-node ^Node [s] (Text. (str s)))
+
+(defn- reference-nodes
+  "The nodes the text `literal` becomes: each [[ref]] that `lookup` maps
+   to an entry a link to its page, each other one the reference followed
+   by \"(unavailable)\", and the text between them as it is."
+  [literal lookup]
+  (let [m (re-matcher reference-pattern literal)]
+    (loop [from 0 acc []]
+      (if (.find m)
+        (let [whole (.group m) ref (.group m 1)
+              acc (cond-> acc (< from (.start m)) (conj (text-node (subs literal from (.start m)))))
+              acc (if-let [id (lookup ref)]
+                    (conj acc (doto (Link. (within "/e/" id) nil) (.appendChild (text-node whole))))
+                    (conj acc (text-node whole) (text-node " ") (doto (Emphasis.) (.appendChild (text-node "(unavailable)")))))]
+          (recur (.end m) acc))
+        (cond-> acc (< from (count literal)) (conj (text-node (subs literal from))))))))
+
+(defn- resolve-references!
+  "Rewrites every [[ref]] in the text of the tree under `node` (never in
+   code, which holds no Text nodes) through `lookup`."
+  [^Node node lookup]
+  (merge-texts! node)
+  (loop [^Node child (.getFirstChild node)]
+    (when child
+      (let [nxt (.getNext child)]
+        (if (and (instance? Text child) (re-find reference-pattern (.getLiteral ^Text child)))
+          (do (doseq [^Node n (reference-nodes (.getLiteral ^Text child) lookup)] (.insertBefore child n))
+              (.unlink child))
+          (resolve-references! child lookup))
+        (recur nxt)))))
+
 (defn markdown
   "Markdown as HTML, with GFM tables and task list items as disabled
-   checkboxes; raw HTML in the source is escaped, unsafe URLs dropped."
+   checkboxes; raw HTML in the source is escaped, unsafe URLs dropped.
+
+   With `*references*` bound, a [[<id>]] reference to an entry of the
+   notebook being rendered links to its page, and every other one - an
+   id this notebook does not hold, one of another notebook, a prefix that
+   fits several entries - reads \"(unavailable)\". The answer is computed
+   from this notebook alone, so it is the same whether the id exists
+   elsewhere or nowhere."
   [s]
-  (h/raw (.render renderer (.parse parser (or s "")))))
+  (let [doc (.parse parser (or s ""))]
+    (when-let [lookup *references*] (resolve-references! doc lookup))
+    (h/raw (.render renderer doc))))
 
 ;; ------------------------------------------------------------------ style
 
@@ -206,7 +287,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
 (defn- view-href
   "The link to the view of selector, grouped by the label group-by when given."
   [selector & [group-by]]
-  (str "/view?selector=" (enc selector) (when group-by (str "&group-by=" (enc group-by)))))
+  (str *base* "/view?selector=" (enc selector) (when group-by (str "&group-by=" (enc group-by)))))
 
 (defn- when-str
   "The timestamp at to the minute, with a space for the T, or nil."
@@ -257,11 +338,12 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
          [:body
           [:header.top
            [:div.bar
-            [:a.brand {:href "/"} logo "kajero"]
-            [:form.search {:action "/view" :method "get" :role "search"}
-             [:input {:name "selector" :value (or selector "") :aria-label "Selector"
-                      :placeholder "label:system=calico not disputed ~apiservices"}]]
-            [:nav [:a {:href "/"} "Pages"] [:a {:href "/labels"} "Labels"] [:a {:href "/new"} "New entry"]]
+            [:a.brand {:href (within "/")} logo "kajero"]
+            (when *base*
+              [:form.search {:action (within "/view") :method "get" :role "search"}
+               [:input {:name "selector" :value (or selector "") :aria-label "Selector"
+                        :placeholder "label:system=calico not disputed ~apiservices"}]])
+            (when *base* [:nav [:a {:href (within "/")} "Pages"] [:a {:href (within "/labels")} "Labels"] [:a {:href (within "/new")} "New entry"]])
             (when-let [{:keys [actor csrf]} *viewer*]
               [:form.logout {:method "post" :action "/auth/logout"}
                [:span.meta actor] " "
@@ -297,14 +379,14 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                [:p.schema-note (str "used by " (count used-by) " "
                                     (if (= 1 (count used-by)) "entry" "entries") ": ")
                 (interpose ", " (for [{:keys [entry title current?]} used-by]
-                                  [:span [:a {:href (str "/e/" entry)} title]
+                                  [:span [:a {:href (within "/e/" entry)} title]
                                    (when-not current? " (older revision)")]))]))
 
        (= "migration" (get labels "kind"))
        (list [:p.schema-note "migration from "
-              [:a {:href (str "/e/" (:from data))} (or (:title (k/current nb (:from data))) (:from data))]
+              [:a {:href (within "/e/" (:from data))} (or (:title (k/current nb (:from data))) (:from data))]
               " to "
-              [:a {:href (str "/e/" (:to data))} (or (:title (k/current nb (:to data))) (:to data))]]
+              [:a {:href (within "/e/" (:to data))} (or (:title (k/current nb (:to data))) (:to data))]]
              [:pre [:code (pretty (:steps data))]])
 
        (data/table? data)
@@ -320,7 +402,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
 
        :else [:pre [:code (pretty data)]])
      (when schema
-       [:p.schema-note "fits schema " [:a {:href (str "/e/" (:entry schema))}
+       [:p.schema-note "fits schema " [:a {:href (within "/e/" (:entry schema))}
                                        (or (:title (k/current nb (:entry schema))) (:entry schema))]
         (when outdated-schema? " in an older revision; the schema changed since")])]))
 
@@ -355,7 +437,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
   "An entry as a sheet of a view: its title, labels and standing, and with full? its body and data."
   [nb {:keys [entry title body labels at actor standing signature] for-actor :for :as e} full?]
   [:article.sheet
-   [:h3 [:a {:href (str "/e/" entry)} title]]
+   [:h3 [:a {:href (within "/e/" entry)} title]]
    (chips labels)
    (kajero.web/standing standing signature)
    (if full?
@@ -400,7 +482,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
               [:a {:href (view-href "missing-records")} "Entries with missing records"]]
              [:ul (for [{:keys [hash kind entries]} missing-records]
                     [:li [:code hash] " " (name kind) " "
-                     (for [e entries] [:a {:href (str "/e/" (enc e))} e " "])])]])
+                     (for [e entries] [:a {:href (within "/e/" (enc e))} e " "])])]])
           (when (seq warnings)
             [:ul (for [w warnings] [:li w])])])
        (when (and latest (number? missing))
@@ -417,7 +499,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
           [:h2 "Pages"]
           (if-let [ps (seq (k/pages nb))]
             [:div.grid (for [{:keys [name title selector intro]} ps]
-                         [:a.card {:href (str "/p/" name) :style "text-decoration:none;color:inherit"}
+                         [:a.card {:href (within "/p/" name) :style "text-decoration:none;color:inherit"}
                           [:strong title] [:div.selector selector]
                           (when-not (str/blank? intro) [:p.meta (first (str/split-lines intro))])])]
             [:p.empty "No pages yet. Search for a selector and save the view as a page."])
@@ -442,7 +524,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
               [:p.empty "Nothing matches."])
             [:details {:style "margin-top:2rem"}
              [:summary "Save this view as a page"]
-             [:form.stack {:method "post" :action "/pages" :style "margin-top:.8rem;max-width:520px"}
+             [:form.stack {:method "post" :action (within "/pages") :style "margin-top:.8rem;max-width:520px"}
               [:input {:type "hidden" :name "token" :value token}]
               [:input {:type "hidden" :name "selector" :value (or selector "")}]
               [:label.f "Name (lower-case, dashes)" [:input {:name "name" :required true :pattern "[a-z0-9][a-z0-9-]*"}]]
@@ -522,14 +604,14 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
              (when (seq links)
                [:p.meta "links: "
                 (interpose ", " (for [{:keys [source type target]} links]
-                                  [:span [:a {:href (str "/e/" source)} (if (= source id) "this" "another entry")]
+                                  [:span [:a {:href (within "/e/" source)} (if (= source id) "this" "another entry")]
                                    " " type " "
-                                   [:a {:href (str "/e/" target)} (if (= target id) "this" "another entry")]]))])]
+                                   [:a {:href (within "/e/" target)} (if (= target id) "this" "another entry")]]))])]
             [:div.row {:style "margin-top:1.4rem"}
              [:section.card
               [:h2 {:style "margin-top:0"} "Observe"]
               [:p.meta "Record a fresh check of this revision, with what you ran or read."]
-              [:form.stack {:method "post" :action (str "/e/" id "/observe")}
+              [:form.stack {:method "post" :action (within "/e/" id "/observe")}
                [:input {:type "hidden" :name "token" :value token}]
                [:input {:type "hidden" :name "revision" :value revision}]
                [:label.f "Evidence" [:input {:name "evidence" :placeholder "kubectl get apiservices | grep calico"}]]
@@ -541,7 +623,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
               [:ol.timeline (map history-item (reverse (mark-restores (k/history nb id))))]]]
             [:details.card {:style "margin-top:1rem"}
              [:summary "Revise this entry"]
-             [:form.stack {:method "post" :action (str "/e/" id "/revise") :style "margin-top:.8rem"}
+             [:form.stack {:method "post" :action (within "/e/" id "/revise") :style "margin-top:.8rem"}
               [:input {:type "hidden" :name "token" :value token}]
               [:input {:type "hidden" :name "base" :value revision}]
               [:label.f "Title" [:input {:name "title" :value title}]]
@@ -551,14 +633,14 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
               [:label.f "Evidence" [:input {:name "evidence"}]]
               [:button.go {:type "submit"} "Save revision"]]]
             (if retired
-              [:form.card {:method "post" :action (str "/e/" id "/restore") :style "margin-top:1rem"}
+              [:form.card {:method "post" :action (within "/e/" id "/restore") :style "margin-top:1rem"}
                [:input {:type "hidden" :name "token" :value token}]
                [:input {:type "hidden" :name "base" :value revision}]
                [:button.go {:type "submit"} "Restore this entry"]]
               [:details.card {:style "margin-top:1rem"}
                [:summary "Retire this entry"]
                [:p.meta "For an entry written by mistake, as a test, or twice. It keeps its history and can be restored. When a better entry replaces it, link it as superseded instead."]
-               [:form.stack {:method "post" :action (str "/e/" id "/retire") :style "margin-top:.8rem"}
+               [:form.stack {:method "post" :action (within "/e/" id "/retire") :style "margin-top:.8rem"}
                 [:input {:type "hidden" :name "token" :value token}]
                 [:input {:type "hidden" :name "base" :value revision}]
                 [:label.f "Reason" [:input {:name "reason" :required true}]]
@@ -581,7 +663,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
   [token]
   (layout {:title "New entry"}
           [:h1 "New entry"]
-          [:form.stack.card {:method "post" :action "/new" :style "max-width:760px"}
+          [:form.stack.card {:method "post" :action (within "/new") :style "max-width:760px"}
            [:input {:type "hidden" :name "token" :value token}]
            [:label.f "Title" [:input {:name "title" :required true}]]
            [:label.f "Labels (key=value, one per line)" [:textarea {:name "labels" :style "min-height:5rem" :placeholder "kind=gotcha\nsystem=calico"}]]
@@ -645,32 +727,32 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
       (let [{:keys [entry]} (k/write! nb (merge writer {:title (get form "title") :body (get form "body")
                                                         :labels (label-lines (get form "labels"))
                                                         :evidence (evidence (get form "evidence"))}))]
-        (redirect (str "/e/" entry)))
+        (redirect (within "/e/" entry)))
 
       (= path "/pages")
       (let [{:keys [page]} (k/save-page! nb (merge writer {:name (get form "name") :title (get form "title")
                                                            :intro (get form "intro") :selector (get form "selector")
                                                            :group-by (get form "group-by")}))]
-        (redirect (str "/p/" page)))
+        (redirect (within "/p/" page)))
 
       (= action "revise")
       (do (k/revise! nb id (merge writer {:base (get form "base") :title (get form "title") :body (get form "body")
                                           :labels (label-lines (get form "labels"))
                                           :evidence (evidence (get form "evidence"))}))
-          (redirect (str "/e/" (enc id))))
+          (redirect (within "/e/" (enc id))))
 
       (= action "retire")
       (do (k/retire! nb id (merge writer {:base (get form "base") :reason (get form "reason")}))
-          (redirect (str "/e/" (enc id))))
+          (redirect (within "/e/" (enc id))))
 
       (= action "restore")
       (do (k/restore! nb id (merge writer {:base (get form "base")}))
-          (redirect (str "/e/" (enc id))))
+          (redirect (within "/e/" (enc id))))
 
       (= action "observe")
       (do (k/observe! nb id (merge writer {:outcome (get form "outcome") :revision (get form "revision")
                                            :evidence (evidence (get form "evidence"))}))
-          (redirect (str "/e/" (enc id))))
+          (redirect (within "/e/" (enc id))))
 
       :else nil)))
 
@@ -704,10 +786,8 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
       (catch clojure.lang.ExceptionInfo e
         (edn-response (refusal-status e) {:refused (some-> (:reason (ex-data e)) name) :message (ex-message e)})))))
 
-(defn respond
-  "The response to one request: {:status :headers :body}, or nil for 404.
-   A path ending in .edn answers with data instead of a page."
-  [nb writer token {:keys [method path query form cross-site?]}]
+(defn- respond*
+  [nb writer token method path query form cross-site?]
   (try
     (if (= method "POST")
       (if cross-site?
@@ -731,6 +811,16 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                                        (when-let [c (:current (ex-data e))]
                                          (str " - someone revised it meanwhile; the current revision is " c)))))))
 
+(defn respond
+  "The response to one request: {:status :headers :body}, or nil for 404.
+   A path ending in .edn answers with data instead of a page."
+  [nb writer token {:keys [method path query form cross-site?]}]
+  ;; the resolver reads every entry id, so it is built only when a page renders a reference
+  (binding [*references* (let [r (delay (k/reference-resolver nb))]
+                           #_{:splint/disable [lint/fn-wrapper]}
+                           (fn [ref] (@r ref)))]
+    (respond* nb writer token method path query form cross-site?)))
+
 (def ^:private max-body
   "The largest request body read, in bytes; a larger one is refused before
    it is parsed. A body on /mcp is one JSON-RPC message, so the bound is
@@ -743,6 +833,20 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
   ([port] (guard-config port max-body))
   ([port max-bytes]
    (loopback/config {:host "127.0.0.1" :port port :max-body-bytes max-bytes})))
+
+(def notebook-path
+  "The path of a notebook's pages and endpoints on a server of several
+   notebooks: /n/<name> and what follows, the name as kajero.notebooks
+   allows it."
+  #"/n/([a-z0-9][a-z0-9-]{0,62})(/.*)?")
+
+(defn mcp-path?
+  "Whether `path` is where MCP is served: /mcp, or a notebook's
+   /n/<name>/mcp."
+  [path]
+  (let [p (str path)]
+    (or (= "/mcp" p)
+        (= "/mcp" (nth (re-matches notebook-path p) 2 nil)))))
 
 (defn request-guard
   "A refusal for a request this server must not answer, decided before its
@@ -759,7 +863,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
    signing key itself."
   [cfg {:keys [method path] :as request}]
   (or (loopback/guard cfg request)
-      (when (and (= "POST" method) (not= "/mcp" path))
+      (when (and (= "POST" method) (not (mcp-path? path)))
         (loopback/origin-refusal cfg request {:required? true}))))
 
 (def ^:private malformed-form
@@ -780,7 +884,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
              :body body
              ;; Only the pages take form posts; /mcp carries JSON, in which
              ;; a percent sign is just a character.
-             :form (when (not= "/mcp" (:path request)) (form-params body max-bytes))))))
+             :form (when-not (mcp-path? (:path request)) (form-params body max-bytes))))))
 
 (defn handle
   "The response to `request`, whose body is the stream `in`, or nil for
@@ -1023,26 +1127,18 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
     "/metrics" (ops/metrics-response reg metrics-token request)
     ops-not-found))
 
-(defn start-ops!
-  "Starts the operator listener `ops-listener` ({:bind :port}, see
-   kajero.network/ops-listener) and returns it, for `.stop`. It serves
-   `ops-route` over `checks` and the :metrics and :metrics-token of
-   `ops`, with the TLS of `tls` when given.
-
-   It checks neither Host nor Origin and needs no login: it reads no
-   entry, its health answers name checks only, and /metrics keeps its
-   bearer token, which a page of another site cannot send. A request
-   body is never read. Requests are counted in the metrics but not
-   logged, so the probes of an orchestrator do not fill the log; an
-   internal error is logged."
-  ^HttpServer [{:keys [bind port]} checks {reg :metrics metrics-token :metrics-token} tls]
+(defn start-ops-route!
+  "Starts the operator listener `ops-listener` ({:bind :port}) serving
+   `route`, counting each request in the registry `reg`, with the TLS of
+   `tls` when given, and returns it; see `start-ops!`."
+  ^HttpServer [{:keys [bind port]} reg tls route]
   (let [server (listener bind port tls)]
     (.createContext server "/"
                     (reify HttpHandler
                       (handle [_ ex]
                         (let [started (System/nanoTime)
                               status (try
-                                       (let [response (ops-route checks reg metrics-token (exchange->request ex))]
+                                       (let [response (route (exchange->request ex))]
                                          (send! ex response)
                                          (:status response 200))
                                        ;; The HTTP boundary, as in start!.
@@ -1058,6 +1154,77 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                                             (/ (double (- (System/nanoTime) started)) 1e9))))))
     (.start server)
     server))
+
+(defn- not-found
+  "The page of a path that names nothing, rendered for the notebook at
+   *base* or, with *base* nil, for none."
+  []
+  {:status 404 :body (layout {:title "Not found"} [:h1 "Not found"] [:p.empty "No such page or entry."])})
+
+(defn- listen!
+  "Starts `route` on `net` (kajero.network settings) and `port` behind the
+   guard `cfg`, and returns the server, for `.stop`. Every request is
+   counted in the metrics registry its response names as
+   :kajero/registry, else `reg`, under the route of the path its response
+   names as :kajero/route-path, else its own; and logged with the actor
+   its response names as :kajero/actor. A path `route` answers nil for
+   gets the 404 page rendered with *base* `base`."
+  ^HttpServer [net port cfg reg base route]
+  (let [server (listener (:bind net) port (:tls net))]
+    (.createContext server "/"
+                    (reify HttpHandler
+                      (handle [_ ex]
+                        (let [started (System/nanoTime)
+                              meta (volatile! nil)
+                              peer (.getAddress (.getRemoteAddress ex))
+                              status (try
+                                       (let [response (if-not (network/answers? net peer)
+                                                        proxy-only
+                                                        (or (handle cfg max-body route
+                                                                    (network/effective-request net peer (exchange->request ex))
+                                                                    (.getRequestBody ex))
+                                                            (binding [*base* base] (not-found))))]
+                                         (vreset! meta (select-keys response [:kajero/actor :kajero/registry :kajero/route-path]))
+                                         (send! ex (apply dissoc response (keys @meta)))
+                                         (:status response 200))
+                                       ;; The HTTP boundary: any failure, an Error included,
+                                       ;; answers 500 instead of leaving the exchange open.
+                                       #_{:splint/disable [lint/catch-throwable]}
+                                       (catch Throwable t
+                                         (log-error! ex t)
+                                         (send! ex {:status 500 :body (str "internal error: " (ex-message t))})
+                                         500)
+                                       (finally (.close ex)))
+                              {actor :kajero/actor r :kajero/registry route-path :kajero/route-path} @meta
+                              r (or r reg)
+                              route-name (ops/route (or route-path (.getRawPath (.getRequestURI ex))))]
+                          (metrics/inc! r "kajero_http_requests_total" {:route route-name :status status})
+                          (metrics/observe! r "kajero_http_request_duration_seconds" {:route route-name}
+                                            (/ (double (- (System/nanoTime) started)) 1e9))
+                          (log-request! ex status started actor)))))
+    (.start server)
+    server))
+
+(defn- fresh-token
+  "A random token of 24 bytes as hex, for the forms of a server without
+   logins."
+  []
+  (.formatHex (HexFormat/of) (let [b (byte-array 24)] (.nextBytes (SecureRandom.) b) b)))
+
+(defn start-ops!
+  "Starts the operator listener `ops-listener` ({:bind :port}, see
+   kajero.network/ops-listener) and returns it, for `.stop`. It serves
+   `ops-route` over `checks` and the :metrics and :metrics-token of
+   `ops`, with the TLS of `tls` when given.
+
+   It checks neither Host nor Origin and needs no login: it reads no
+   entry, its health answers name checks only, and /metrics keeps its
+   bearer token, which a page of another site cannot send. A request
+   body is never read. Requests are counted in the metrics but not
+   logged, so the probes of an orchestrator do not fill the log; an
+   internal error is logged."
+  ^HttpServer [ops-listener checks {reg :metrics metrics-token :metrics-token} tls]
+  (start-ops-route! ops-listener reg tls #(ops-route checks reg metrics-token %)))
 
 (defn start!
   "Starts the server on 127.0.0.1:`port`; returns it, for `.stop`. With
@@ -1075,11 +1242,14 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
 
    `site` holds :network, the settings of kajero.network (the address to
    listen on, TLS, trusted proxies; 127.0.0.1 without them), and :auth,
-   the OIDC login of kajero.auth, without which the pages need none."
+   the OIDC login of kajero.auth, without which the pages need none.
+
+   This is the server of one notebook, served at the root; see
+   `start-notebooks!` for several."
   ^HttpServer [nb writer port & [mcp pages? ops site]]
   (let [{auth :auth net :network} site
         net (or net {:bind "127.0.0.1" :loopback? true :proxies []})
-        token (.formatHex (HexFormat/of) (let [b (byte-array 24)] (.nextBytes (SecureRandom.) b) b))
+        token (fresh-token)
         {:keys [limiter metrics-token] reg :metrics} (merge {:limiter (limits/limiter limits/defaults)
                                                              :metrics (metrics/registry (ops/gauges nb (System/currentTimeMillis)))}
                                                             ops)
@@ -1095,75 +1265,349 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                   (= "/mcp" path) (when mcp-endpoint
                                     (mcp-endpoint (assoc request :body (:raw request))))
                   (false? pages?) nil
-                  :else (serve-pages nb writer token limiter reg auth request)))
-        server (listener (:bind net) port (:tls net))]
-    (.createContext server "/"
-                    (reify HttpHandler
-                      (handle [_ ex]
-                        (let [started (System/nanoTime)
-                              actor (volatile! nil)
-                              peer (.getAddress (.getRemoteAddress ex))
-                              status (try
-                                       (let [response (if-not (network/answers? net peer)
-                                                        proxy-only
-                                                        (or (handle cfg max-body route
-                                                                    (network/effective-request net peer (exchange->request ex))
-                                                                    (.getRequestBody ex))
-                                                            {:status 404 :body (layout {:title "Not found"} [:h1 "Not found"]
-                                                                                       [:p.empty "No such page or entry."])}))]
-                                         (vreset! actor (:kajero/actor response))
-                                         (send! ex response)
-                                         (:status response 200))
-                                       ;; The HTTP boundary: any failure, an Error included,
-                                       ;; answers 500 instead of leaving the exchange open.
-                                       #_{:splint/disable [lint/catch-throwable]}
-                                       (catch Throwable t
-                                         (log-error! ex t)
-                                         (send! ex {:status 500 :body (str "internal error: " (ex-message t))})
-                                         500)
-                                       (finally (.close ex)))]
-                          (let [route-name (ops/route (.getRawPath (.getRequestURI ex)))]
-                            (metrics/inc! reg "kajero_http_requests_total" {:route route-name :status status})
-                            (metrics/observe! reg "kajero_http_request_duration_seconds" {:route route-name}
-                                              (/ (double (- (System/nanoTime) started)) 1e9)))
-                          (log-request! ex status started @actor)))))
-    (.start server)
-    server))
+                  :else (serve-pages nb writer token limiter reg auth request)))]
+    (listen! net port cfg reg "" route)))
+
+;; ------------------------------------------------- several notebooks
+
+(defn notebook-service
+  "What the notebook `nb` named `name` is served with on a server of
+   several notebooks: its pages under /n/<name>/, its MCP endpoint on
+   /n/<name>/mcp, and everything else it needs of its own - the rate
+   limits and metrics registry of `ops` (see `operations`), the form token
+   of its pages, its writer, and, with an OIDC login, `users`, the
+   kajero.users source naming who may read it and as which actor. `mcp`
+   is what `mcp-config` returns for it, or nil when it serves no MCP;
+   `port`, `auth` and `cfg` are the server's (see `start-notebooks!`).
+
+   Nothing here is shared with another notebook: a limiter shared by two
+   notebooks would let one notebook's agent spend the budget of an agent
+   of the same name in the other, and a shared registry would mix their
+   counts."
+  [{nb-name :name :keys [nb writer users mcp ops]} port auth cfg]
+  (let [{:keys [limiter metrics-token] reg :metrics}
+        (merge {:limiter (limits/limiter limits/defaults)
+                :metrics (metrics/registry (ops/gauges nb (System/currentTimeMillis)))}
+               ops)]
+    {:name nb-name
+     :prefix (str "/n/" nb-name)
+     :nb nb
+     :writer writer
+     :users users
+     :token (fresh-token)
+     :limiter limiter
+     :metrics reg
+     :metrics-token metrics-token
+     :mcp (when mcp (mcp/http-endpoint nb (assoc mcp :port port :limiter limiter :metrics reg :origin (when auth cfg))))
+     :checks (into (ops/notebook-checks nb) (:checks mcp))}))
+
+(defn aggregate-checks
+  "One readiness check per name among `check-lists`, each a list of
+   [name f] as `ops/readyz` takes them, that holds when the check of that
+   name holds for every notebook. /readyz needs no token, so its answer
+   names no notebook."
+  [check-lists]
+  (let [all (vec (apply concat check-lists))]
+    (mapv (fn [check-name]
+            [check-name (fn [] (every? (fn [[n f]] (or (not= n check-name) (not (false? (f))))) all))])
+          (distinct (map first all)))))
+
+(defn reader
+  "The actor the request's session `s` reads the notebook service `svc`
+   as: without an OIDC login (`auth` nil) everybody who reaches the
+   server reads every notebook, as a server of one notebook lets them,
+   and the pages write as the notebook's writer; with one, only a person
+   whose subject the notebook's users file names, as the actor it names.
+   ::refused when the person may not read it."
+  [auth s svc]
+  (cond
+    (nil? auth) nil
+    (nil? s) ::refused
+    :else (or (users/actor-of (:users svc) (:sub s)) ::refused)))
+
+(defn- unknown-mcp
+  "The answer of /n/<name>/mcp for a notebook that does not exist, or
+   serves no MCP, or that the token was not issued for: what a known
+   notebook answers an unknown token, after the same Origin check, so a
+   client learns nothing about which notebooks exist. The presented header
+   is digested as a known notebook digests it, so the answer takes about
+   as long."
+  [origin reg request]
+  (if-let [refused (loopback/origin-refusal origin request)]
+    (do (metrics/inc! reg "kajero_auth_refusals_total" {:reason "origin"}) refused)
+    (do (digest/sha256-hex (str (get-in request [:headers "authorization"])))
+        (metrics/inc! reg "kajero_auth_refusals_total" {:reason "unknown"})
+        (log/emit! {:event "mcp-token-refused" :level "warning"
+                    :msg "mcp: refused a bearer token: no notebook of this name serves MCP"
+                    :reason "unknown-notebook"})
+        (:bearer loopback/refusals))))
+
+(defn- notebooks-page
+  "The list of the notebooks named `names`, each linking to its pages."
+  [names]
+  {:status 200
+   :body (binding [*base* nil]
+           (layout {:title "Notebooks"}
+                   [:h1 "Notebooks"]
+                   (if (seq names)
+                     [:div.grid (for [n (sort names)]
+                                  [:a.card {:href (str "/n/" n "/") :style "text-decoration:none;color:inherit"}
+                                   [:strong n]])]
+                     [:p.empty "No notebook is open to you here."])))})
+
+(defn- nowhere
+  "The answer to a page path of a notebook that does not exist or that
+   the person may not read: one answer for both, counted in the server's
+   registry under the server's own buckets."
+  []
+  (binding [*base* nil] (not-found)))
+
+(defn notebooks-route
+  "The route of a server of several notebooks: `services` by name (see
+   `notebook-service`), and `server`, what belongs to the server as a
+   whole - :auth, :limiter, :metrics, :metrics-token, :checks, :origin
+   (the Origin guard of MCP) and :pages? (false serves no pages).
+
+   - /healthz, /readyz (the checks of every notebook, by name) and
+     /metrics (the server's own registry) as on a server of one notebook;
+   - /n/<name>/mcp: the MCP endpoint of that notebook. A token is looked
+     up only in the token store of the notebook its path names, so a
+     token of one notebook is unknown on every other; a name that serves
+     no MCP answers as a known one answers an unknown token;
+   - /n/<name>/metrics: that notebook's registry, to the metrics token;
+     the token is checked first, so without it the answer is the same
+     whether the name exists or not;
+   - /n/<name>/...: that notebook's pages and EDN reads, under its own
+     rate limits, to whoever may read it (see `reader`); a notebook that
+     does not exist and one the person may not read answer the same 404;
+   - /auth/...: the OIDC login, for every notebook at once;
+   - /: the notebooks the person may read.
+   Every other path, /mcp included, names nothing."
+  [services {:keys [auth limiter metrics-token checks origin pages?] reg :metrics} {:keys [path client] :as request}]
+  (let [[_ nb-name rest-path] (re-matches notebook-path (str path))
+        svc (get services nb-name)
+        s (when auth (auth/session auth request))
+        server-bucket (cond (nil? auth) "" s (:actor s) :else (str "anon:" client))
+        server-limited (fn [f]
+                         (if-let [denied (limits/take! limiter :pages server-bucket)]
+                           (do (metrics/inc! reg "kajero_rate_limited_total" {:limit :pages :actor (or (:actor s) "")})
+                               (too-many-page-requests denied))
+                           (f)))]
+    (cond
+      (= "/healthz" path) (ops/healthz request)
+      (= "/readyz" path) (ops/readyz checks request)
+      (= "/metrics" path) (ops/metrics-response reg metrics-token request)
+
+      (and nb-name (nil? rest-path))
+      (server-limited #(redirect (str "/n/" nb-name "/")))
+
+      (= "/mcp" rest-path)
+      (if-let [endpoint (:mcp svc)]
+        (assoc (endpoint (assoc request :body (:raw request))) :kajero/registry (:metrics svc) :kajero/route-path "/mcp")
+        (unknown-mcp origin reg request))
+
+      (= "/metrics" rest-path)
+      (when metrics-token
+        (let [gate (ops/metrics-response reg metrics-token request)]
+          (cond
+            (not= 200 (:status gate)) gate
+            svc (ops/metrics-response (:metrics svc) metrics-token request)
+            :else nil)))
+
+      (false? pages?) nil
+
+      (and auth (str/starts-with? (str path) "/auth/"))
+      (server-limited #(binding [*base* nil]
+                         (with-notice (or (auth/handle auth reg request) (problem 404 "no such page")))))
+
+      (and auth (nil? s))
+      (server-limited #(binding [*base* nil] (with-notice (auth/unauthenticated request))))
+
+      (= "/" path)
+      (server-limited #(notebooks-page (for [[n svc] services :when (not= ::refused (reader auth s svc))] n)))
+
+      nb-name
+      (let [actor (if svc (reader auth s svc) ::refused)]
+        (if (= ::refused actor)
+          (server-limited nowhere)
+          (let [{:keys [nb writer token prefix] nb-limiter :limiter nb-reg :metrics} svc
+                bucket (or actor "")]
+            (-> (if-let [denied (limits/take! nb-limiter :pages bucket)]
+                  (do (metrics/inc! nb-reg "kajero_rate_limited_total" {:limit :pages :actor bucket})
+                      (too-many-page-requests denied))
+                  (binding [*base* prefix
+                            *viewer* (when s (assoc (select-keys s [:csrf]) :actor actor))]
+                    (or (respond nb (cond-> writer actor (assoc :for actor)) (if s (:csrf s) token)
+                                 (assoc request :path rest-path))
+                        (not-found))))
+                (assoc :kajero/registry nb-reg :kajero/route-path rest-path)
+                (cond-> actor (assoc :kajero/actor actor))))))
+
+      :else nil)))
+
+(defn notebooks-server
+  "What a server of several notebooks serves, before it listens:
+   :services by name (see `notebook-service`) and :server, what belongs to
+   the server as a whole (see `notebooks-route`), with the :net, :cfg and
+   :port it listens with. `notebooks` is a list of what
+   `notebook-service` takes, without :ops when a notebook should get the
+   default limits; `server-ops` is what `operations` returns for the
+   server's own routes (the list of notebooks, the login, /healthz,
+   /readyz, /metrics), and `site` and `pages?` are as `start!` takes
+   them."
+  [notebooks port & [pages? server-ops site]]
+  (let [{auth :auth net :network} site
+        net (or net {:bind "127.0.0.1" :loopback? true :proxies []})
+        cfg (site-guard port auth (:loopback? net))
+        services (into {} (map (fn [n] [(:name n) (notebook-service n port auth cfg)])) notebooks)
+        {:keys [limiter metrics-token] reg :metrics} (merge {:limiter (limits/limiter limits/defaults)
+                                                             :metrics (metrics/registry (ops/process-gauges (System/currentTimeMillis)))}
+                                                            server-ops)]
+    {:services services
+     :server {:auth auth :limiter limiter :metrics reg :metrics-token metrics-token :pages? pages?
+              :checks (aggregate-checks (map :checks (vals services)))
+              :origin (if auth cfg (loopback/config {:host "127.0.0.1" :port port}))}
+     :net net :cfg cfg :port port}))
+
+(defn serve-notebooks!
+  "Starts the server `notebooks-server` returned and returns it, for
+   `.stop`."
+  ^HttpServer [{:keys [services server net cfg port]}]
+  (listen! net port cfg (:metrics server) nil #(notebooks-route services server %)))
+
+(defn start-notebooks!
+  "Starts the server of several notebooks on `port` and returns it, for
+   `.stop`; the arguments are those of `notebooks-server`."
+  ^HttpServer [notebooks port & [pages? server-ops site]]
+  (serve-notebooks! (notebooks-server notebooks port pages? server-ops site)))
+
+(defn ops-notebooks-route
+  "The route of the operator listener of a server of several notebooks,
+   `served` being what `notebooks-server` returned: /healthz, /readyz,
+   /metrics and /n/<name>/metrics as the server answers them, and 404 for
+   every other path."
+  [{:keys [services server]} {:keys [path] :as request}]
+  (let [p (str path)]
+    (if (or (ops/operator-paths p) (= "/metrics" (nth (re-matches notebook-path p) 2 nil)))
+      (or (some-> (notebooks-route services (assoc server :pages? false) request)
+                  (dissoc :kajero/registry :kajero/route-path :kajero/actor))
+          ops-not-found)
+      ops-not-found)))
 
 (defn site
   "The network settings and the OIDC login of the environment `env`, as
    `start!` takes them, refused when they must not serve together: an
    address beyond loopback without a login, TLS or a trusted proxy (see
    kajero.network/check!), or a login whose page writes the server could
-   not sign, because KAJERO_ACTOR or KAJERO_KEY is missing."
+   not sign, because KAJERO_ACTOR or KAJERO_KEY is missing. With
+   `writer-envs`, the environments of several notebooks, each of them must
+   name its own KAJERO_ACTOR and KAJERO_KEY, and its KAJERO_OIDC_USERS,
+   who may read it."
+  ([env] (site env [env]))
+  ([env writer-envs]
+   (let [net (network/settings env)
+         auth (auth/config env)]
+     (network/check! net (some? auth))
+     (when auth
+       (doseq [e writer-envs]
+         (when-not (and (e "KAJERO_ACTOR") (e "KAJERO_KEY"))
+           (throw (ex-info "an OIDC login needs KAJERO_ACTOR and KAJERO_KEY, the actor and key that attest page writes"
+                           {:reason :kajero.oidc/bad-config})))
+         (when-not (e "KAJERO_OIDC_USERS")
+           (throw (ex-info "with an OIDC login every notebook needs :oidc-users, the users file naming who may read it"
+                           {:reason :kajero.oidc/bad-config})))))
+     {:network net :auth auth})))
+
+(defn- open-notebook
+  "The notebook of the environment `env`, which the server warms up in
+   the background while it answers."
   [env]
-  (let [net (network/settings env)
-        auth (auth/config env)]
-    (network/check! net (some? auth))
-    (when (and auth (not (and (env "KAJERO_ACTOR") (env "KAJERO_KEY"))))
-      (throw (ex-info "an OIDC login needs KAJERO_ACTOR and KAJERO_KEY, the actor and key that attest page writes"
-                      {:reason :kajero.oidc/bad-config})))
-    {:network net :auth auth}))
+  (let [store {:dir (env "KAJERO_DIR") :path (or (env "KAJERO_DB") "notes.db")}]
+    (k/notebook (assoc store
+                       :signing (keyword (or (env "KAJERO_SIGNING") "optional"))
+                       :actors (env "KAJERO_ACTORS")
+                       :tik-root (env "KAJERO_TIK_ROOT")
+                       :evidence-config (env "KAJERO_EVIDENCE")
+                       :checkpoint (checkpoint/settings env store)
+                       ;; the checkpoint is read and the tree built
+                       ;; by verify-in-background!, while we answer
+                       :warm-up :background))))
+
+(defn- listening-on
+  [network port]
+  (str (if (:tls network) "https" "http") "://"
+       (if (str/includes? (:bind network) ":") (str "[" (:bind network) "]") (:bind network)) ":" port))
+
+(defn- serve-several!
+  "kajero serve with KAJERO_NOTEBOOKS: every notebook the file names,
+   each under /n/<name>/ (see kajero.notebooks and `notebooks-route`)."
+  [env path]
+  (let [port (Long/parseLong (or (env "KAJERO_PORT") "7270"))
+        configured (notebooks/read-config path env)
+        oidc? (some? (env "KAJERO_OIDC_ISSUER"))
+        {:keys [network] :as served} (site env (if oidc? (map :env configured) []))
+        offered (surfaces (env "KAJERO_SURFACES") (boolean (some #((:env %) "KAJERO_MCP_TOKENS") configured)))
+        notebooks (mapv (fn [{nb-name :name nb-env :env}]
+                          (let [nb (open-notebook nb-env)
+                                mcp (when (and (offered "mcp") (nb-env "KAJERO_MCP_TOKENS")) (mcp-config nb nb-env))]
+                            {:name nb-name :nb nb :env nb-env
+                             :writer {:actor (nb-env "KAJERO_ACTOR") :key (nb-env "KAJERO_KEY")}
+                             :users (when (:auth served) (users/source (nb-env "KAJERO_OIDC_USERS")))
+                             :mcp mcp
+                             :ops (operations nb nb-env)}))
+                        configured)
+        server-ops {:limiter (limits/limiter (limits/budgets env))
+                    :metrics (metrics/registry (ops/process-gauges (System/currentTimeMillis)))
+                    :metrics-token (ops/metrics-token env)}
+        prepared (notebooks-server notebooks port (contains? offered "http") server-ops served)
+        ops-listener (:ops network)]
+    (when (some :mcp notebooks) @skills/served)
+    (doseq [{:keys [nb]} notebooks]
+      (k/keep-flushing! nb)
+      (k/keep-checkpointing! nb))
+    (serve-notebooks! prepared)
+    (when ops-listener
+      (start-ops-route! ops-listener (:metrics server-ops) (:tls network) #(ops-notebooks-route prepared %)))
+    (doseq [{:keys [nb]} notebooks] (k/verify-in-background! nb))
+    (println (str "kajero on " (listening-on network port) ": " (count notebooks) " notebooks ("
+                  (str/join ", " (for [{nb-name :name :keys [mcp]} notebooks]
+                                   (str nb-name (when mcp " with MCP"))))
+                  ") under /n/<name>/"
+                  (when (offered "mcp") ", MCP on /n/<name>/mcp with per-agent tokens")
+                  "; rate limits per notebook "
+                  (str/join ", " (for [[k b] (sort-by key (:budgets (:limiter server-ops)))]
+                                   (str (name k) " " (limits/describe b))))
+                  (when (:metrics-token server-ops) "; /metrics and /n/<name>/metrics with KAJERO_METRICS_TOKEN_FILE")
+                  (when-let [{:keys [bind port]} ops-listener]
+                    (str "; /healthz, /readyz and /metrics also on "
+                         (if (str/includes? bind ":") (str "[" bind "]") bind) ":" port))
+                  (when-let [public (get-in served [:auth :settings :public-url])]
+                    (str "; people log in with OIDC at " public))
+                  (when (seq (:proxies network)) "; X-Forwarded-For and X-Forwarded-Host from KAJERO_TRUSTED_PROXIES")))))
+
+(declare serve-one!)
 
 (defn -main
   "kajero serve: the pages, and MCP on /mcp with KAJERO_MCP_TOKENS or
    KAJERO_MCP_TOKEN_FILE, on KAJERO_BIND (127.0.0.1 by default):KAJERO_PORT;
-   with KAJERO_OIDC_ISSUER people log in to the pages."
+   with KAJERO_OIDC_ISSUER people log in to the pages. With
+   KAJERO_NOTEBOOKS, every notebook its file names, each under
+   /n/<name>/ (see kajero.notebooks)."
   [& _]
-  (let [env #(not-empty (System/getenv %))
-        _ (log/configure! (log/format-of (env "KAJERO_LOG_FORMAT")))
-        port (Long/parseLong (or (env "KAJERO_PORT") "7270"))
+  (let [env #(not-empty (System/getenv %))]
+    (log/configure! (log/format-of (env "KAJERO_LOG_FORMAT")))
+    (if-let [path (env "KAJERO_NOTEBOOKS")]
+      (serve-several! env path)
+      (serve-one! env))))
+
+(defn- serve-one!
+  "kajero serve without KAJERO_NOTEBOOKS: the one notebook of the
+   process environment, at the root, as every kajero before several
+   notebooks served it."
+  [env]
+  (let [port (Long/parseLong (or (env "KAJERO_PORT") "7270"))
         {:keys [network] :as served} (site env)
-        store {:dir (env "KAJERO_DIR") :path (or (env "KAJERO_DB") "notes.db")}
-        nb (k/notebook (assoc store
-                              :signing (keyword (or (env "KAJERO_SIGNING") "optional"))
-                              :actors (env "KAJERO_ACTORS")
-                              :tik-root (env "KAJERO_TIK_ROOT")
-                              :evidence-config (env "KAJERO_EVIDENCE")
-                              :checkpoint (checkpoint/settings env store)
-                              ;; the checkpoint is read and the tree built
-                              ;; by verify-in-background!, while we answer
-                              :warm-up :background))
+        nb (open-notebook env)
         offered (surfaces (env "KAJERO_SURFACES") (some? (or (env "KAJERO_MCP_TOKENS") (env "KAJERO_MCP_TOKEN_FILE"))))
         mcp (when (offered "mcp") (mcp-config nb env))
         ops (operations nb env)
@@ -1179,8 +1623,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
     ;; The index answers the current revisions from memory, so the
     ;; checkpoint warm-up and the verdicts run on a second thread.
     (k/verify-in-background! nb)
-    (println (str "kajero on " (if (:tls network) "https" "http") "://"
-                  (if (str/includes? (:bind network) ":") (str "[" (:bind network) "]") (:bind network)) ":" port ":"
+    (println (str "kajero on " (listening-on network port) ":"
                   (when (offered "http") " pages")
                   (when (= 2 (count offered)) " and")
                   (when mcp (str " MCP on /mcp ("

@@ -40,7 +40,7 @@
   [body]
   (into #{} (map second) (re-seq reference (or body ""))))
 
-(defn- resolver
+(defn resolver
   "A function from an id or prefix to the one id of `ids` it names, nil
    when it names none or several."
   [ids]

@@ -105,6 +105,16 @@
        "kajero_jvm_heap_used_bytes" (- (.totalMemory rt) (.freeMemory rt))
        "kajero_process_start_time_seconds" (/ (double started-ms) 1000.0)})))
 
+(defn process-gauges
+  "The gauges of a server of several notebooks for its own registry, read
+   once per scrape: heap in use and the start time of the process. Each
+   notebook's registry has the gauges of its notebook (see `gauges`)."
+  [started-ms]
+  (fn []
+    (let [rt (Runtime/getRuntime)]
+      {"kajero_jvm_heap_used_bytes" (- (.totalMemory rt) (.freeMemory rt))
+       "kajero_process_start_time_seconds" (/ (double started-ms) 1000.0)})))
+
 (defn metrics-token
   "The token of KAJERO_METRICS_TOKEN_FILE in the environment `env`, read
    by briko.loopback/read-token-file, which refuses a file its group or

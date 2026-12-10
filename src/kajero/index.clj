@@ -71,9 +71,9 @@
 
 (defn- replace-signed
   "`records` with the one whose hash is `h` replaced by `rec` when `rec`
-   carries the signature it lacked."
-  [records h rec]
-  (mapv #(if (and (signed-copy? % rec) (= h (derived/hash-of %))) rec %) records))
+   carries the signature it lacked; `dc` holds the notebook's caches."
+  [records dc h rec]
+  (mapv #(if (and (signed-copy? % rec) (= h (derived/hash-of dc %))) rec %) records))
 
 (defn- add-heads
   "The entry state `e` with the revision `rec`, whose hash is `h`, among
@@ -92,7 +92,7 @@
 
 (defn- add-revision
   [state rec]
-  (let [h (derived/hash-of rec)]
+  (let [h (derived/hash-of (:derived state) rec)]
     (update-in state [:entries (:entry rec)]
                (fn [e]
                  (let [e (add-heads (or e empty-entry) h rec)
@@ -105,21 +105,21 @@
 
 (defn- add-observation
   [state rec]
-  (let [h (derived/hash-of rec)]
+  (let [h (derived/hash-of (:derived state) rec)]
     (update-in state [:entries (:entry rec)]
                (fn [e]
                  (let [e (or e empty-entry)]
                    (if (contains? (:observation-hashes e) h)
-                     (update e :observations replace-signed h rec)
+                     (update e :observations replace-signed (:derived state) h rec)
                      (-> e
                          (update :observations conj rec)
                          (update :observation-hashes (fnil conj #{}) h))))))))
 
 (defn- add-link
   [state rec]
-  (let [h (derived/hash-of rec)]
+  (let [h (derived/hash-of (:derived state) rec)]
     (if (contains? (:link-hashes state) h)
-      (reduce (fn [s id] (update-in s [:links id] replace-signed h rec))
+      (reduce (fn [s id] (update-in s [:links id] replace-signed (:derived state) h rec))
               state
               (distinct [(:source rec) (:target rec)]))
       (reduce (fn [s id] (update-in s [:links id] (fnil conj []) rec))
@@ -128,9 +128,9 @@
 
 (defn- add-page
   [state rec]
-  (let [h (derived/hash-of rec)]
+  (let [h (derived/hash-of (:derived state) rec)]
     (if (contains? (:page-hashes state) h)
-      (update state :pages replace-signed h rec)
+      (update state :pages replace-signed (:derived state) h rec)
       (-> state (update :pages (fnil conj []) rec) (update :page-hashes (fnil conj #{}) h)))))
 
 (defn add-record
@@ -297,10 +297,14 @@
    under the actors file of that digest - makes the index keep a Merkle
    tree over every record; without it the index keeps none. The tree is
    building until build-tree! has run: loading queues the records instead
-   of judging them."
-  [inner & [{:keys [refresh-ms on-append leaves]}]]
+   of judging them.
+
+   :derived, the caches of kajero.derived, is where the index remembers
+   the hashes of the records it holds: the notebook's own caches, so no
+   other notebook of the process shares them."
+  [inner & [{:keys [refresh-ms on-append leaves derived]}]]
   (doto (->Indexed inner
-                   (atom (cond-> empty-state
+                   (atom (cond-> (assoc empty-state :derived derived)
                            leaves (assoc :tree {:merkle merkle/empty-tree :actors #{} :ready? false :pending []})))
                    (ReentrantLock.) (long (or refresh-ms default-refresh-ms)) on-append leaves (ReentrantLock.))
     refresh!))

@@ -44,6 +44,19 @@ bb kajero search 'label:system=calico not disputed'   # from a checkout
 
 Never write as another actor.
 
+One server may serve several notebooks, one per organisation or space,
+each on its own endpoint `/n/<notebook>/mcp` with its pages under
+`/n/<notebook>/`. A notebook is all you can see: a token is issued for
+one notebook and gets the same 401 as an unknown token on any other, no
+tool takes a notebook argument, and searches, label counts, the
+similar-entry check, citation counts and links never reach past the
+notebook your endpoint names. An empty search there says nothing about
+any other notebook. A `[[<id>]]` of another notebook counts nothing and
+reads `(unavailable)` on the pages, like an id nobody wrote; to point at
+an entry of another notebook, write `kajero:<notebook>/<entry>` as plain
+text, which the server never resolves. Never copy an entry from a
+notebook into another whose readers it was not written for.
+
 The service rate limits each actor on `/mcp`, so a runaway session spends
 its own budget and nobody else's. Over the request budget, the HTTP answer
 is 429 with a `Retry-After` header in seconds and a JSON-RPC error
