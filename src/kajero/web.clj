@@ -36,6 +36,8 @@
             [kajero.ops :as ops]
             [kajero.print :as kp]
             [kajero.provenance :as provenance]
+            [kajero.recheck.config :as recheck-config]
+            [kajero.recheck.scheduler :as scheduler]
             [kajero.skills :as skills]
             [kajero.tls :as tls]
             [kajero.tokens :as tokens]
@@ -1522,16 +1524,29 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
   "The notebook of the environment `env`, which the server warms up in
    the background while it answers."
   [env]
-  (let [store {:dir (env "KAJERO_DIR") :path (or (env "KAJERO_DB") "notes.db")}]
+  (let [store {:dir (env "KAJERO_DIR") :path (or (env "KAJERO_DB") "notes.db")}
+        rechecks (recheck-config/from-env env)]
     (k/notebook (assoc store
                        :signing (keyword (or (env "KAJERO_SIGNING") "optional"))
                        :actors (env "KAJERO_ACTORS")
                        :tik-root (env "KAJERO_TIK_ROOT")
                        :evidence-config (env "KAJERO_EVIDENCE")
+                       :rechecks rechecks
+                       :rechecks-scheduled? (some? rechecks)
                        :checkpoint (checkpoint/settings env store)
                        ;; the checkpoint is read and the tree built
                        ;; by verify-in-background!, while we answer
                        :warm-up :background))))
+
+(defn- start-rechecks!
+  "Starts the re-check scheduler of `nb` when its environment `env` names
+   KAJERO_RECHECKS, after refusing a scheduler actor that is also the
+   actor of the pages or of MCP; it draws on the rate limits and metrics
+   of `ops`."
+  [nb env ops]
+  (when-let [rechecks (:rechecks nb)]
+    (scheduler/check-actor! nb rechecks [(env "KAJERO_ACTOR") (env "KAJERO_MCP_ACTOR")])
+    (scheduler/start! (scheduler/context nb rechecks (select-keys ops [:limiter :metrics])))))
 
 (defn- listening-on
   [network port]
@@ -1569,9 +1584,13 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
     (when ops-listener
       (start-ops-route! ops-listener (:metrics server-ops) (:tls network) #(ops-notebooks-route prepared %)))
     (doseq [{:keys [nb]} notebooks] (k/verify-in-background! nb))
+    (doseq [{:keys [nb env ops]} notebooks] (start-rechecks! nb env ops))
     (println (str "kajero on " (listening-on network port) ": " (count notebooks) " notebooks ("
-                  (str/join ", " (for [{nb-name :name :keys [mcp]} notebooks]
-                                   (str nb-name (when mcp " with MCP"))))
+                  (str/join ", " (for [{nb-name :name :keys [mcp nb]} notebooks]
+                                   (str nb-name (when mcp " with MCP")
+                                        (when-let [rechecks (:rechecks nb)]
+                                          (str (if mcp " and " " with ") (count (:checks rechecks))
+                                               " re-checks as " (:actor rechecks))))))
                   ") under /n/<name>/"
                   (when (offered "mcp") ", MCP on /n/<name>/mcp with per-agent tokens")
                   "; rate limits per notebook "
@@ -1623,6 +1642,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
     ;; The index answers the current revisions from memory, so the
     ;; checkpoint warm-up and the verdicts run on a second thread.
     (k/verify-in-background! nb)
+    (start-rechecks! nb env ops)
     (println (str "kajero on " (listening-on network port) ":"
                   (when (offered "http") " pages")
                   (when (= 2 (count offered)) " and")
@@ -1635,6 +1655,8 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                   (str/join ", " (for [[k b] (sort-by key (:budgets (:limiter ops)))]
                                    (str (name k) " " (limits/describe b))))
                   (when (:metrics-token ops) "; /metrics with KAJERO_METRICS_TOKEN_FILE")
+                  (when-let [rechecks (:rechecks nb)]
+                    (str "; " (count (:checks rechecks)) " re-checks from KAJERO_RECHECKS as " (:actor rechecks)))
                   (when-let [{:keys [bind port]} ops-listener]
                     (str "; /healthz, /readyz and /metrics also on "
                          (if (str/includes? bind ":") (str "[" bind "]") bind) ":" port))

@@ -54,6 +54,9 @@
    "kajero_rate_limited_total"
    {:type :counter :labels [:limit :actor]
     :help "Requests refused by a rate limit, by limit (mcp-requests, mcp-writes, pages) and actor; a page request without a session has no actor."}
+   "kajero_rechecks_total"
+   {:type :counter :labels [:check :outcome]
+    :help "Re-checks run, by check and outcome: held and failed record an observation; inconclusive and refused record none."}
    "kajero_metrics_refusals_total"
    {:type :counter :labels []
     :help "Requests for /metrics refused for a missing or wrong bearer token."}

@@ -23,6 +23,10 @@
                      the pinned checkpoint key and where checkpoints live -
                      see kajero.checkpoint/settings; the command line reads
                      checkpoints and never signs one
+     KAJERO_RECHECKS the EDN file configuring the re-checks entries may name
+                     (see kajero.recheck.config); `recheck run` runs the
+                     due ones as its actor, and writes come back with a
+                     warning when they name one that would not run
      KAJERO_MCP_TOKENS
                      the token store `token issue|list|revoke` change (see
                      kajero.tokens); they open no notebook
@@ -49,7 +53,11 @@
             [kajero.index :as index]
             [kajero.layout :as layout]
             [kajero.print :as kp]
+            [kajero.limits :as limits]
             [kajero.provenance :as provenance]
+            [kajero.recheck :as recheck]
+            [kajero.recheck.config :as recheck-config]
+            [kajero.recheck.scheduler :as scheduler]
             [kajero.replica :as replica]
             [kajero.s3 :as s3]
             [kajero.skills :as skills]
@@ -83,7 +91,8 @@
    :verify {:name :verify :coerce :boolean}
    :apply {:name :apply :coerce :boolean}
    :dry-run {:name :dry-run :coerce :boolean}
-   :allow-unsigned {:name :allow-unsigned :coerce :boolean}})
+   :allow-unsigned {:name :allow-unsigned :coerce :boolean}
+   :entry {:name :entry :ref "ID" :repeat? true}})
 
 (def ^:private commands
   "The commands of the command line, in the order the usage lists them.
@@ -139,6 +148,13 @@
    {:path ["token" "issue"] :args "ACTOR" :max-args 1 :options [:key :note :token-file]
     :desc (str "a new MCP bearer token for ACTOR, who signs with the private key FILE, which KAJERO_ACTORS must"
                " grant to ACTOR; the token is printed once (or written to a new owner-only --token-file) and never again")}
+   {:path ["recheck" "list"] :max-args 0 :options []
+    :desc "the re-checks KAJERO_RECHECKS configures, as agents see them"}
+   {:path ["recheck" "due"] :max-args 0 :options []
+    :desc "the re-checks due now with the argv each would run, and the entries naming one that cannot run, with why"}
+   {:path ["recheck" "run"] :max-args 0 :options [:entry]
+    :desc (str "run the re-checks due now (or only those of --entry), signed as the actor and key of KAJERO_RECHECKS,"
+               " within the KAJERO_RATE_MCP_WRITES budget of this process; prints what each found")}
    {:path ["token" "list"] :max-args 0 :options [] :desc "every token of KAJERO_MCP_TOKENS, without its digest"}
    {:path ["token" "revoke"] :args "ID" :max-args 1 :options [:reason]
     :desc "revoke one token; its record stays, marked revoked, and no other token changes"}])
@@ -456,6 +472,28 @@
       (finally
         (doseq [s [(:store src) (:store dst)]] (when-let [c (:conn s)] (.close ^java.sql.Connection c)))))))
 
+(defn- run-recheck
+  "The result of `kajero recheck list|due|run` on nb, under the
+   re-check configuration the notebook was opened with."
+  [nb command flags]
+  (let [cfg (:rechecks nb)
+        need-cfg #(or cfg (throw (ex-info "KAJERO_RECHECKS names no re-check configuration"
+                                          {:reason :kajero/no-recheck-config})))]
+    (case (second (:path command))
+      "list" (recheck/listing cfg false)
+      "due" (let [plan (scheduler/plan (scheduler/context nb (need-cfg) {}))]
+              (update plan :due (fn [due] (mapv #(-> %
+                                                     (select-keys [:entry :revision :argv :overdue-ms])
+                                                     (assoc :check (get-in % [:check :id])))
+                                                due))))
+      "run" (let [cfg (need-cfg)
+                  only (some->> (seq (get flags :entry)) (map #(k/resolve-id nb %)) set)]
+              (scheduler/check-actor! nb cfg [(env "KAJERO_ACTOR")])
+              (let [results (scheduler/tick! (scheduler/context nb cfg {:limiter (limits/limiter (limits/budgets env))})
+                                             only)]
+                (with-meta {:runs results}
+                  {:kajero/exit (if (every? #(#{:held :failed} (:outcome %)) results) 0 1)}))))))
+
 (defn- run-notebook
   "The result of the parsed notebook command on nb."
   [nb [command pos flags]]
@@ -486,6 +524,7 @@
     "migrate" (k/migrate! nb (first pos) (assoc (writer) :dry-run? (= "dry-run" (second pos))))
     "usage" (usage-report nb (get flags :since) (get flags :min))
     "checkpoint" (k/checkpoint-status nb)
+    "recheck" (run-recheck nb command flags)
     "store" (store-check nb)
     "verify-citations" (let [result (k/verify-citations nb (into [] (mapcat provenance/split-list) pos))]
                          (with-meta result {:kajero/exit (if (:intact? result) 0 1)}))))
@@ -508,6 +547,7 @@
                               :actors (env "KAJERO_ACTORS")
                               :tik-root (env "KAJERO_TIK_ROOT")
                               :evidence-config (env "KAJERO_EVIDENCE")
+                              :rechecks (recheck-config/from-env env)
                               ;; a one-shot command has no later read to show a
                               ;; verdict in, so only --verify waits for one
                               :tik-verify (if (get (nth parsed 2) :verify) :sync :background)

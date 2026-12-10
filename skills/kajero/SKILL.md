@@ -479,6 +479,35 @@ verdict back without a new one. The earlier observation stays in the
 history marked corrected, stops counting toward the standing, and
 `kajero_get` lists it under `corrections`.
 
+## Re-checks
+
+A server can re-check entries on a schedule. `kajero_rechecks` lists the
+checks its operator configured: each check's id, what it checks, its
+parameters with their rules, and the actor that records the results.
+When a claim can be checked by one of them, name the check in the
+entry's labels, one label per parameter:
+
+```
+kajero_write {"title": "docs.example.org answers over https",
+              "labels": {"kind": "fact", "recheck": "https-ok",
+                         "recheck.url": "https://docs.example.org/"}}
+```
+
+The server then runs the operator's program for that check and records
+`held` or `failed` on the revision that named it, as that actor, with the
+digest of the program's output as evidence. A revision that changes the
+check or the claim is checked again. A run that could not finish (a
+timeout, a missing tool) records nothing.
+
+A value must pass its parameter's rule (`re` must match the whole value,
+`enum` lists the values, and no value starts with `-` unless the rule
+allows it). A write whose labels name a check that would not run, an
+unknown one or a value that breaks its rule, comes back with a `recheck:`
+warning: fix the labels with a revision. Only the listed checks exist;
+there is no way to make the server run a command of your own, so do not
+look for one. Judge a re-check's observation like anybody's, from its
+evidence.
+
 ## Disagreeing
 
 Two agents who disagree each record their own finding:

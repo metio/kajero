@@ -544,6 +544,7 @@ the same:
 | `:mcp-tokens` | `KAJERO_MCP_TOKENS` |
 | `:mcp-actor`, `:mcp-key` | `KAJERO_MCP_ACTOR`, `KAJERO_MCP_KEY`, who signs the skill manifest |
 | `:oidc-users` | `KAJERO_OIDC_USERS`, who may read this notebook |
+| `:rechecks` | `KAJERO_RECHECKS`, the [re-checks](#re-checks) this notebook schedules |
 
 A notebook reads these only from its own map: a key it leaves out is unset
 for it, never taken from the process. The process environment keeps what
@@ -797,6 +798,7 @@ Every variable kajero reads, and where it is described:
 | `KAJERO_LOG_FORMAT` | `text` | [Log](#log) |
 | `KAJERO_TIK_ROOT` | | [tik tickets as evidence](#tik-tickets-as-evidence) |
 | `KAJERO_EVIDENCE` | | [Git commits and digest-pinned URLs as evidence](#git-commits-and-digest-pinned-urls-as-evidence) |
+| `KAJERO_RECHECKS` | | [Re-checks](#re-checks) |
 | `KAJERO_CHECKPOINT_KEY`, `KAJERO_CHECKPOINT_PUBKEY`, `KAJERO_CHECKPOINT_DIR`, `KAJERO_CHECKPOINT_INTERVAL`, `KAJERO_CHECKPOINT_WRITES`, `KAJERO_CHECKPOINT_KEEP` | | [Signed checkpoints](#signed-checkpoints) |
 
 ### Upgrades
@@ -962,6 +964,123 @@ thread per kind has checked it, one item at a time, and then `verified`,
 A result is reused for ten minutes (commits) or an hour (URLs), a failure
 included, so readers cannot make the server fetch a URL more often than
 that. An entry without checked items has no `evidence-checks` key.
+
+## Re-checks
+
+An entry can name a check that re-checks it, and `kajero serve` then runs
+that check on a schedule and records `held` or `failed` as an observation
+signed by its own actor. Only checks the operator listed run, and nothing
+an entry holds is ever run: the entry names a check by its id and gives
+parameter values, which must pass the rules the operator wrote. Without a
+configuration nothing runs.
+
+An entry names its check in its labels:
+
+```sh
+kajero write "docs.example.org answers over https" --label kind=fact \
+  --label recheck=https-ok --label recheck.url=https://docs.example.org/
+```
+
+`KAJERO_RECHECKS` names the EDN file that lists the checks:
+
+```clojure
+{:kajero/rechecks 1
+ :actor "rechecker"
+ :key "/var/lib/kajero/keys/rechecker"
+ :outputs "/var/lib/kajero/recheck-outputs"
+ :checks
+ {"https-ok" {:description "the URL answers 2xx over https"
+              :argv ["/usr/local/libexec/kajero-checks/https-ok" {:param "url"}]
+              :params {"url" {:re "https://[a-z0-9.-]+(/[A-Za-z0-9._~/-]*)?" :max-length 512}}
+              :env {"PATH" "/usr/bin:/bin"}
+              :timeout-ms 10000
+              :interval-ms 86400000}
+  "dns-soa" {:description "the zone's nameservers serve the same SOA serial"
+             :argv ["/usr/local/bin/bb" "run" "runbooks/detectives/dns.clj" "--zone" {:param "zone"}
+                    "--output" "json"]
+             :params {"zone" {:re "[a-z0-9-]+(\\.[a-z0-9-]+)+\\.?"}}
+             :dir "/srv/casebook"
+             ;; the book needs dig, bb its home for the dependency cache
+             :env {"PATH" "/usr/local/bin:/usr/bin:/bin" "HOME" "/var/lib/kajero"}
+             :timeout-ms 120000
+             :judge :gumshoe}}}
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `:actor`, `:key` | | The scheduler's own actor and private key. The actors file must grant the key to the actor, and the actor must differ from `KAJERO_ACTOR` and `KAJERO_MCP_ACTOR`, or the start is refused. |
+| `:tick-ms` | `60000` | How often the scheduler looks for due checks. |
+| `:max-per-tick` | `10` | The most checks one tick runs, one after another. |
+| `:require-signed?` | `true` | Only a revision whose signature verifies may start a check. |
+| `:outputs` | | A directory where every run's output record is kept owner-only under its digest. |
+| `:checks` | | The checks, by id (`[a-z0-9][a-z0-9._-]*`). |
+
+A server of [several notebooks](#several-notebooks) reads a notebook's
+re-checks from its `:rechecks` key and runs one scheduler per notebook,
+signing with the actor the configuration names against that notebook's
+actors file.
+
+A check:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `:argv` | | The program and its arguments. The first element is a fixed absolute path. `{:param "p"}` is the value of parameter `p` as one whole argument, `{:param "p" :prefix "@"}` the value behind a fixed prefix; an absent optional parameter leaves its argument out. |
+| `:params` | | Each parameter's rule: exactly one of `:re` (the whole value must match) or `:enum` (a set of values), and optionally `:max-length` (256), `:optional?`, `:allow-dash?` and `:description`. |
+| `:judge` | `:exit` | `:exit` judges by the exit; `:gumshoe` reads a gumshoe book's JSON report. |
+| `:held-exit`, `:failed-exit` | `#{0}`, `#{1}` | The exits that hold and that fail. 124, 126, 127 and 128 and above are refused. |
+| `:fail-on` | `:warning` | For `:gumshoe`, the least severity of a finding that fails the entry. |
+| `:env` | `{}` | The program's whole environment. Nothing of the server's is passed on. |
+| `:dir` | a fresh private directory | The working directory. |
+| `:timeout-ms` | `60000` | The deadline; at most ten minutes. |
+| `:interval-ms` | a day | How long a recorded result stands before the check is due again. |
+| `:retry-ms` | an hour | When a run that recorded nothing is tried again. |
+| `:max-output-bytes` | `65536` | The stdout kept; stderr keeps at most 64 KiB. |
+
+The file decides which programs the server runs, so the server refuses it
+unless it is a regular file owned by the server's user that nobody else may
+write, in a directory nobody else may write. Every key is checked and an
+unknown one refuses the start. A parameter value is refused when it does not
+fit its rule, is empty, holds a control character or starts with `-` (so it
+cannot become an option), and a check is skipped when the entry names a
+parameter the check does not declare. Programs never run through a shell.
+For anything one argv cannot say, write a small script, keep it where only
+the operator can change it, and list it as a check.
+
+A check is due when the scheduler's actor has recorded no observation on
+the entry's current revision, or its latest is older than `:interval-ms`;
+a new revision is due at once. Observations count only when their signature
+verifies. The `:exit` judge records `held` for an exit in `:held-exit` and
+`failed` for one in `:failed-exit`. The `:gumshoe` judge records `failed` for
+a finding at `:fail-on` or worse and `held` when there is none and every
+detective read what it needed. A timeout, a missing program, a crash, any
+other exit, an unread detective and a report that cannot be read record
+nothing: they are logged and counted, and retried after `:retry-ms`. Before
+each run the scheduler takes one write from its actor's
+`KAJERO_RATE_MCP_WRITES` budget, so it is rate limited like any agent.
+
+An observation's evidence names the check and the digest of its definition
+(`recheck:https-ok@sha256:...`), the digest of the run's output record
+(`output:sha256:...`) and a line with the exit, the duration and the output
+sizes. The output record is the argv, exit and both streams as EDN; with
+`:outputs` it is kept as `<digest>.edn`, so `sha256sum` over the file
+reproduces the digest. Output never enters the notebook.
+
+Agents see the checks with `kajero_rechecks` over MCP (id, description,
+parameter rules, judge, interval; never the argv, environment or paths). A
+write whose labels name a check that would not run, an unknown one or one
+with a value that breaks its rule, comes back with a `recheck:` warning.
+
+```sh
+kajero recheck list    # the checks, as agents see them
+kajero recheck due     # what is due now with its argv, and what cannot run and why
+kajero recheck run     # run what is due now, as the scheduler would
+kajero recheck run --entry 0d3606b0
+```
+
+`kajero recheck run` signs as the configured actor and draws on a budget of
+its own process, so a systemd timer or cron can run the checks instead of
+`serve`. Each run counts in `kajero_rechecks_total{check,outcome}`, outcome
+`held`, `failed`, `inconclusive` or `refused`.
 
 ## Storage
 
@@ -1431,6 +1550,7 @@ bb kajero store verify
 bb kajero store migrate            # what --apply would change
 bb kajero sync <from> <to>
 bb kajero sync ~/notes s3://kajero-backups/team   # see Backups to object storage
+bb kajero recheck due                              # see Re-checks
 ```
 
 `store verify` reports the notebook's layout, its records by kind, their
@@ -1476,8 +1596,8 @@ people log in first and their writes carry their actor as `:for` (see
 `bb mcp` serves the notebook over stdio to an MCP client, with the tools
 `kajero_search`, `kajero_get`, `kajero_history`, `kajero_labels`,
 `kajero_write`, `kajero_revise`, `kajero_observe`, `kajero_observe_many`, `kajero_retire`,
-`kajero_restore`, `kajero_link`, `kajero_migrate`, `kajero_checkpoint` and
-`kajero_verify_citations`. It reads
+`kajero_restore`, `kajero_link`, `kajero_migrate`, `kajero_checkpoint`,
+`kajero_verify_citations` and `kajero_rechecks`. It reads
 the same environment as the command line; every write names `KAJERO_ACTOR`
 and is signed with `KAJERO_KEY` when it is set.
 
