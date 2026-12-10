@@ -12,6 +12,9 @@
    - serve answers GET / and, over MCP on /mcp, initialize, tools/list,
      kajero_write signed as the MCP actor, kajero_search and kajero_get,
      which marks the written revision verified;
+   - the entry pages render Markdown: a task list as disabled checkboxes, a
+     [[...]] reference to an entry of the notebook as a link to its page and
+     one to no entry of it as unavailable;
    - serve and the stdio MCP server serve the kajero skill through the MCP
      Skills extension, to a client of the initialize handshake and to one of
      revision 2026-07-28: initialize and server/discover declare it and name
@@ -128,6 +131,10 @@
       (fail! "MCP" (:method body) "answered" (:status response) (:body response)))
     {:session (get-in response [:headers "mcp-session-id"])
      :body (json/parse-string (:body response) true)}))
+
+(def ^:private unknown-ref
+  "An entry id no notebook of the run holds, for a reference that renders as unavailable."
+  "00000000-0000-0000-0000-000000000000")
 
 (def ^:private modern-meta
   {"io.modelcontextprotocol/protocolVersion" "2026-07-28"
@@ -562,6 +569,7 @@
                                                                   :params {:protocolVersion "2025-06-18"}}))
                           cid (:entry (tool url ctoken csession 2 "kajero_write"
                                             {:title "Courier entry" :labels {:kind "fact" :system "smoke-courier"}
+                                             :body (str "Builds on [[" id "]], not on [[" unknown-ref "]].")
                                              :evidence ["dev/smoke.clj"]}))
                           cgot (tool url ctoken csession 3 "kajero_get" {:entry cid})
                           refused (http/post url {:throw false
@@ -570,7 +578,13 @@
                                                   :body "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"})]
                       (check! (and (= "verified" (:signature cgot)) (= (:actor courier) (:actor cgot)))
                               "a per-agent token writes as its own actor, verified:" (:actor cgot))
-                      (check! (= 401 (:status refused)) "an unknown per-agent token is refused with 401"))
+                      (check! (= 401 (:status refused)) "an unknown per-agent token is refused with 401")
+                      (let [{:keys [status body]} (http/get (str base "/e/" cid) {:throw false})]
+                        (check! (= 200 status) "the page of an entry citing others renders")
+                        (check! (str/includes? body (str "<a rel=\"nofollow\" href=\"/e/" id "\">[[" id "]]</a>"))
+                                "it links a reference to an entry of the notebook to that entry's page")
+                        (check! (str/includes? body (str "[[" unknown-ref "]] <em>(unavailable)</em>"))
+                                "and marks a reference to no entry of it as unavailable")))
                     (let [{:keys [status body]} (http/get (str base "/e/" id) {:throw false})]
                       (check! (= 200 status) "the entry page renders")
                       (check! (and (str/includes? body "<input type=\"checkbox\" disabled=\"\" checked=\"\"> written")

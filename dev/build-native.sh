@@ -6,12 +6,15 @@
 # Run with the toolchain .breto.edn names: breto run sh dev/build-native.sh
 # (or bb build-native after eval "$(breto env)").
 #
-# The binary links only glibc dynamically, so it runs on any glibc distro
-# without a JVM. The build needs a static zlib (libz.a, in zlib1g-dev on
-# Debian and Ubuntu, zlib-ng-compat-static on Fedora), which GraalVM does
-# not ship. On a host that cannot install it, put a libz.a in a directory
-# and pass NATIVE_IMAGE_OPTS=--native-compiler-options=-L<that directory>;
-# native-image does not hand LIBRARY_PATH on to the linker.
+# On Linux the binary links only glibc dynamically, so it runs on any glibc
+# distro without a JVM. The build needs a static zlib (libz.a, in
+# zlib1g-dev on Debian and Ubuntu, zlib-ng-compat-static on Fedora), which
+# GraalVM does not ship. On a host that cannot install it, put a libz.a in a
+# directory and pass NATIVE_IMAGE_OPTS=--native-compiler-options=-L<that
+# directory>; native-image does not hand LIBRARY_PATH on to the linker.
+# macOS has no static C library, so there the binary links libSystem and
+# the system zlib dynamically, both of which every macOS carries, and the
+# linker gives it the ad-hoc code signature Apple silicon requires.
 # sqlite-jdbc's own native-image feature embeds its SQLite library.
 # commonmark is initialised at build time because kajero.web
 # holds its parser and renderer in vars, which the image heap stores.
@@ -32,15 +35,20 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+case "$(uname -s)" in
+  Linux) linking=--static-nolibc ;;
+  *) linking= ;;
+esac
+
 echo "==> uberjar (tools.build)"
 clojure -T:build uber
 
 echo "==> native-image"
-# shellcheck disable=SC2086 # NATIVE_IMAGE_OPTS is split into options on purpose
+# shellcheck disable=SC2086 # linking and NATIVE_IMAGE_OPTS are split into options on purpose
 native-image \
   -jar target/kajero.jar \
   -o target/kajero \
-  --static-nolibc \
+  $linking \
   --no-fallback \
   --enable-native-access=ALL-UNNAMED \
   -march=compatibility \

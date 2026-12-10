@@ -75,9 +75,9 @@ jobs:
           docker build --tag kajero:release --file Containerfile .
           sh dev/image-smoke.sh kajero:release
       - name: Assemble the release artifacts
-        # The uberjar runs on any OS with a JDK 25; the native binary is
+        # The uberjar runs on any OS with a JDK 25; each native binary is
         # named for the one platform it runs on, since GraalVM cannot
-        # cross-compile.
+        # cross-compile. The aarch64 job builds the arm64 ones.
         run: |
           mkdir -p dist
           cp target/kajero.jar dist/kajero.jar
@@ -86,6 +86,65 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  aarch64:
+    name: Build (${{ matrix.asset }})
+    needs: prepare
+    if: needs.prepare.outputs.needed == 'true'
+    # The native binaries for arm64, Linux with glibc and macOS on Apple
+    # silicon, each built on a runner of its platform because native-image
+    # cannot cross-compile, and smoke-tested there with the uberjar. Like
+    # the build job it holds no token that can write.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04-arm
+            asset: kajero-linux-aarch64-glibc
+          - runner: macos-15
+            asset: kajero-darwin-aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: metio/ci/breto@4ffe6343c7dad75502de503165b853f1959afc8c # 2026.11.21090200
+        with:
+          # The build and the smoke test need only these; the lint and
+          # container tools of .breto.edn run in the native job.
+          packages: "@graalvm @clojure"
+          registries: github:metio/toolchains
+      - uses: metio/ci/clojure-deps@ca68d4ecc3737498d4c1dba01bc18d92ecf5f627 # 2026.12.6061309
+        with:
+          prepare: |
+            clojure -P -T:build
+            clojure -P -M:native
+      - name: Install the static zlib the native binary links
+        if: runner.os == 'Linux'
+        run: sudo apt-get install --yes zlib1g-dev
+      - name: Build the uberjar and the native binary
+        run: sh dev/build-native.sh
+      - name: Check that the binary is an arm64 executable with an ad-hoc code signature
+        if: runner.os == 'macOS'
+        run: sh dev/check-darwin-binary.sh target/kajero
+      - name: Smoke-test the native binary
+        run: bb dev/smoke.clj target/kajero
+      - name: Smoke-test the uberjar
+        run: bb dev/smoke.clj java --enable-native-access=ALL-UNNAMED -jar target/kajero.jar
+      - name: Assemble the binary and its checksum
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: |
+          mkdir -p dist
+          cp target/kajero "dist/${ASSET}"
+          ( cd dist && shasum -a 256 "${ASSET}" > SHA256SUMS )
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist-${{ matrix.asset }}
           path: dist/
           if-no-files-found: error
           retention-days: 1
@@ -136,7 +195,7 @@ jobs:
   publish:
     name: Publish
     # After the image, so a release never names an image that failed to push.
-    needs: [prepare, build, image]
+    needs: [prepare, build, aarch64, image]
     if: needs.prepare.outputs.needed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -152,8 +211,22 @@ jobs:
         with:
           name: dist
           path: dist
-      - name: Check the artifacts against their checksums
-        run: cd dist && sha256sum --check --strict SHA256SUMS
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: dist-kajero-*
+          path: platforms
+      - name: Check the artifacts against their checksums and list them all in one SHA256SUMS
+        # Each build job wrote the checksums of its own files; the signed
+        # SHA256SUMS lists every asset the release carries.
+        run: |
+          set -eu
+          ( cd dist && sha256sum --check --strict SHA256SUMS )
+          for asset in kajero-linux-aarch64-glibc kajero-darwin-aarch64; do
+            ( cd "platforms/dist-${asset}" && sha256sum --check --strict SHA256SUMS )
+            mv "platforms/dist-${asset}/${asset}" dist/
+            cat "platforms/dist-${asset}/SHA256SUMS" >> dist/SHA256SUMS
+          done
+          ( cd dist && sha256sum --check --strict SHA256SUMS )
       - name: Sign the checksums (cosign keyless)
         uses: metio/ci/cosign-sign-blob@4ffe6343c7dad75502de503165b853f1959afc8c # 2026.11.21090200
         with:
@@ -176,5 +249,7 @@ jobs:
             --notes-file "$NOTES" \
             dist/kajero.jar \
             dist/kajero-linux-amd64-glibc \
+            dist/kajero-linux-aarch64-glibc \
+            dist/kajero-darwin-aarch64 \
             dist/SHA256SUMS \
             dist/SHA256SUMS.bundle
