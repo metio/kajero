@@ -931,10 +931,10 @@
           (keep (fn [id]
                   (let [rev (current nb id)]
                     (when (and rev (nil? (:retired rev)) (recheck/named (:labels rev)))
-                      (let [h (derived/hash-of rev)
+                      (let [h (derived/hash-of (:derived nb) rev)
                             observed (->> (observations-of nb id)
                                           (filter #(and (= h (:revision %)) (= actor (:actor %))))
-                                          (filter #(= :verified (:signature (signature nb reg % (record/hash-of %)))))
+                                          (filter #(= :verified (:signature (signature nb reg % (derived/hash-of (:derived nb) %)))))
                                           (keep #(instant-or-nil (:at %)))
                                           (reduce (fn [^Instant a ^Instant b] (if (or (nil? a) (.isAfter b a)) b a)) nil))]
                         {:entry id

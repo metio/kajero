@@ -34,7 +34,12 @@ must pass the parameter's rule. This settles the open item ADR 0001 left
    only as far as its owner: a regular file, no link, owned by the
    server's user, writable by nobody else, in a directory nobody else
    may write; anything else refuses the start. Without the file nothing
-   is re-checked and the scheduler does not start.
+   is re-checked and the scheduler does not start. A server of several
+   notebooks (ADR 0004) reads the file from each notebook's `:rechecks`
+   key and runs one scheduler per notebook, checked against that
+   notebook's actors file, so a check configured for one notebook never
+   signs into another; the process environment may not set
+   `KAJERO_RECHECKS` beside `KAJERO_NOTEBOOKS`.
 
 3. **A check is an argv, never a shell line.** Its first element is a
    fixed absolute path (no `PATH` lookup). A parameter is a whole argv
