@@ -371,7 +371,14 @@
       (with-server [port nb]
         (http-post port "/new" "title=%zz" [["Origin" (str "http://127.0.0.1:" port)]])
         (with-redefs [web/respond (fn [& _] (throw (ex-info "boom" {})))]
-          (http-post port "/new" "title=x" [["Origin" (str "http://127.0.0.1:" port)]]))))
+          (http-post port "/new" "title=x" [["Origin" (str "http://127.0.0.1:" port)]]))
+        ;; The handler writes the access line after it has answered and closed
+        ;; the exchange, so the client can hold the response before the line
+        ;; exists; stopping the server or leaving the redef first would lose it.
+        (let [deadline (+ (System/currentTimeMillis) 10000)]
+          (while (and (< (count (filter #(re-find #"^POST /new \d+ \d+ms$" %) @lines)) 2)
+                      (< (System/currentTimeMillis) deadline))
+            (Thread/sleep 10)))))
     (is (some #(re-find #"^POST /new 400 \d+ms$" %) @lines))
     (is (some #(re-find #"^POST /new 500 \d+ms$" %) @lines))
     (is (some #(and (str/includes? % "internal error on POST /new") (str/includes? % "boom")) @lines)
