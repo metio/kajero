@@ -114,9 +114,9 @@ jobs:
           persist-credentials: false
       - uses: metio/ci/breto@4ffe6343c7dad75502de503165b853f1959afc8c # 2026.11.21090200
         with:
-          # The build and the smoke test need only these; the lint and
-          # container tools of .breto.edn run in the native job.
-          packages: "@graalvm @clojure"
+          # The whole .breto.edn: breto runs a command such as clojure in
+          # the project it was installed for, so a package list of its own
+          # would run clojure outside the checkout.
           registries: github:metio/toolchains
       - uses: metio/ci/clojure-deps@ca68d4ecc3737498d4c1dba01bc18d92ecf5f627 # 2026.12.6061309
         with:
