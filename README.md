@@ -960,6 +960,7 @@ directory or SQLite and sync it to the bucket on a schedule.
 | `KAJERO_S3_SSE` | server-side encryption asked for every upload: `AES256`, `aws:kms` or `aws:kms:dsse` |
 | `KAJERO_S3_SSE_KMS_KEY_ID` | the KMS key of `aws:kms` and `aws:kms:dsse` |
 | `KAJERO_S3_PARALLELISM` | how many objects a listing reads at once, 8 |
+| `KAJERO_S3_UPLOAD_PARALLELISM` | how many records a sync to the bucket uploads at once, 1 to 64, 8 |
 
 Credentials come from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`
 (with `AWS_SESSION_TOKEN`), else from the profile `AWS_PROFILE` (default
@@ -997,7 +998,13 @@ it too. A second sync of an unchanged notebook lists the bucket and
 uploads nothing. Each record is uploaded after its signature and only if
 its key is absent (`If-None-Match: *`, or a HEAD first where the service
 does not implement it), so a sync cut off at any point leaves a bucket
-whose every record is whole and signed. The checkpoint is uploaded after
+whose every record is whole and signed. Records go up in levels: the
+revisions of each depth (`:seq`), shallowest first, then observations, then
+links and pages. The records of one level are uploaded
+`KAJERO_S3_UPLOAD_PARALLELISM` at a time, and a level starts only once the
+previous one is in the bucket, so a revision never arrives before the one
+it builds on. A failed upload stops the sync once the uploads already
+running have ended, and nothing of a later level is started. The checkpoint is uploaded after
 every record, so a bucket holds a checkpoint only once it holds the
 records the checkpoint covers; a cut-off sync leaves the bucket's older
 checkpoint, or none, and running the sync again finishes it.
@@ -1022,12 +1029,32 @@ The restored directory holds every record and signature of the bucket, and
 the bucket's newest checkpoint lands in `~/restore/notes.checkpoints`.
 `store verify` then shows the restored copy's records by kind, signature
 verdicts and forked entries, and how much of it that checkpoint covers:
-`:missing 0` says nothing the checkpoint held was lost, and `:covered`
-below `:records` counts what was written after the checkpoint was signed.
-Compare the counts with `store verify` on the live notebook, or keep the
-report of each backup. A restore cut off midway exits 1 and leaves the
-directory without the checkpoint, so `store verify` shows no coverage;
-running the restore again finishes it.
+`:missing 0` says nothing the checkpoint held was lost, and `:uncovered`
+(`:records` minus `:covered`) counts what was written after the checkpoint
+was signed. Compare the counts with `store verify` on the live notebook, or
+keep the report of each backup.
+
+With `KAJERO_CHECKPOINT_PUBKEY` set, `store verify` exits 1, naming the
+reasons under `:checkpoint :failures`, unless a checkpoint vouches for the
+store:
+
+- the pinned key is usable: an ed25519 key the actors file does not grant;
+- a checkpoint valid under the pinned key exists;
+- no checkpoint newer than that one was ignored because it does not
+  verify under the pinned key;
+- every record the checkpoint holds is still in the store (`:missing 0`,
+  which fails with or without a pinned key);
+- the checkpoint covers at least one record, when the store holds any.
+
+Records written after the checkpoint do not fail it, however many: each is
+checked against its own signature, and a server signs its next checkpoint
+only after some writes or some time, so a healthy notebook is often a few
+records ahead of its latest checkpoint. A backup cut off before its
+checkpoint was uploaded therefore restores to a copy whose `store verify`
+exits 1, with no checkpoint, or with an older one if an earlier backup
+left one; running the backup and the restore again finishes it. Without
+`KAJERO_CHECKPOINT_PUBKEY`, only missing records fail. A restore cut off
+midway exits 1 itself.
 
 ## Signed checkpoints
 
@@ -1476,6 +1503,19 @@ layout 2 can receive `kajero sync` or hold a fork.
 `kajero` with `KAJERO_DIR` or `KAJERO_DB` names the notebook as for any
 other command; `KAJERO_ACTORS` and the checkpoint settings are needed by
 `store verify` only.
+
+`kajero store verify` with `KAJERO_CHECKPOINT_PUBKEY` set exits 1 when no
+checkpoint vouches for the store: none valid under the pinned key, a newer
+one that does not verify, a pinned key that turns checkpoints off, or a
+checkpoint that covers none of the records (see
+[Restoring a backup](#restoring-a-backup)). It used to report `:covered 0`
+and exit 0. A script or timer that runs it on a notebook without
+checkpoints should leave `KAJERO_CHECKPOINT_PUBKEY` unset there. The
+command line pins the checkpoint key from `KAJERO_CHECKPOINT_PUBKEY` only
+and ignores `KAJERO_CHECKPOINT_KEY`, which on its own used to turn its
+checkpoints off with a warning. `kajero sync` to object storage uploads up to 8 records at
+once (`KAJERO_S3_UPLOAD_PARALLELISM`); set it to 1 to upload one at a time
+as before.
 
 `kajero serve` rate limits `/mcp` per actor and the pages as a whole by
 default (see [Rate limits](#rate-limits)). A client over a budget gets 429 or

@@ -26,6 +26,9 @@
      KAJERO_S3_SSE_KMS_KEY_ID
                            the KMS key of aws:kms and aws:kms:dsse
      KAJERO_S3_PARALLELISM how many objects a listing reads at once (8)
+     KAJERO_S3_UPLOAD_PARALLELISM
+                           how many records a sync to the bucket uploads
+                           at once, each with its signature first (8)
 
    Credentials come from the environment or the shared credentials file,
    never from the command line (see kajero.s3.credentials).
@@ -118,6 +121,11 @@
 
 (def ^:private sse-modes #{"AES256" "aws:kms" "aws:kms:dsse"})
 
+(def default-upload-parallelism
+  "How many records a sync to a bucket uploads at once unless
+   KAJERO_S3_UPLOAD_PARALLELISM says otherwise."
+  8)
+
 (defn config
   "The S3 configuration of the environment `getenv` for the location
    `location` - see the namespace doc. Options for tests: :transport (a
@@ -139,7 +147,11 @@
          path-style? (truthy (getenv "KAJERO_S3_PATH_STYLE") (boolean named))
          sse (not-empty (getenv "KAJERO_S3_SSE"))
          kms (not-empty (getenv "KAJERO_S3_SSE_KMS_KEY_ID"))
-         par (some->> (getenv "KAJERO_S3_PARALLELISM") (re-matches #"[1-9][0-9]?") parse-long)]
+         par (some->> (getenv "KAJERO_S3_PARALLELISM") (re-matches #"[1-9][0-9]?") parse-long)
+         uploads (if-let [v (not-empty (getenv "KAJERO_S3_UPLOAD_PARALLELISM"))]
+                   (or (some->> v (re-matches #"[1-9]|[1-5][0-9]|6[0-4]") parse-long)
+                       (refuse! "KAJERO_S3_UPLOAD_PARALLELISM must be a whole number from 1 to 64"))
+                   default-upload-parallelism)]
      (when (and sse (not (sse-modes sse)))
        (refuse! (str "KAJERO_S3_SSE must be one of " (str/join ", " (sort sse-modes)))))
      (when (and kms (not (#{"aws:kms" "aws:kms:dsse"} sse)))
@@ -155,6 +167,7 @@
              sse (assoc "x-amz-server-side-encryption" sse)
              kms (assoc "x-amz-server-side-encryption-aws-kms-key-id" kms))
       :parallelism par
+      :upload-parallelism uploads
       :credentials (creds/resolve-credentials getenv)
       :transport transport
       :now (or now #(Instant/now))

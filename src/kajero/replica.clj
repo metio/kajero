@@ -21,7 +21,9 @@
             [kajero.record :as record]
             [kajero.revisions :as revs]
             [kajero.store :as store]
-            [kajero.verify :as verify]))
+            [kajero.verify :as verify])
+  (:import (java.util.concurrent Callable ExecutionException ExecutorService Executors Future TimeUnit)
+           (java.util.concurrent.atomic AtomicBoolean)))
 
 (def kinds
   "The kinds of records in the order a sync writes them: a revision before
@@ -124,6 +126,55 @@
           :when (or (not (contains? held hash)) (and (:sig record) (not (held hash))))]
       i)))
 
+(defn levels
+  "The records `todo`, in the order of `wanted`, cut into runs of one kind
+   and, for revisions, one :seq: the records of a run need none of each
+   other, and each one may need any record of an earlier run (a revision
+   its base, an observation its revision)."
+  [todo]
+  (partition-by (fn [{:keys [kind record]}] [kind (when (= :revision kind) (or (:seq record) 0))]) todo))
+
+(defn put-levels
+  "(put x) of every record of `todo`, level by level (see levels), at
+   most `n` at a time within a level and every put of a level returned
+   before the next level starts. A put that throws stops the sync: no put
+   starts after it, the puts already running are waited for, and the
+   exception of the first failed put in the order of `todo` is thrown
+   once none runs. So an interrupted sync
+   leaves every level before the failing one whole and nothing of the
+   levels after it, and each record whole with its signature, since
+   store/put! writes the signature before the record. Returns the results
+   in the order of `todo`."
+  [n put todo]
+  (let [n (long (or n 1))]
+    (if (<= n 1)
+      (mapv put todo)
+      (let [^ExecutorService pool (Executors/newFixedThreadPool (int n))
+            failed (AtomicBoolean. false)]
+        (try
+          (into []
+                (mapcat
+                 (fn [level]
+                   (let [futures (mapv (fn [x]
+                                         (.submit pool ^Callable
+                                                  (fn []
+                                                    (if (.get failed)
+                                                      ::skipped
+                                                      (let [done (volatile! false)]
+                                                        (try (let [r (put x)] (vreset! done true) r)
+                                                             (finally (when-not @done (.set failed true)))))))))
+                                       level)
+                         outcomes (mapv (fn [^Future f]
+                                          (try {:value (.get f)}
+                                               (catch ExecutionException e {:error (or (.getCause e) e)})))
+                                        futures)]
+                     (when-let [e (some :error outcomes)] (throw e))
+                     (map :value outcomes))))
+                (levels todo))
+          (finally
+            (.shutdownNow pool)
+            (.awaitTermination pool 60 TimeUnit/SECONDS)))))))
+
 (defn sync!
   "Copies every record and signature `from` holds that `to` lacks - see
    the namespace doc - and reports what it did: how many records of each
@@ -133,8 +184,11 @@
    record of `from` fails its checks, nothing is written and the report
    lists the problems under :refused with :kajero/exit 1 in its metadata.
    `to` must be of layout 2; a store of layout 1 can not hold a fork and is
-   refused with :kajero/layout-1."
-  [from to verifier {:keys [dry-run?] :as opts}]
+   refused with :kajero/layout-1. With :parallelism n above 1, the records
+   of one level - see levels - are put n at a time, which only a `to`
+   whose put! is safe to call from several threads may be given (see
+   put-levels)."
+  [from to verifier {:keys [dry-run? parallelism] :as opts}]
   (when (= 1 (store/layout to))
     (throw (ex-info "the receiving notebook names revisions by :seq; run kajero store migrate on it first"
                     {:reason :kajero/layout-1})))
@@ -146,12 +200,12 @@
         {:kajero/exit 1})
       (let [held (store/inventory to)
             todo (wanted examined held)
-            results (mapv (fn [{:keys [kind hash record]}]
-                            [kind (if dry-run?
-                                    (if (contains? held hash) :signed :added)
-                                    (store/put! to kind (dissoc record :sig) (:sig record)))
-                             record])
-                          todo)
+            put (fn [{:keys [kind hash record]}]
+                  [kind (if dry-run?
+                          (if (contains? held hash) :signed :added)
+                          (store/put! to kind (dissoc record :sig) (:sig record)))
+                   record])
+            results (if dry-run? (mapv put todo) (put-levels parallelism put todo))
             added (frequencies (keep (fn [[kind r]] (when (= :added r) kind)) results))
             touched (into (sorted-set) (keep (fn [[kind _ rec]] (when (= :revision kind) (:entry rec)))) results)]
         {:examined (count examined)
