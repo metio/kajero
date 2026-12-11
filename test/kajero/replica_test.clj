@@ -126,6 +126,8 @@
   (when-let [{:keys [a b actors only-a]} (diverged :files :files)]
     (let [d (io/file (:dir a) "entries" only-a "revisions")]
       (doseq [^java.io.File s (.listFiles d) :when (str/ends-with? (.getName s) ".sig")] (.delete s))
+      ;; older than any writer still about to write the signature
+      (doseq [^java.io.File r (.listFiles d)] (.setLastModified r (- (System/currentTimeMillis) 3600000)))
       (is (= ["the record carries no signature"] (refused (sync! a b actors))))
       (is (= {:revision 2} (:added (sync! a b actors {:allow-unsigned? true})))))))
 
@@ -221,6 +223,8 @@
   (when-let [{:keys [from actors b1]} (organisations :files)]
     (let [d (io/file (:dir from) "entries" b1 "revisions")]
       (doseq [^java.io.File s (.listFiles d) :when (str/ends-with? (.getName s) ".sig")] (.delete s))
+      ;; older than any writer still about to write the signature
+      (doseq [^java.io.File r (.listFiles d)] (.setLastModified r (- (System/currentTimeMillis) 3600000)))
       (is (= ["the record carries no signature"]
              (refused (sync! from (place :files "whole") actors))))
       (is (= {:link 1 :observation 1 :revision 3}
@@ -259,3 +263,20 @@
         (is (= :select/bad-term
                (:reason (ex-data (try (run [(:dir from) (:dir to) "--selector" "label:"]) nil
                                       (catch clojure.lang.ExceptionInfo e e))))))))))
+
+(deftest a-record-caught-before-its-signature-is-left-for-the-next-sync
+  (when-let [{:keys [a b actors only-a]} (diverged :files :files)]
+    ;; a writer creates the record file and only then its .sig: a sync
+    ;; listing the notebook in between finds the record without one
+    (let [d (io/file (:dir a) "entries" only-a "revisions")
+          sigs (filterv #(str/ends-with? (.getName ^java.io.File %) ".sig") (.listFiles d))
+          held (mapv #(java.nio.file.Files/readAllBytes (.toPath ^java.io.File %)) sigs)]
+      (run! #(.delete ^java.io.File %) sigs)
+      (doseq [^java.io.File r (.listFiles d)] (.setLastModified r (System/currentTimeMillis)))
+      (let [r (sync! a b actors)]
+        (is (not (:refused r)) (pr-str (:problem-records r)))
+        (is (= {:revision 1} (:added r)) "the shared revision lands, the one awaiting its signature does not"))
+      (doseq [[^java.io.File s bs] (map vector sigs held)] (io/copy bs s))
+      (let [r (sync! a b actors)]
+        (is (= {:revision 1} (:added r)) "the next sync copies it with its signature")
+        (is (zero? (:signed r)))))))

@@ -19,6 +19,7 @@
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
+            [kajero.log :as log]
             [kajero.print :as kp]
             [kajero.record :as record]
             [kajero.revisions :as revs])
@@ -53,7 +54,10 @@
      with its signature as :sig, and :key the name the store keeps it
      under - its path below a flat-file notebook, the hash column of a
      SQLite row - so a reader can check that the name fits the content. A
-     record that can not be read is {:kind :key :error message}.")
+     record that can not be read is {:kind :key :error message}. A store
+     that writes a record before its signature marks a record it read
+     without one :sig-pending? while its writer may still be about to
+     write the signature.")
   (put! [store kind rec sig]
     "Adds a record exactly as it is, whatever the entry's heads, unless
      the store holds its hash already, and adds the signature `sig` to a
@@ -214,8 +218,10 @@
           rows)))))
 
 (defn- query-since
-  "Rows of `table` whose rowid is above `after`, as [rowid record sig]. Rows
-   are only ever inserted, so the rowid grows with every append."
+  "Rows of `table` whose rowid is above `after`, as [rowid record sig]. A
+   row takes a rowid above every other of its table when it is inserted
+   and again when put! adds its signature, so a row changed since `after`
+   is among them."
   [^Connection conn table after]
   (locking conn
     (with-open [ps (bind! (.prepareStatement conn (str "SELECT rowid, record, sig FROM " table
@@ -229,6 +235,18 @@
 
 (def ^:private tables
   {:revision "revisions" :observation "observations" :link "links" :page "pages"})
+
+(defn- readable
+  "What (parse) returns, or nil with a warning naming the record of `kind`
+   at `where` when it throws. A Feed leaves out a record it can not read,
+   as a listing reports it apart, so one broken record never stops a
+   reader from taking in all the others."
+  [kind where parse]
+  (try (parse)
+       (catch Exception e
+         (log/message! "warning" "the" (name kind) "record at" where "can not be read and is left out -"
+                       (or (ex-message e) (.getName (class e))))
+         nil)))
 
 (defn- read-rows
   "The records of `rows` from `query`, each read from its EDN text with
@@ -341,7 +359,11 @@
                                   hash (:name rec) text sig))]
       (cond
         (pos? (long added)) :added
-        (and sig (pos? (long (execute! conn (str "UPDATE " table " SET sig = ? WHERE hash = ? AND sig IS NULL") sig hash))))
+        ;; the row moves above every other, so the Feed of a process that
+        ;; read it unsigned reads it again with its signature
+        (and sig (pos? (long (execute! conn (str "UPDATE " table " SET sig = ?, rowid = (SELECT max(rowid) + 1 FROM " table ")"
+                                                 " WHERE hash = ? AND sig IS NULL")
+                                       sig hash))))
         :signed
         :else :present)))
   Feed
@@ -349,7 +371,11 @@
     (reduce (fn [acc [kind table]]
               (let [rows (query-since conn table (get cursor kind 0))]
                 (-> acc
-                    (update :records into (map (fn [[_ record sig]] [kind (assoc (edn/read-string record) :sig sig)])) rows)
+                    (update :records into
+                            (keep (fn [[rowid record sig]]
+                                    (when-let [rec (readable kind (str table " row " rowid) #(edn/read-string record))]
+                                      [kind (assoc rec :sig sig)])))
+                            rows)
                     (assoc-in [:cursor kind] (if (seq rows) (first (peek rows)) (get cursor kind 0))))))
             {:cursor {} :records []}
             tables)))
@@ -548,6 +574,12 @@
    may write them in either order, so a reader can find the record first."
   60000)
 
+(defn- sig-pending?
+  "Whether the record file `f`, read without a signature, is young enough
+   at `now-ms` that its writer may still be about to write the .sig."
+  [^File f now-ms]
+  (< (- (long now-ms) (.lastModified f)) (long sig-grace-ms)))
+
 (defn- names
   "The names of the .edn files in `dir`, sorted."
   [^File dir]
@@ -571,33 +603,40 @@
 (defn- file-changes
   "The records below `dir` that `cursor` does not hold yet, and the cursor
    holding them. The cursor is {:known #{path} :unsigned {path [kind
-   first-seen-ms]}}. A record read without its signature is read again once
-   the signature appears, for sig-grace-ms after it was first seen; a reader
-   keeps the copy with the signature."
+   first-seen-ms]} :unreadable #{path}}. A record read without its
+   signature is read again once the signature appears, for sig-grace-ms
+   after it was first seen; a reader keeps the copy with the signature. A
+   record file that can not be read is left out with one warning and
+   tried again at every call, so a file a checkout wrote in place is read
+   once it is whole."
   [^File dir cursor now-ms]
-  (let [{:keys [known unsigned] :or {known #{} unsigned {}}} cursor
+  (let [{:keys [known unsigned unreadable] :or {known #{} unsigned {} unreadable #{}}} cursor
         read-new (fn [acc [kind rel]]
                    (let [f (io/file dir rel)]
                      (if (or (contains? known rel) (not (.isFile f)))
                        acc
-                       (let [rec (read-file f)]
+                       (if-let [rec (if (contains? unreadable rel)
+                                      (try (read-file f) (catch Exception _ nil))
+                                      (readable kind rel #(read-file f)))]
                          (cond-> (-> acc
                                      (update :records conj [kind rec])
-                                     (update-in [:cursor :known] conj rel))
-                           (nil? (:sig rec)) (assoc-in [:cursor :unsigned rel] [kind now-ms]))))))
+                                     (update-in [:cursor :known] conj rel)
+                                     (update-in [:cursor :unreadable] disj rel))
+                           (nil? (:sig rec)) (assoc-in [:cursor :unsigned rel] [kind now-ms]))
+                         (update-in acc [:cursor :unreadable] conj rel)))))
         recheck (fn [acc [rel [kind seen]]]
                   (let [f (io/file dir rel)]
                     (cond
                       (.isFile (io/file (str f ".sig")))
-                      (-> acc
-                          (update :records conj [kind (read-file f)])
-                          (update-in [:cursor :unsigned] dissoc rel))
+                      (let [rec (when (.isFile f) (readable kind rel #(read-file f)))]
+                        (cond-> (update-in acc [:cursor :unsigned] dissoc rel)
+                          rec (update :records conj [kind rec])))
 
                       (< (long sig-grace-ms) (- (long now-ms) (long seen)))
                       (update-in acc [:cursor :unsigned] dissoc rel)
 
                       :else acc)))
-        start {:records [] :cursor {:known known :unsigned unsigned}}]
+        start {:records [] :cursor {:known known :unsigned unsigned :unreadable unreadable}}]
     (reduce read-new (reduce recheck start unsigned) (record-files dir))))
 
 (defn- entry-dir
@@ -618,9 +657,16 @@
     :link (io/file dir "links")
     :page (io/file dir "pages")))
 
+(defn- read-files
+  "The records of kind `kind` in the files `fs`, each read with its
+   signature; a file that can not be read is left out with a warning, as
+   the Feed leaves it out."
+  [kind fs]
+  (into [] (keep (fn [^File f] (readable kind (str f) #(read-file f)))) fs))
+
 (defn- file-revisions
   [^File dir entry]
-  (revs/ordered record/hash-of (mapv read-file (edn-files (entry-dir dir entry "revisions")))))
+  (revs/ordered record/hash-of (read-files :revision (edn-files (entry-dir dir entry "revisions")))))
 
 (defn- refuse-read-only!
   [read-only?]
@@ -649,17 +695,16 @@
   Store
   (revisions [_ entry] (file-revisions dir entry))
   (observations [_ entry]
-    (mapv read-file (edn-files (entry-dir dir entry "observations"))))
+    (read-files :observation (edn-files (entry-dir dir entry "observations"))))
   (links [_ entry]
-    (->> (edn-files (io/file dir "links"))
-         (map read-file)
+    (->> (read-files :link (edn-files (io/file dir "links")))
          (filterv #(or (= entry (:source %)) (= entry (:target %))))))
   (entries [_]
     (->> (.listFiles (io/file dir "entries"))
          (filter #(.isDirectory ^File %))
          (map #(.getName ^File %))))
   (page-versions [_]
-    (mapv read-file (edn-files (io/file dir "pages"))))
+    (read-files :page (edn-files (io/file dir "pages"))))
   (append! [_ kind rec sig]
     (refuse-read-only! read-only?)
     (let [hash (record/hash-of rec)
@@ -677,7 +722,9 @@
     (for [[kind rel] (record-files dir)
           :let [f (io/file dir rel)]
           :when (.isFile f)]
-      (try {:kind kind :key rel :record (read-file f)}
+      (try (let [rec (read-file f)]
+             (cond-> {:kind kind :key rel :record rec}
+               (and (nil? (:sig rec)) (sig-pending? f (System/currentTimeMillis))) (assoc :sig-pending? true)))
            (catch Exception e {:kind kind :key rel :error (or (ex-message e) (.getName (class e)))}))))
   (put! [_ kind rec sig]
     (refuse-read-only! read-only?)

@@ -468,13 +468,16 @@
         src (open-side getenv from {:read-only? true :must-exist? true})
         dst (open-side getenv to {:read-only? dry-run? :must-exist? false})]
     (try
-      (let [result (replica/sync! (:store src) (:store dst) (verify/verifier actors)
+      (let [bucket? (and (nil? selector) (some s3/location? [from to]))
+            ;; chosen before sync! lists the records, see sync-checkpoint!
+            newest (when bucket? (replica/newest-checkpoint (:checkpoints src)))
+            result (replica/sync! (:store src) (:store dst) (verify/verifier actors)
                                   (cond-> {:dry-run? dry-run? :allow-unsigned? (boolean (:allow-unsigned flags))
                                            ;; only a bucket is written to from several threads
                                            :parallelism (:uploads dst)}
                                     selector (assoc :select #(k/selected-entries % actors selector))))]
-        (if (and (not (:refused result)) (nil? selector) (some s3/location? [from to]))
-          (assoc result :checkpoint (replica/sync-checkpoint! (:checkpoints src) (:checkpoints dst) {:dry-run? dry-run?}))
+        (if (and (not (:refused result)) bucket?)
+          (assoc result :checkpoint (replica/sync-checkpoint! (:checkpoints src) (:checkpoints dst) newest {:dry-run? dry-run?}))
           result))
       (finally
         (doseq [s [(:store src) (:store dst)]] (when-let [c (:conn s)] (.close ^java.sql.Connection c)))))))
