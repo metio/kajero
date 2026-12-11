@@ -62,10 +62,11 @@ RULES: tuple[tuple[str, frozenset[str]], ...] = (
     (".clj-kondo/*", frozenset({"clojure"})),
     (".cljfmt.edn", frozenset({"clojure"})),
     (".splint.edn", frozenset({"clojure"})),
-    # The native build, on amd64 Linux and on arm64 Linux and macOS. The smoke test and the tik
-    # stores it reads belong to every job, since smoke_test runs
-    # dev/smoke.clj against a stub.
-    ("dev/build-native.sh", frozenset({"native", "aarch64"})),
+    # The native build, on amd64 Linux and on arm64 Linux and macOS, and
+    # native_build_test, which reads the options it hands native-image. The
+    # smoke test and the tik stores it reads belong to every job, since
+    # smoke_test runs dev/smoke.clj against a stub.
+    ("dev/build-native.sh", EVERY_JOB),
     ("dev/check-darwin-binary.sh", frozenset({"aarch64"})),
     # The container image around the native binary, built and smoke-tested
     # by the native job.

@@ -39,8 +39,8 @@ class Rules(unittest.TestCase):
     def test_tests_run_clojure_alone(self):
         self.assertEqual(running(["test/kajero/core_test.clj", "tests.edn"]), {"clojure"})
 
-    def test_native_build_runs_both_native_jobs(self):
-        self.assertEqual(running(["dev/build-native.sh"]), {"native", "aarch64"})
+    def test_native_build_runs_every_job(self):
+        self.assertEqual(running(["dev/build-native.sh"]), set(ci_changes.JOBS))
 
     def test_darwin_binary_check_runs_aarch64_alone(self):
         self.assertEqual(running(["dev/check-darwin-binary.sh"]), {"aarch64"})
