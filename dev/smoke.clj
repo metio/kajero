@@ -773,8 +773,14 @@
             (let [{:keys [out err]} @(run {:env sqlite :out :string :err :string} "get" id)
                   got (edn/read-string out)]
               (check! (= :verified (keyword (name (:signature got)))) "it reads from SQLite as verified" what err)
-              (check! (= [{:ticket known :title "Smoke ticket" :process "citation" :verification :pending}] (:tickets got))
-                      "a plain get shows the ticket's title at once, pending, with no stage" what (pr-str (:tickets got))))
+              ;; A plain get never waits for tik, but the background worker
+              ;; starts before the ticket is derived and may finish first on
+              ;; a fast machine, so either answer keeps the contract: pending
+              ;; with no stage, or verified with the stage tik derives.
+              (check! (contains? #{[{:ticket known :title "Smoke ticket" :process "citation" :verification :pending}]
+                                   [{:ticket known :title "Smoke ticket" :process "citation" :verification :verified :current ["done"]}]}
+                                 (:tickets got))
+                      "a plain get shows the ticket's title at once, with a stage only once verified" what (pr-str (:tickets got))))
             (let [{:keys [out err]} @(run {:env sqlite :out :string :err :string} "get" id "--verify")
                   got (edn/read-string out)]
               (check! (= [{:ticket known :title "Smoke ticket" :current ["done"] :process "citation" :verification :verified}]
