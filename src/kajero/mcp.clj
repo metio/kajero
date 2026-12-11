@@ -28,7 +28,8 @@
    of RFC 8259 in valid UTF-8 within max-message-bytes, text it refuses
    answers -32700 naming the rule in data.rule, and every hidden code point
    in an answer is written as \\uXXXX."
-  (:require [briko.json :as bj]
+  (:require [briko.digest :as digest]
+            [briko.json :as bj]
             [briko.mcp :as rpc]
             [briko.loopback :as loopback]
             [briko.mcp.http :as http]
@@ -52,7 +53,9 @@
             [kajero.recheck :as recheck]
             [kajero.recheck.config :as recheck-config]
             [kajero.skills :as skills]
-            [kajero.tokens :as tokens]))
+            [kajero.tokens :as tokens])
+  (:import (java.nio.charset StandardCharsets)
+           (java.util Base64)))
 
 (def ^:private entry-arg {:entry {:type "string" :description "The entry id"}})
 
@@ -68,10 +71,25 @@
   {:data_edn {:type "string"
               :description "Structured data as EDN, for example [{:host \"w-1\" :cpus 8}]. A list of maps shows as a table on the pages. An entry labelled kind=schema holds a malli schema here, such as [:vector [:map [:host :string] [:cpus :int]]]; label an entry schema=<that entry> to have its data checked against it."}})
 
+(def search-limits
+  "How many summaries one answer of kajero_search holds: :default when
+   the call names no limit, and never more than :max. The bound keeps one
+   answer of a broad selector within the server's heap; a reader of more
+   results pages with the cursor."
+  {:default 100 :max 500})
+
 (def tools
   [{:name "kajero_search"
-    :description "Entries a selector picks, as summaries. With text terms the best match comes first: a match in the title counts most, then labels, body and data, and each summary carries its score and, per term, the field it matched in with the text around it, so you can judge a hit without reading the entry. Results are ordered by rank = score + min(citations, 3), where citations counts the entries whose current revision names the result as [[<id>]] in its body or links to it by see-also (supersedes and contradicts links, self-references and retired or superseded citers do not count); cite the entries your write built on as [[<id>]]. Without text terms, most recently changed first. Selector terms, all of which must hold, each optionally prefixed `not`: label:key, label:key=value, data:field, data:field=value (a dotted field walks the entry's data through maps and into every map of a list, as in data:hosts.domain=x; terms about one list must hold in the same element, and each result carries the deepest matching elements as rows), actor=name, ticket=<tik ticket id>, path=<repository path> (the title, body or evidence names that file; one path ending with the other at a segment boundary counts, so path=helm-charts/x/templates/a.tpl finds an entry citing templates/a.tpl), link=<entry id> (linked to that entry in either direction), link:<type>=<entry id> (linked by supersedes, contradicts or see-also), schema-revision=<hash>, outdated-schema, disputed, stale, unsigned (the current revision carries no signature), bad-signature (it carries one that does not verify against the actors file), unverified (either), superseded, forked (several heads: revisions written on the same base by copies that were apart; a revision naming every head as bases resolves it), retired, missed (entries whose current revision a search missed: they need better titles or labels), missing-records (a record of the entry that the latest signed checkpoint held is gone from the store; see kajero_checkpoint), coverage (kind=coverage entries: which questions were asked, over what population, how and when - search coverage with the subject's labels before concluding from an empty result that nothing is known), never-returned (no search has returned the entry since the counting began; never-returned=YYYY-MM-DD since that day: its title or labels do not match how it is searched for), returned-unopened (searches returned it at least 3 times and no session opened it with kajero_get after any of them; returned-unopened=N for at least N: its title or summary does not match what it holds), ~text. Join terms with | to accept any of them, as in calico|coredns or label:kind=gotcha|label:kind=fact: use it when the wording is a guess, because two separate words must both match; the entries holding more of the alternatives rank first, and a data: term cannot be an alternative. Retired entries are left out unless the selector names retired. An empty selector picks every entry that is not retired. The server counts, per entry and day, how often a search returned it; it keeps no selector or query text, and a search with an empty selector or a usage term counts nothing. The counts never change the rank."
-    :inputSchema {:type "object" :properties {:selector {:type "string"}}}}
+    :description (str "Entries a selector picks, as summaries. With text terms the best match comes first: a match in the title counts most, then labels, body and data, and each summary carries its score and, per term, the field it matched in with the text around it, so you can judge a hit without reading the entry. Results are ordered by rank = score + min(citations, 3), where citations counts the entries whose current revision names the result as [[<id>]] in its body or links to it by see-also (supersedes and contradicts links, self-references and retired or superseded citers do not count); cite the entries your write built on as [[<id>]]. Without text terms, most recently changed first. Selector terms, all of which must hold, each optionally prefixed `not`: label:key, label:key=value, data:field, data:field=value (a dotted field walks the entry's data through maps and into every map of a list, as in data:hosts.domain=x; terms about one list must hold in the same element, and each result carries the deepest matching elements as rows), actor=name, ticket=<tik ticket id>, path=<repository path> (the title, body or evidence names that file; one path ending with the other at a segment boundary counts, so path=helm-charts/x/templates/a.tpl finds an entry citing templates/a.tpl), link=<entry id> (linked to that entry in either direction), link:<type>=<entry id> (linked by supersedes, contradicts or see-also), schema-revision=<hash>, outdated-schema, disputed, stale, unsigned (the current revision carries no signature), bad-signature (it carries one that does not verify against the actors file), unverified (either), superseded, forked (several heads: revisions written on the same base by copies that were apart; a revision naming every head as bases resolves it), retired, missed (entries whose current revision a search missed: they need better titles or labels), missing-records (a record of the entry that the latest signed checkpoint held is gone from the store; see kajero_checkpoint), coverage (kind=coverage entries: which questions were asked, over what population, how and when - search coverage with the subject's labels before concluding from an empty result that nothing is known), never-returned (no search has returned the entry since the counting began; never-returned=YYYY-MM-DD since that day: its title or labels do not match how it is searched for), returned-unopened (searches returned it at least 3 times and no session opened it with kajero_get after any of them; returned-unopened=N for at least N: its title or summary does not match what it holds), ~text. Join terms with | to accept any of them, as in calico|coredns or label:kind=gotcha|label:kind=fact: use it when the wording is a guess, because two separate words must both match; the entries holding more of the alternatives rank first, and a data: term cannot be an alternative. Retired entries are left out unless the selector names retired. An empty selector picks every entry that is not retired. The server counts, per entry and day, how often a search returned it; it keeps no selector or query text, and a search with an empty selector or a usage term counts nothing. The counts never change the rank. "
+                      "An answer is {entries, next_cursor}: entries holds at most limit summaries (default "
+                      (:default search-limits) ", at most " (:max search-limits) "), and next_cursor, present only when more results follow, is the cursor that asks for the next page of the same selector; send it back unchanged with that selector. Only the entries of a page count as returned.")
+    :inputSchema {:type "object"
+                  :properties {:selector {:type "string"}
+                               :limit {:type "integer"
+                                       :description (str "How many summaries a page holds at most: 1 to " (:max search-limits)
+                                                         ", " (:default search-limits) " if left out")}
+                               :cursor {:type "string"
+                                        :description "The next_cursor of the previous page of this selector, to read the page after it"}}}}
    {:name "kajero_get"
     :description "One entry: its current revision, body, labels, data (also as data_edn), evidence, standing, links, the observations a later one corrected (corrections), the tik tickets its records cite with their current stages, and, where the server checks them, what it found about cited Git commits, digest-pinned URLs and GitHub pull requests and issues (evidence-checks: verified, failed, unverifiable or pending, with a reason). A schema entry also lists the entries using it (used_by). The server counts the read, and whether a search of this session returned the entry before it."
     :inputSchema {:type "object" :properties entry-arg :required ["entry"]}}
@@ -165,6 +183,57 @@
   [reason message data]
   (throw (ex-info message (assoc data :reason reason))))
 
+(defn- selector-tag
+  "A short digest of `selector` that a cursor carries, so a cursor is only
+   taken back with the selector that made it."
+  [selector]
+  (subs (digest/sha256-hex (str selector)) 0 16))
+
+(defn- cursor-of
+  "The opaque cursor of the page that starts after the page-key `after` of
+   kajero.core/search-page for `selector`: unpadded base64url of its
+   fields joined by |. The time of a key holds no |, and the entry
+   id comes last, so that splitting at the first four | reads it back."
+  [selector {:keys [rank at entry]}]
+  (.encodeToString (.withoutPadding (Base64/getUrlEncoder))
+                   (.getBytes (str/join "|" ["1" (selector-tag selector) rank at entry])
+                              StandardCharsets/UTF_8)))
+
+(defn- read-cursor
+  "The page-key `text` names, refusing a cursor it did not make, or one
+   made for another selector than `selector`."
+  [selector ^String text]
+  (let [bad #(refuse! :kajero/bad-cursor % {})
+        decoded (try (String. (.decode (Base64/getUrlDecoder) text) StandardCharsets/UTF_8)
+                     (catch IllegalArgumentException _ (bad "the cursor is not one kajero_search answered")))
+        [version tag rank at entry] (str/split decoded #"\|" 5)
+        rank (some-> rank parse-long)]
+    (when-not (and (= "1" version) rank (seq at) (seq entry))
+      (bad "the cursor is not one kajero_search answered"))
+    (when-not (= tag (selector-tag selector))
+      (bad "the cursor belongs to another selector; send it with the selector of the page that answered it"))
+    {:rank rank :at at :entry entry}))
+
+(defn- search-limit
+  "The limit of a kajero_search call, refusing one outside 1 to :max of
+   search-limits."
+  [limit]
+  (let [{:keys [default] most :max} search-limits]
+    (cond
+      (nil? limit) default
+      (and (integer? limit) (<= 1 limit most)) (long limit)
+      :else (refuse! :kajero/bad-limit (str "limit is a whole number from 1 to " most) {}))))
+
+(defn- search-page
+  "The answer of kajero_search: a page of summaries, and the cursor of the
+   next page when more results follow."
+  [nb session selector limit text]
+  (let [selector (or selector "")
+        after (when (some? text) (read-cursor selector text))
+        {entries :entries following :next} (k/search-page! nb session selector {:limit (search-limit limit) :after after})]
+    (cond-> {:entries entries}
+      following (assoc :next_cursor (cursor-of selector following)))))
+
 (defn- resolve-ids
   "The arguments with every entry id resolved, so the eight-character form
    prose quotes names its entry - see kajero.core/resolve-id."
@@ -199,9 +268,9 @@
 
 (defn- call-checked
   "The result of `tool` on the notebook, its ids resolved."
-  [nb writer session tool {:strs [selector entry title body labels evidence base bases outcome revision corrects source type target data_edn migration dry_run reason observations citations]}]
+  [nb writer session tool {:strs [selector entry title body labels evidence base bases outcome revision corrects source type target data_edn migration dry_run reason observations citations limit cursor]}]
   (case tool
-    "kajero_search" (k/search! nb session selector)
+    "kajero_search" (search-page nb session selector limit cursor)
     "kajero_get" (let [e (or (k/open! nb session entry) (throw (ex-info (str "no entry " entry) {:reason :kajero/no-entry})))]
                    (cond-> e
                      (contains? e :data) (assoc :data_edn (kp/edn-str (:data e)))

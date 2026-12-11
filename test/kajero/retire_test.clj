@@ -127,9 +127,9 @@
         {p :entry rev :revision} (k/write! nb probe)
         writer {:actor "claude"}
         {rev2 :revision} (mcp/call-tool nb writer "kajero_retire" {"entry" p "base" rev "reason" "a probe"})]
-    (is (empty? (mcp/call-tool nb writer "kajero_search" {"selector" ""})))
-    (is (= 1 (count (mcp/call-tool nb writer "kajero_search" {"selector" "retired"}))))
+    (is (empty? (:entries (mcp/call-tool nb writer "kajero_search" {"selector" ""}))))
+    (is (= 1 (count (:entries (mcp/call-tool nb writer "kajero_search" {"selector" "retired"})))))
     (mcp/call-tool nb writer "kajero_restore" {"entry" p "base" rev2})
-    (is (= #{p} (ids (mcp/call-tool nb writer "kajero_search" {"selector" ""}))))
+    (is (= #{p} (ids (:entries (mcp/call-tool nb writer "kajero_search" {"selector" ""})))))
     (is (some #{"kajero_retire"} (map :name mcp/tools)))
     (is (some #{"kajero_restore"} (map :name mcp/tools)))))

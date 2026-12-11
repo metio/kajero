@@ -50,7 +50,7 @@
                                                                    :evidence ["kubectl get cm coredns"]})]
     (is (string? entry))
     (is (false? (:error? (call nb "kajero_observe" {:entry entry :outcome "held" :evidence ["dig twice"]}))))
-    (is (= [entry] (map #(get % "entry") (:value (call nb "kajero_search" {:selector "label:system=dns"})))))
+    (is (= [entry] (map #(get % "entry") (get (:value (call nb "kajero_search" {:selector "label:system=dns"})) "entries"))))
     (is (= "claude" (get (:value (call nb "kajero_get" {:entry entry})) "actor")))
     (testing "a stale base is refused with the current revision"
       (call nb "kajero_revise" {:entry entry :base revision :body "60s since the upgrade"})
@@ -169,7 +169,82 @@
       (is (zero? (get-in got ["standing" "held"])))
       (is (false? (get-in got ["standing" "disputed?"])))
       (is (= ["etherpad lernraum"] (map #(get % "selector") (get got "missed")))))
-    (is (= #{entry other} (set (map #(get % "entry") (:value (call nb "kajero_search" {:selector "missed"}))))))))
+    (is (= #{entry other} (set (map #(get % "entry") (get (:value (call nb "kajero_search" {:selector "missed"})) "entries")))))))
+
+;; ------------------------------------------------------------ paging
+
+(defn- pages
+  "Every page of kajero_search for selector at limit, following each
+   next_cursor: the entry ids of each page, in order."
+  [nb selector limit]
+  (loop [args {:selector selector :limit limit} acc []]
+    (let [{:keys [error? value]} (call nb "kajero_search" args)
+          _ (is (false? error?) (pr-str value))
+          acc (conj acc (mapv #(get % "entry") (get value "entries")))]
+      (if-let [c (get value "next_cursor")]
+        (recur (assoc args :cursor c) acc)
+        acc))))
+
+(deftest a-search-pages-its-results-in-the-order-of-one-answer
+  (let [nb (notebook)
+        ;; one instant for every write, so that the order of equal ranks
+        ;; rests on the entry id alone
+        ids (binding [k/*now* (java.time.Instant/parse "2026-12-11T10:00:00Z")]
+              (mapv #(get-in (call nb "kajero_write" {:title (str "Paging fact " %) :labels {"kind" "fact"}
+                                                      :body (if (even? %) "zebra zebra" "zebra")})
+                             [:value "entry"])
+                    (range 7)))]
+    (doseq [selector ["label:kind=fact" "zebra" "zebra|paging"]]
+      (testing selector
+        (let [whole (mapv :entry (k/search nb selector))
+              paged (pages nb selector 3)]
+          (is (= (set ids) (set whole)))
+          (is (= [3 3 1] (map count paged)))
+          (is (= whole (vec (apply concat paged))) "the pages in turn are the one answer"))))
+    (testing "a page that ends with the last result names no cursor"
+      (is (= [7] (map count (pages nb "label:kind=fact" 7)))))
+    (testing "an entry written between two pages neither repeats nor pushes out a result"
+      (let [first-page (call nb "kajero_search" {:selector "label:kind=fact" :limit 3})
+            seen (map #(get % "entry") (get-in first-page [:value "entries"]))
+            _ (binding [k/*now* (java.time.Instant/parse "2026-12-11T11:00:00Z")]
+                (call nb "kajero_write" {:title "Paging fact late" :labels {"kind" "fact"}}))
+            rest-pages (loop [c (get-in first-page [:value "next_cursor"]) acc []]
+                         (let [v (:value (call nb "kajero_search" {:selector "label:kind=fact" :limit 3 :cursor c}))
+                               acc (into acc (map #(get % "entry")) (get v "entries"))]
+                           (if-let [n (get v "next_cursor")] (recur n acc) acc)))]
+        (is (= (set ids) (into (set seen) rest-pages)))
+        (is (= 7 (+ (count seen) (count rest-pages))))))))
+
+(deftest a-search-without-limit-answers-the-default-page
+  (let [nb (notebook)]
+    (dotimes [i 4] (call nb "kajero_write" {:title (str "Fact " i) :labels {"kind" "fact"}}))
+    (with-redefs [mcp/search-limits {:default 3 :max 4}]
+      (let [{:strs [entries next_cursor]} (:value (call nb "kajero_search" {:selector "label:kind=fact"}))]
+        (is (= 3 (count entries)))
+        (is (string? next_cursor)))
+      (is (= 4 (count (get (:value (call nb "kajero_search" {:selector "label:kind=fact" :limit 4})) "entries"))))
+      (is (= "bad-limit" (get (:value (call nb "kajero_search" {:selector "" :limit 5})) "refused"))))
+    (is (= 100 (:default mcp/search-limits)))
+    (is (= 500 (:max mcp/search-limits)))))
+
+(deftest a-search-refuses-a-limit-or-cursor-it-cannot-take
+  (let [nb (notebook)]
+    (dotimes [i 3] (call nb "kajero_write" {:title (str "Fact " i) :labels {"kind" "fact"}}))
+    (doseq [limit [0 -1 501]]
+      (let [{:keys [error? value]} (call nb "kajero_search" {:selector "" :limit limit})]
+        (is (true? error?) (str limit))
+        (is (= "bad-limit" (get value "refused")))))
+    (let [c (get-in (call nb "kajero_search" {:selector "label:kind=fact" :limit 1}) [:value "next_cursor"])]
+      (is (string? c))
+      (testing "with another selector"
+        (let [{:keys [error? value]} (call nb "kajero_search" {:selector "" :limit 1 :cursor c})]
+          (is (true? error?))
+          (is (= "bad-cursor" (get value "refused")))))
+      (testing "made up or damaged"
+        (doseq [bad ["" "!!" "bm90IGEgY3Vyc29y"]]
+          (let [{:keys [error? value]} (call nb "kajero_search" {:selector "label:kind=fact" :cursor bad})]
+            (is (true? error?) bad)
+            (is (= "bad-cursor" (get value "refused")) bad)))))))
 
 ;; ------------------------------------------------------------ skills
 
@@ -426,7 +501,7 @@
         legacy {:jsonrpc "2.0" :id 1 :method "tools/call" :params {:name "kajero_search" :arguments {:selector "~x"}}}
         modern (modern-message legacy)
         search (fn [m headers]
-                 (with-redefs [k/search! (fn [_ s _] (swap! seen conj s) [])]
+                 (with-redefs [k/search-page! (fn [_ s _ _] (swap! seen conj s) {:entries []})]
                    (post! (json/generate-string m) headers)))]
     (is (= 200 (:status (search legacy {}))))
     (is (= 200 (:status (search modern (mirrored-headers modern)))))

@@ -131,6 +131,24 @@ about to find out.
 kajero_search {"selector": "label:system=calico ~apiservices"}
 ```
 
+The answer is `{"entries": [...], "next_cursor": "..."}`. `entries`
+holds at most `limit` summaries (100 when you name none, at most 500), in
+the order described below. `next_cursor` is there only when more results
+follow: send it back as `cursor` with the same selector for the next page,
+and stop when an answer has none. A cursor is opaque and belongs to its
+selector, so one sent with another selector is refused with `bad-cursor`.
+
+```
+kajero_search {"selector": "label:kind=gotcha", "limit": 50}
+kajero_search {"selector": "label:kind=gotcha", "limit": 50, "cursor": "<next_cursor of that answer>"}
+```
+
+Read further pages only when you need them: the first page holds the best
+matches, and to count what a selector picks you follow the cursors to the
+end. A page continues after the last result of the previous one, so an
+entry written in between neither repeats a result nor pushes one out; an
+entry whose rank changed in between can move across the boundary.
+
 Selector terms, all of which must hold, each optionally prefixed `not`:
 `label:key`, `label:key=value`, `actor=name`, `ticket=<tik ticket id>`,
 `path=<repository path>` (the title, body or evidence names that file),
