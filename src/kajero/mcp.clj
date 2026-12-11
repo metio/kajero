@@ -71,31 +71,49 @@
   {:data_edn {:type "string"
               :description "Structured data as EDN, for example [{:host \"w-1\" :cpus 8}]. A list of maps shows as a table on the pages. An entry labelled kind=schema holds a malli schema here, such as [:vector [:map [:host :string] [:cpus :int]]]; label an entry schema=<that entry> to have its data checked against it."}})
 
-(def search-limits
-  "How many summaries one answer of kajero_search holds: :default when
-   the call names no limit, and never more than :max. The bound keeps one
-   answer of a broad selector within the server's heap; a reader of more
-   results pages with the cursor."
+(def page-limits
+  "How many items one page of a paging tool holds - summaries of
+   kajero_search, records of kajero_history, label pairs of kajero_labels,
+   entries of a kajero_migrate dry run: :default when the call names no
+   limit, and never more than :max. The bound keeps one answer within the
+   server's heap however large the notebook or the entry grows; a reader
+   of more items pages with the cursor."
   {:default 100 :max 500})
+
+(def list-max
+  "The most items an answer that does not page shows of one list that
+   grows with an entry's records or with the notebook: the links,
+   corrections, missed searches, tickets, evidence checks and schema users
+   of kajero_get, and the similar entries of kajero_write. A longer list
+   is cut, and the answer names under truncated how long it is and which
+   paging call reads all of it."
+  100)
+
+(def ^:private paging-args
+  {:limit {:type "integer"
+           :description (str "How many items a page holds at most: 1 to " (:max page-limits)
+                             ", " (:default page-limits) " if left out")}
+   :cursor {:type "string"
+            :description "The next_cursor of the previous page of the same call, to read the page after it"}})
+
+(defn- paging-text
+  "What a tool description says about paging the `items` it answers."
+  [items]
+  (str "An answer holds at most limit " items " (default " (:default page-limits) ", at most " (:max page-limits)
+       "); next_cursor, present only when more follow, asks for the next page: send it back unchanged with the same arguments."))
 
 (def tools
   [{:name "kajero_search"
     :description (str "Entries a selector picks, as summaries. With text terms the best match comes first: a match in the title counts most, then labels, body and data, and each summary carries its score and, per term, the field it matched in with the text around it, so you can judge a hit without reading the entry. Results are ordered by rank = score + min(citations, 3), where citations counts the entries whose current revision names the result as [[<id>]] in its body or links to it by see-also (supersedes and contradicts links, self-references and retired or superseded citers do not count); cite the entries your write built on as [[<id>]]. Without text terms, most recently changed first. Selector terms, all of which must hold, each optionally prefixed `not`: label:key, label:key=value, data:field, data:field=value (a dotted field walks the entry's data through maps and into every map of a list, as in data:hosts.domain=x; terms about one list must hold in the same element, and each result carries the deepest matching elements as rows), actor=name, ticket=<tik ticket id>, path=<repository path> (the title, body or evidence names that file; one path ending with the other at a segment boundary counts, so path=helm-charts/x/templates/a.tpl finds an entry citing templates/a.tpl), link=<entry id> (linked to that entry in either direction), link:<type>=<entry id> (linked by supersedes, contradicts or see-also), schema-revision=<hash>, outdated-schema, disputed, stale, unsigned (the current revision carries no signature), bad-signature (it carries one that does not verify against the actors file), unverified (either), superseded, forked (several heads: revisions written on the same base by copies that were apart; a revision naming every head as bases resolves it), retired, missed (entries whose current revision a search missed: they need better titles or labels), missing-records (a record of the entry that the latest signed checkpoint held is gone from the store; see kajero_checkpoint), coverage (kind=coverage entries: which questions were asked, over what population, how and when - search coverage with the subject's labels before concluding from an empty result that nothing is known), never-returned (no search has returned the entry since the counting began; never-returned=YYYY-MM-DD since that day: its title or labels do not match how it is searched for), returned-unopened (searches returned it at least 3 times and no session opened it with kajero_get after any of them; returned-unopened=N for at least N: its title or summary does not match what it holds), ~text. Join terms with | to accept any of them, as in calico|coredns or label:kind=gotcha|label:kind=fact: use it when the wording is a guess, because two separate words must both match; the entries holding more of the alternatives rank first, and a data: term cannot be an alternative. Retired entries are left out unless the selector names retired. An empty selector picks every entry that is not retired. The server counts, per entry and day, how often a search returned it; it keeps no selector or query text, and a search with an empty selector or a usage term counts nothing. The counts never change the rank. "
-                      "An answer is {entries, next_cursor}: entries holds at most limit summaries (default "
-                      (:default search-limits) ", at most " (:max search-limits) "), and next_cursor, present only when more results follow, is the cursor that asks for the next page of the same selector; send it back unchanged with that selector. Only the entries of a page count as returned.")
+                      "An answer is {entries, next_cursor}. " (paging-text "summaries") " Only the entries of a page count as returned.")
     :inputSchema {:type "object"
-                  :properties {:selector {:type "string"}
-                               :limit {:type "integer"
-                                       :description (str "How many summaries a page holds at most: 1 to " (:max search-limits)
-                                                         ", " (:default search-limits) " if left out")}
-                               :cursor {:type "string"
-                                        :description "The next_cursor of the previous page of this selector, to read the page after it"}}}}
+                  :properties (merge {:selector {:type "string"}} paging-args)}}
    {:name "kajero_get"
-    :description "One entry: its current revision, body, labels, data (also as data_edn), evidence, standing, links, the observations a later one corrected (corrections), the tik tickets its records cite with their current stages, and, where the server checks them, what it found about cited Git commits, digest-pinned URLs and GitHub pull requests and issues (evidence-checks: verified, failed, unverifiable or pending, with a reason). A schema entry also lists the entries using it (used_by). The server counts the read, and whether a search of this session returned the entry before it."
+    :description (str "One entry: its current revision, body, labels, data (also as data_edn), evidence, standing, links, the observations a later one corrected (corrections), the tik tickets its records cite with their current stages, and, where the server checks them, what it found about cited Git commits, digest-pinned URLs and GitHub pull requests and issues (evidence-checks: verified, failed, unverifiable or pending, with a reason). A schema entry also lists the entries using it (used_by). links, corrections, missed, tickets, evidence-checks and used_by show at most the first " list-max " items each; a longer list is named under truncated with its total and the paging call that reads all of it. The server counts the read, and whether a search of this session returned the entry before it.")
     :inputSchema {:type "object" :properties entry-arg :required ["entry"]}}
    {:name "kajero_history"
-    :description "Every revision, observation and link of an entry, oldest first, with hashes and authors."
-    :inputSchema {:type "object" :properties entry-arg :required ["entry"]}}
+    :description (str "Every revision, observation and link of an entry, oldest first (equal times by hash), with hashes and authors. An answer is {records, next_cursor}. " (paging-text "records"))
+    :inputSchema {:type "object" :properties (merge entry-arg paging-args) :required ["entry"]}}
    {:name "kajero_verify_citations"
     :description "Check citations an answer gave, later: each is <entry>@<revision>, the entry's full id (or a prefix of at least 8 characters that fits one entry) and the full revision hash (sha256-...) that kajero_get or kajero_search returned as revision. Per citation, in the order given: status current (still the entry's current revision), superseded (a later revision exists; superseded-by names the revisions built on it and current-revision the current one), unknown-revision, unknown-entry, ambiguous-entry (the prefix fits several entries) or malformed; for a known revision also its signature verdict, its standing derived now from the observations of that revision, who wrote it and when, whether the entry is retired, and the entries that supersede it. intact? is true when every citation is current, verified, undisputed, not retired, not superseded and not forked (a head of a forked entry reads current, with forked? and heads). Answers metadata only, never a title, body, label or data. At most 100 citations; a longer list is refused."
     :inputSchema {:type "object"
@@ -106,10 +124,10 @@
     :description "The re-checks this server runs. An entry names one in its labels: recheck=<check id>, plus one label recheck.<parameter>=<value> per parameter; the server's own actor (actor here) then runs the operator's program for that check on a schedule and records held or failed on the revision it checked, with the digest of the program's output as evidence. Only checks listed here run, and only with values that pass each parameter's rule (re: the whole value must match; enum: one of the values; max_length; a value starting with - is refused unless allow_dash). enabled false means this server runs none. A write whose labels name a check that would not run comes back with a warning saying why."
     :inputSchema {:type "object" :properties {}}}
    {:name "kajero_labels"
-    :description "Every label in use with its count. Read it before writing, to reuse the labels others chose."
-    :inputSchema {:type "object" :properties {}}}
+    :description (str "Every label in use with its count, ordered by key and value. Read it before writing, to reuse the labels others chose. An answer is {labels, next_cursor}, labels being {key {value count}}. " (paging-text "label pairs (one key with one value)"))
+    :inputSchema {:type "object" :properties paging-args}}
    {:name "kajero_write"
-    :description "Write a new entry about one topic. Returns its id, warnings for labels nobody used before, and existing entries that look the same - revise one of those instead of keeping a duplicate. After a survey, write a kind=coverage entry with the subject's labels whose data names :question, :population, :method and :asked (YYYY-MM-DD), even when it found nothing. A write carrying a credential (a private key, an access token, a password in a URL) in its title, body, labels, data or evidence is refused as secret, naming the field and rule but never the value; replace it with a placeholder."
+    :description (str "Write a new entry about one topic. Returns its id, warnings for labels nobody used before, and existing entries that look the same (similar, at most " list-max "; a longer list is named under truncated) - revise one of those instead of keeping a duplicate. After a survey, write a kind=coverage entry with the subject's labels whose data names :question, :population, :method and :asked (YYYY-MM-DD), even when it found nothing. A write carrying a credential (a private key, an access token, a password in a URL) in its title, body, labels, data or evidence is refused as secret, naming the field and rule but never the value; replace it with a placeholder.")
     :inputSchema {:type "object"
                   :properties (merge {:title {:type "string"} :body {:type "string" :description "Markdown"}}
                                      labels-arg evidence-arg data-arg)
@@ -172,10 +190,11 @@
     :description "Where the notebook's signed checkpoints stand: the root of its records now, the latest checkpoint's root, time and age, how many records it covers unchanged, and the records it held that are missing from the store now, with the entries they belonged to. A missing record means a record of a grow-only notebook was deleted or edited; the selector term missing-records finds the entries concerned. Right after the server starts, warm-up.state is warming and missing is pending: the checkpoint has not been compared with the records yet, and a missing-records search is refused until it has. Warnings name a checkpoint that was ignored, for example one whose signature does not verify under the pinned key."
     :inputSchema {:type "object" :properties {}}}
    {:name "kajero_migrate"
-    :description "Run a migration entry (labelled kind=migration, data {:from schema :to schema :steps [...]}): every entry using the :from schema gets a new revision with converted data on the :to schema. Nothing is written when any entry fails to convert or to fit the :to schema; an entry somebody revises meanwhile is reported as stale and keeps its schema. Use dry_run first to see the result."
+    :description (str "Run a migration entry (labelled kind=migration, data {:from schema :to schema :steps [...]}): every entry using the :from schema gets a new revision with converted data on the :to schema. Nothing is written when any entry fails to convert or to fit the :to schema; an entry somebody revises meanwhile is reported as stale and keeps its schema. Use dry_run first to see the result. A dry run answers {migration, entries, total, failed, next_cursor}: entries are the entries it would convert in the order of their ids, each with its converted data or the error that stops it, total how many entries the migration covers and failed how many of them do not convert. " (paging-text "entries") " A migration that writes answers every entry it wrote or could not, and pages nothing.")
     :inputSchema {:type "object"
-                  :properties {:migration {:type "string" :description "the migration entry"}
-                               :dry_run {:type "boolean"}}
+                  :properties (merge {:migration {:type "string" :description "the migration entry"}
+                                      :dry_run {:type "boolean"}}
+                                     paging-args)
                   :required ["migration"]}}])
 
 (defn- refuse!
@@ -183,42 +202,50 @@
   [reason message data]
   (throw (ex-info message (assoc data :reason reason))))
 
-(defn- selector-tag
-  "A short digest of `selector` that a cursor carries, so a cursor is only
-   taken back with the selector that made it."
-  [selector]
-  (subs (digest/sha256-hex (str selector)) 0 16))
+(defn- scope-tag
+  "A short digest of the tool and the arguments a cursor belongs to, so a
+   cursor is only taken back by the call that made it."
+  [tool scope]
+  (subs (digest/sha256-hex (str tool "\n" scope)) 0 16))
+
+(def ^:private b64-encoder (.withoutPadding (Base64/getUrlEncoder)))
+
+(defn- b64 ^String [^String s]
+  (.encodeToString ^java.util.Base64$Encoder b64-encoder (.getBytes s StandardCharsets/UTF_8)))
+
+(defn- unb64 ^String [^String s]
+  (String. (.decode (Base64/getUrlDecoder) s) StandardCharsets/UTF_8))
 
 (defn- cursor-of
-  "The opaque cursor of the page that starts after the page-key `after` of
-   kajero.core/search-page for `selector`: unpadded base64url of its
-   fields joined by |. The time of a key holds no |, and the entry
-   id comes last, so that splitting at the first four | reads it back."
-  [selector {:keys [rank at entry]}]
-  (.encodeToString (.withoutPadding (Base64/getUrlEncoder))
-                   (.getBytes (str/join "|" ["1" (selector-tag selector) rank at entry])
-                              StandardCharsets/UTF_8)))
+  "The opaque cursor of the page of `tool` called with `scope` that starts
+   after the key `fields`, a vector of strings: the version, the tag of
+   tool and scope, and each field, every part base64url without padding
+   and the parts joined by a dot, so that a field may hold any text."
+  [tool scope fields]
+  (b64 (str/join "." (map b64 (list* "1" (scope-tag tool scope) fields)))))
 
 (defn- read-cursor
-  "The page-key `text` names, refusing a cursor it did not make, or one
-   made for another selector than `selector`."
-  [selector ^String text]
+  "The key fields `text` names, as cursor-of made them for `tool` and
+   `scope`: a vector of `n` strings. Refuses a cursor that tool did not
+   make, or one made for other arguments, which `scope-name` names."
+  [tool scope scope-name n ^String text]
   (let [bad #(refuse! :kajero/bad-cursor % {})
-        decoded (try (String. (.decode (Base64/getUrlDecoder) text) StandardCharsets/UTF_8)
-                     (catch IllegalArgumentException _ (bad "the cursor is not one kajero_search answered")))
-        [version tag rank at entry] (str/split decoded #"\|" 5)
-        rank (some-> rank parse-long)]
-    (when-not (and (= "1" version) rank (seq at) (seq entry))
-      (bad "the cursor is not one kajero_search answered"))
-    (when-not (= tag (selector-tag selector))
-      (bad "the cursor belongs to another selector; send it with the selector of the page that answered it"))
-    {:rank rank :at at :entry entry}))
+        unknown (str "the cursor is not one " tool " answered")
+        parts (try (mapv unb64 (str/split (unb64 text) #"\." -1))
+                   (catch IllegalArgumentException _ (bad unknown)))
+        [version tag & fields] parts]
+    (when-not (and (= "1" version) (= n (count fields)))
+      (bad unknown))
+    (when-not (= tag (scope-tag tool scope))
+      (bad (str "the cursor belongs to another " scope-name "; send it with the " scope-name
+                " of the page that answered it")))
+    (vec fields)))
 
-(defn- search-limit
-  "The limit of a kajero_search call, refusing one outside 1 to :max of
-   search-limits."
+(defn- page-limit
+  "The limit of a paging call, refusing one outside 1 to :max of
+   page-limits."
   [limit]
-  (let [{:keys [default] most :max} search-limits]
+  (let [{:keys [default] most :max} page-limits]
     (cond
       (nil? limit) default
       (and (integer? limit) (<= 1 limit most)) (long limit)
@@ -229,10 +256,87 @@
    next page when more results follow."
   [nb session selector limit text]
   (let [selector (or selector "")
-        after (when (some? text) (read-cursor selector text))
-        {entries :entries following :next} (k/search-page! nb session selector {:limit (search-limit limit) :after after})]
+        after (when (some? text)
+                (let [[rank at entry] (read-cursor "kajero_search" selector "selector" 3 text)
+                      rank (parse-long rank)]
+                  (when-not (and rank (seq at) (seq entry))
+                    (refuse! :kajero/bad-cursor "the cursor is not one kajero_search answered" {}))
+                  {:rank rank :at at :entry entry}))
+        {entries :entries following :next} (k/search-page! nb session selector {:limit (page-limit limit) :after after})]
     (cond-> {:entries entries}
-      following (assoc :next_cursor (cursor-of selector following)))))
+      following (assoc :next_cursor (cursor-of "kajero_search" selector
+                                               [(str (:rank following)) (:at following) (:entry following)])))))
+
+(defn- history-page
+  "The answer of kajero_history: a page of the entry's records, oldest
+   first, and the cursor of the next page when more records follow."
+  [nb entry limit text]
+  (let [after (when (some? text) (read-cursor "kajero_history" entry "entry" 2 text))
+        {:keys [records next]} (k/history-page nb entry {:limit (page-limit limit) :after after})]
+    (cond-> {:records records}
+      next (assoc :next_cursor (cursor-of "kajero_history" entry next)))))
+
+(defn- labels-page
+  "The answer of kajero_labels: a page of label pairs as {key {value
+   count}}, and the cursor of the next page when more pairs follow."
+  [nb limit text]
+  (let [after (when (some? text) (read-cursor "kajero_labels" "" "call" 2 text))
+        {:keys [labels next]} (k/labels-page nb {:limit (page-limit limit) :after after})]
+    (cond-> {:labels labels}
+      next (assoc :next_cursor (cursor-of "kajero_labels" "" next)))))
+
+(defn- migrate
+  "The answer of kajero_migrate. A dry run answers a page of the entries
+   it would convert, with the cursor of the next page when more follow; a
+   migration that writes answers every entry it wrote or could not."
+  [nb writer migration dry-run? limit text]
+  (if dry-run?
+    (let [after (when (some? text) (first (read-cursor "kajero_migrate" migration "migration" 1 text)))
+          answer (k/migrate! nb migration (assoc writer :dry-run? true :limit (page-limit limit) :after after))]
+      (cond-> (dissoc answer :next)
+        (:next answer) (assoc :next_cursor (cursor-of "kajero_migrate" migration [(:next answer)]))))
+    (k/migrate! nb migration (assoc writer :dry-run? false))))
+
+(defn- bounded
+  "`answer` with each list under `ks` cut to the first list-max items.
+   Each list cut is named under :truncated with how many items it holds
+   and how many the answer shows, and `more` names, per key, where the
+   rest is read."
+  [answer ks more]
+  (reduce (fn [a k]
+            (let [xs (get a k)]
+              (if (and (sequential? xs) (< list-max (count xs)))
+                (-> a
+                    (assoc k (vec (take list-max xs)))
+                    (assoc-in [:truncated k] {:total (count xs) :shown list-max :more (more k)}))
+                a)))
+          answer
+          ks))
+
+(defn- get-answer
+  "The answer of kajero_get: the entry, its data also as data_edn, and its
+   lists that grow with its records or with the notebook bounded - see
+   bounded - each pointing to the paging tool that reads the rest."
+  [e]
+  (let [id (:entry e)
+        history (str "kajero_history {\"entry\": \"" id "\"} pages through every record of the entry")]
+    (-> (cond-> e
+          (contains? e :data) (assoc :data_edn (kp/edn-str (:data e)))
+          (contains? e :used-by) (-> (assoc :used_by (:used-by e)) (dissoc :used-by)))
+        (bounded [:links :corrections :missed :tickets :evidence-checks :used_by]
+                 {:links history
+                  :corrections history
+                  :missed history
+                  :tickets history
+                  :evidence-checks history
+                  :used_by (str "kajero_search {\"selector\": \"label:schema=" id "\"} pages through the entries using the schema")}))))
+
+(defn- write-answer
+  "The answer of kajero_write with the similar entries bounded - see
+   bounded."
+  [answer]
+  (bounded answer [:similar]
+           {:similar "kajero_search with the title's words or the labels pages through the entries that look the same"}))
 
 (defn- resolve-ids
   "The arguments with every entry id resolved, so the eight-character form
@@ -271,17 +375,14 @@
   [nb writer session tool {:strs [selector entry title body labels evidence base bases outcome revision corrects source type target data_edn migration dry_run reason observations citations limit cursor]}]
   (case tool
     "kajero_search" (search-page nb session selector limit cursor)
-    "kajero_get" (let [e (or (k/open! nb session entry) (throw (ex-info (str "no entry " entry) {:reason :kajero/no-entry})))]
-                   (cond-> e
-                     (contains? e :data) (assoc :data_edn (kp/edn-str (:data e)))
-                     (contains? e :used-by) (-> (assoc :used_by (:used-by e)) (dissoc :used-by))))
-    "kajero_history" (k/history nb entry)
-    "kajero_labels" (k/labels nb)
+    "kajero_get" (get-answer (or (k/open! nb session entry) (throw (ex-info (str "no entry " entry) {:reason :kajero/no-entry}))))
+    "kajero_history" (history-page nb entry limit cursor)
+    "kajero_labels" (labels-page nb limit cursor)
     "kajero_verify_citations" (k/verify-citations nb citations)
     "kajero_checkpoint" (k/checkpoint-status nb)
     "kajero_rechecks" (recheck/listing (:rechecks nb) (true? (:rechecks-scheduled? nb)))
-    "kajero_write" (k/write! nb (merge writer {:title title :body body :labels labels :evidence evidence}
-                                       (when data_edn {:data (data/read-edn data_edn)})))
+    "kajero_write" (write-answer (k/write! nb (merge writer {:title title :body body :labels labels :evidence evidence}
+                                                     (when data_edn {:data (data/read-edn data_edn)}))))
     "kajero_revise" (k/revise! nb entry (merge writer {:base base :bases bases :title title :body body
                                                        :labels (not-empty labels) :evidence evidence}
                                                (when data_edn {:data (data/read-edn data_edn)})))
@@ -291,7 +392,7 @@
     "kajero_retire" (k/retire! nb entry (merge writer {:base base :reason reason :evidence evidence}))
     "kajero_restore" (k/restore! nb entry (merge writer {:base base :evidence evidence}))
     "kajero_link" (k/link! nb (merge writer {:source source :type type :target target}))
-    "kajero_migrate" (k/migrate! nb migration (assoc writer :dry-run? (true? dry_run)))
+    "kajero_migrate" (migrate nb writer migration (true? dry_run) limit cursor)
     (throw (ex-info (str "unknown tool " tool) {:reason :kajero/unknown-tool}))))
 
 (defn call-tool

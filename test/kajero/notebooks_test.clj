@@ -282,7 +282,7 @@
         (let [[v] (beta "kajero_history" {:entry id})]
           (is (not (str/includes? (pr-str v) "vault")))))
       (testing "the label counts"
-        (let [[labels] (beta "kajero_labels" {})]
+        (let [[{labels "labels"}] (beta "kajero_labels" {})]
           (is (not (contains? labels "team")))
           (is (not (str/includes? (pr-str labels) "red")))))
       (testing "observing, revising, retiring, linking"
