@@ -1154,9 +1154,11 @@ A sync checks every record of `FROM` before it writes anything: its file
 name must be its hash (or, for a layout-1 revision, its number) below the
 directory of its entry, a SQLite row's hash column must be its hash, and its
 signature must verify against `KAJERO_ACTORS`. An unsigned record is refused
-too unless `--allow-unsigned` is given. One record that fails refuses the
-whole sync, writes nothing and exits 1 with the problems listed, so a
-tampered copy can not leak part of itself into another. `TO` must be of
+too unless `--allow-unsigned` is given; a record file of a flat-file `FROM`
+younger than a minute and still without its `.sig` is one a writer is about
+to sign, and the sync leaves it for its next run. One record that fails
+refuses the whole sync, writes nothing and exits 1 with the problems listed,
+so a tampered copy can not leak part of itself into another. `TO` must be of
 layout 2; a layout-1 `FROM` syncs into it as usual. The report names how
 many records of each kind were added, how many signatures were added to
 records `TO` held unsigned, and the entries that are forked afterwards.

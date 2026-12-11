@@ -212,6 +212,78 @@
       (io/copy (record/sign key rec) (io/file (str f ".sig")))
       (is (= :verified (:signature (k/entry nb "e"))) "the record read again carries its signature, which verifies"))))
 
+(deftest a-signature-added-to-a-held-sqlite-row-shows-on-the-entry
+  (when-let [{:keys [key actors]} (and (= :sqlite *backend*) (keys/keypair "seb"))]
+    (let [{:keys [path]} (location)
+          nb (k/notebook {:path path :refresh-ms 0 :actors actors})
+          ;; kajero sync puts records through a store of its own
+          other (store/open {:path path})
+          rec {:entry "e" :seq 1 :base nil :title "T" :body "" :labels {"kind" "fact"}
+               :evidence [] :actor "seb" :at "2026-11-26T10:00:00Z"}]
+      (try
+        (is (= :added (store/put! other :revision rec nil)))
+        (is (= :unsigned (:signature (k/entry nb "e"))))
+        (is (= :signed (store/put! other :revision rec (record/sign key rec))))
+        (is (= :verified (:signature (k/entry nb "e"))) "the row read again carries its signature, which verifies")
+        (finally (.close ^java.sql.Connection (:conn other)))))))
+
+(defn- plant-unreadable!
+  "Puts a link record that is no EDN into the notebook at `where`."
+  [{:keys [dir path]}]
+  (if dir
+    (let [f (io/file dir "links" (str "sha256-" (apply str (repeat 64 "0")) ".edn"))]
+      (io/make-parents f)
+      (spit f "{:source \"a\" :target")
+      f)
+    (with-open [c (java.sql.DriverManager/getConnection (str "jdbc:sqlite:" path))
+                st (.createStatement c)]
+      (.executeUpdate st "INSERT INTO links (hash, source, target, record, sig) VALUES ('sha256-x', 'a', 'b', '{:source \"a\" :target', NULL)")
+      nil)))
+
+(deftest an-unreadable-record-leaves-the-others-readable
+  (let [where (assoc (location) :refresh-ms 0)
+        nb (k/notebook where)
+        _ (write! nb "before")
+        _ (plant-unreadable! where)
+        warnings (with-out-str (binding [*err* *out*]
+                                 (write! nb "after")
+                                 (is (= #{"before" "after"} (set (map :title (k/search nb "")))))
+                                 (write! nb "later")
+                                 (is (= #{"before" "after" "later"} (set (map :title (k/search nb "")))))))]
+    (is (= 1 (count (re-seq #"can not be read" warnings))) "one warning, however often the store is read")
+    (k/close! nb)
+    (testing "a notebook opens on a store holding the record"
+      (binding [*err* (java.io.StringWriter.)]
+        (let [nb (k/notebook where)]
+          (is (= #{"before" "after" "later"} (set (map :title (k/search nb "")))))
+          (k/close! nb))))
+    (testing "the listing a sync checks reports it"
+      (let [s (store/open (dissoc where :refresh-ms))]
+        (is (= 1 (count (filter :error (store/listing s)))))
+        (when-let [c (:conn s)] (.close ^java.sql.Connection c))))))
+
+(deftest an-entry-with-an-unreadable-revision-file-can-still-be-revised
+  (when (= :files *backend*)
+    (let [{:keys [dir] :as where} (location)
+          nb (k/notebook (assoc where :refresh-ms 0))
+          {:keys [entry revision]} (write! nb "first")]
+      (spit (io/file dir "entries" entry "revisions" (str "sha256-" (apply str (repeat 64 "1")) ".edn")) "{:entry")
+      (binding [*err* (java.io.StringWriter.)]
+        (k/revise! nb entry {:base revision :body "second" :actor "claude"})
+        (is (= "second" (:body (k/entry nb entry)))))
+      (k/close! nb))))
+
+(deftest a-record-file-unreadable-at-first-is-read-once-it-is-whole
+  (when (= :files *backend*)
+    (let [{:keys [dir] :as where} (location)
+          s (store/open {:dir dir})
+          f (binding [*err* (java.io.StringWriter.)] (plant-unreadable! where))
+          {:keys [records cursor]} (binding [*err* (java.io.StringWriter.)] (store/changes s nil))
+          rec {:source "a" :type "see-also" :target "b" :actor "claude" :at "2026-11-26T10:00:00Z"}]
+      (is (empty? records))
+      (spit f (pr-str rec))
+      (is (= [[:link (assoc rec :sig nil)]] (:records (store/changes s cursor)))))))
+
 (deftest a-reader-never-sees-a-record-or-signature-half-written
   (when (= :files *backend*)
     (let [{:keys [dir]} (location)

@@ -280,6 +280,35 @@
             (is (= (fp dir) (fp restored)))
             (is (zero? (get-in (verify-report restored actors cfg) [:checkpoint :missing])))))))))
 
+(deftest a-checkpoint-signed-while-the-records-are-synced-is-left-for-the-next-sync
+  (when-let [{:keys [dir actors key cfg checkpoint]} (notebook)]
+    (fake/with-s3
+      (fn [{:keys [url]}]
+        (let [env (fake/env url)
+              sync-records replica/sync!
+              later (atom nil)
+              ;; a server on the notebook lands a write and signs a
+              ;; checkpoint covering it after the sync listed the records
+              backup (with-redefs [replica/sync!
+                                   (fn [& args]
+                                     (let [r (apply sync-records args)
+                                           nb (k/notebook {:dir dir :actors actors :signing :required :checkpoint cfg})]
+                                       (try (k/write! nb {:title "during the sync" :labels {"kind" "fact"} :actor "claude" :key key})
+                                            (reset! later (.getName (io/file (:file (k/sign-checkpoint! nb)))))
+                                            (finally (k/close! nb)))
+                                       r))]
+                       (sync! env actors dir "s3://backups/n"))
+              restored (str (temp/temp-dir) "/restored")]
+          (is (not= (.getName (io/file checkpoint)) @later))
+          (is (= {:checkpoint (.getName (io/file checkpoint)) :copied true} (:checkpoint backup))
+              "the checkpoint copied is the one signed before the records were listed")
+          (sync! env actors "s3://backups/n" restored)
+          (is (zero? (get-in (verify-report restored actors cfg) [:checkpoint :missing])))
+          (testing "the next sync copies the newer checkpoint with the record it covers"
+            (is (= {:checkpoint @later :copied true} (:checkpoint (sync! env actors dir "s3://backups/n"))))
+            (sync! env actors "s3://backups/n" restored)
+            (is (zero? (get-in (verify-report restored actors cfg) [:checkpoint :missing])))))))))
+
 (deftest a-restore-cut-off-before-the-checkpoint-reports-missing-records
   (when-let [{:keys [dir actors cfg]} (notebook)]
     (fake/with-s3

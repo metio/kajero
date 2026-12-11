@@ -72,10 +72,15 @@
   "Every item of a store/listing as {:kind :key :hash :record :verdict}
    with :problem when it must not be vouched for: unreadable, a name that
    does not fit, a signature that does not verify against the actors file
-   of `verifier`, or - unless :allow-unsigned? - no signature at all."
+   of `verifier`, or - unless :allow-unsigned? - no signature at all.
+   Unless :allow-unsigned?, a record the store read before its writer
+   wrote its signature (:sig-pending?, see kajero.store/listing) is left
+   out as not yet written, so a sync of a notebook a server writes to
+   copies it on its next run rather than refusing it as unsigned."
   [items verifier {:keys [allow-unsigned?]}]
   (let [reg (verify/registry verifier)]
-    (vec (for [{:keys [kind key record error] :as item} items]
+    (vec (for [{:keys [kind key record error sig-pending?] :as item} items
+               :when (or allow-unsigned? (not sig-pending?))]
            (if error
              {:kind kind :key key :problem (str "the record can not be read: " error)}
              (let [h (record/hash-of record)
@@ -256,29 +261,37 @@
 
 (def ^:private checkpoint-name #"[0-9A-Za-z]+-[0-9a-f]+\.checkpoint")
 
+(defn newest-checkpoint
+  "The name of the newest checkpoint the kajero.blob/Blobs `from` holds
+   with its .sig - a <time>-<root>.checkpoint, see kajero.checkpoint - or
+   nil."
+  [from]
+  (let [ks (set (blob/keys-under from ""))]
+    (last (sort (filter #(and (re-matches checkpoint-name %) (ks (str % ".sig"))) ks)))))
+
 (defn sync-checkpoint!
-  "Copies the newest checkpoint of the kajero.blob/Blobs `from` - a
-   <time>-<root>.checkpoint with its .sig, see kajero.checkpoint - to the
-   Blobs `to` unless it holds that checkpoint already: the signature
-   first, then the checkpoint only if absent, so `to` never holds a
-   checkpoint without its signature. Nothing is checked here; a reader
-   trusts a checkpoint only under its pinned key. Run after the records
-   are synced, so a copy holds a checkpoint only once it holds the records
-   the checkpoint covers, and a sync cut off before then leaves the
-   older checkpoint, under which kajero store verify reports the records
-   it covers as missing if any are. Returns {:checkpoint name :copied
-   bool}, with :checkpoint nil when `from` has none."
-  [from to {:keys [dry-run?]}]
-  (let [ks (set (blob/keys-under from ""))
-        newest (last (sort (filter #(and (re-matches checkpoint-name %) (ks (str % ".sig"))) ks)))]
-    (cond
-      (nil? newest) {:checkpoint nil :copied false}
-      (blob/present? to newest) {:checkpoint newest :copied false}
-      dry-run? {:checkpoint newest :copied false :would-copy true}
-      :else (let [sig (blob/fetch from (str newest ".sig"))
-                  body (blob/fetch from newest)]
-              (when-not (and sig body)
-                (throw (ex-info (str "the checkpoint " newest " vanished while it was copied") {:reason :kajero/checkpoint-gone})))
-              (blob/put-blob! to (str newest ".sig") sig false)
-              (blob/put-blob! to newest body true)
-              {:checkpoint newest :copied true}))))
+  "Copies the checkpoint `newest` of the kajero.blob/Blobs `from` - see
+   newest-checkpoint - to the Blobs `to` unless it holds that checkpoint
+   already: the signature first, then the checkpoint only if absent, so
+   `to` never holds a checkpoint without its signature. Nothing is
+   checked here; a reader trusts a checkpoint only under its pinned key.
+   Choose `newest` before the records are listed for the sync and copy
+   it after they are synced: records are never removed, so a checkpoint
+   signed before the listing covers only records the sync copied, while
+   one a server signs during the sync may cover records it wrote after
+   the listing. A sync cut off before the checkpoint leaves the older
+   one, under which kajero store verify reports the records it covers as
+   missing if any are. Returns {:checkpoint name :copied bool}, with
+   :checkpoint nil when `newest` is nil."
+  [from to newest {:keys [dry-run?]}]
+  (cond
+    (nil? newest) {:checkpoint nil :copied false}
+    (blob/present? to newest) {:checkpoint newest :copied false}
+    dry-run? {:checkpoint newest :copied false :would-copy true}
+    :else (let [sig (blob/fetch from (str newest ".sig"))
+                body (blob/fetch from newest)]
+            (when-not (and sig body)
+              (throw (ex-info (str "the checkpoint " newest " vanished while it was copied") {:reason :kajero/checkpoint-gone})))
+            (blob/put-blob! to (str newest ".sig") sig false)
+            (blob/put-blob! to newest body true)
+            {:checkpoint newest :copied true})))

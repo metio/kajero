@@ -156,9 +156,11 @@ decision left open:
   key names, since a key names its content, and reads objects only for
   layout-1 names.
 - **Checkpoints travel with object storage.** A sync to or from an
-  `s3://` location copies the newest checkpoint of `FROM`, after every
-  record, to `<prefix>/checkpoints/` or to the directory beside the
-  notebook. A restored copy then shows under `store verify` whether it
+  `s3://` location copies the newest checkpoint `FROM` held before the
+  records were listed, after every record, so a checkpoint a server signs
+  during the sync, which may cover records written after the listing,
+  waits for the next sync; it goes to `<prefix>/checkpoints/` or to the
+  directory beside the notebook. A restored copy then shows under `store verify` whether it
   holds every record the checkpoint covered. A sync between two
   directories or databases carries none, so a replica served under
   another checkpoint key gets no foreign checkpoint.
