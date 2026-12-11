@@ -133,12 +133,15 @@
    {:path ["store" "verify"] :max-args 0 :options []
     :desc (str "the notebook's layout, record and signature counts, records whose name or signature does not fit,"
                " forked entries and the latest checkpoint's coverage; exits 1 on any problem")}
-   {:path ["sync"] :args "FROM TO" :max-args 2 :options [:dry-run :allow-unsigned]
+   {:path ["sync"] :args "FROM TO" :max-args 2 :options [:dry-run :allow-unsigned :selector]
     :desc (str "copy every record and signature of notebook FROM that notebook TO lacks, after checking each"
                " name and signature against KAJERO_ACTORS (--allow-unsigned also copies unsigned ones); a"
                " directory is a flat-file notebook, a file a SQLite one, s3://BUCKET/PREFIX a copy in"
                " S3-compatible object storage (KAJERO_S3_* and the AWS credentials, see the README), to or from"
-               " which the newest checkpoint travels too; exits 1 and writes nothing when a record fails")}
+               " which the newest checkpoint travels too; exits 1 and writes nothing when a record fails. --selector"
+               " copies only the entries it picks in FROM, as search picks them, with their revisions,"
+               " observations and signatures and the links between two of them; no page or checkpoint"
+               " travels then")}
    {:path ["skill" "manifest"] :max-args 0 :options []
     :desc "the skill entries the MCP server serves, signed as KAJERO_ACTOR with KAJERO_KEY when both are set"}
    {:path ["skill" "verify"] :args "[FILE]" :max-args 1 :options [:root]
@@ -451,7 +454,9 @@
 
 (defn- run-sync
   "The result of `kajero sync FROM TO`. A sync to or from an S3 location
-   also carries FROM's newest checkpoint, after the records."
+   also carries FROM's newest checkpoint, after the records, unless
+   --selector copies a part: FROM's checkpoint covers records the part
+   leaves behind, so TO would report them missing under it."
   [getenv [_ [from to] flags]]
   (when-not (and from to)
     (throw (ex-info "kajero sync needs FROM and TO" {:reason :kajero/usage})))
@@ -459,14 +464,16 @@
                    (throw (ex-info "KAJERO_ACTORS must name the actors file signatures are checked against"
                                    {:reason :kajero/no-actors})))
         dry-run? (boolean (:dry-run flags))
+        selector (some-> (one flags :selector) k/check-bare-selector!)
         src (open-side getenv from {:read-only? true :must-exist? true})
         dst (open-side getenv to {:read-only? dry-run? :must-exist? false})]
     (try
       (let [result (replica/sync! (:store src) (:store dst) (verify/verifier actors)
-                                  {:dry-run? dry-run? :allow-unsigned? (boolean (:allow-unsigned flags))
-                                   ;; only a bucket is written to from several threads
-                                   :parallelism (:uploads dst)})]
-        (if (and (not (:refused result)) (some s3/location? [from to]))
+                                  (cond-> {:dry-run? dry-run? :allow-unsigned? (boolean (:allow-unsigned flags))
+                                           ;; only a bucket is written to from several threads
+                                           :parallelism (:uploads dst)}
+                                    selector (assoc :select #(k/selected-entries % actors selector))))]
+        (if (and (not (:refused result)) (nil? selector) (some s3/location? [from to]))
           (assoc result :checkpoint (replica/sync-checkpoint! (:checkpoints src) (:checkpoints dst) {:dry-run? dry-run?}))
           result))
       (finally

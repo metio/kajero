@@ -729,3 +729,30 @@
   [{:keys [path dir] :as opts}]
   (let [o (select-keys opts [:layout :read-only?])]
     (if dir (files dir o) (sqlite path o))))
+
+(defrecord Snapshot [revisions-by observations-by links-by pages]
+  Store
+  (revisions [_ entry] (get revisions-by entry []))
+  (observations [_ entry] (get observations-by entry []))
+  (links [_ entry] (get links-by entry []))
+  (entries [_] (keys revisions-by))
+  (page-versions [_] pages)
+  (append! [_ _ _ _]
+    (throw (ex-info "a snapshot is read-only" {:reason :kajero/read-only}))))
+
+(defn snapshot
+  "A read-only store answering from the items of a `listing` alone, each
+   record with its signature as :sig: the readable records of one
+   listing, read the way a notebook reads its store, without asking the
+   store again. Revisions are ordered as every store orders them."
+  [items]
+  (let [by-kind (group-by :kind (filter :record items))
+        recs (fn [kind] (map :record (by-kind kind)))]
+    (->Snapshot (update-vals (group-by :entry (recs :revision)) #(revs/ordered record/hash-of %))
+                (group-by :entry (recs :observation))
+                (reduce (fn [m {:keys [source target] :as l}]
+                          (cond-> (update m source (fnil conj []) l)
+                            (not= source target) (update target (fnil conj []) l)))
+                        {}
+                        (recs :link))
+                (vec (recs :page)))))
