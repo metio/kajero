@@ -26,9 +26,10 @@
 # options. That also leaves out GraalVM's exit handlers, so a SIGTERM would
 # end it without running a shutdown hook; kajero.main installs its own
 # handlers for serve and mcp, and the smoke test checks that the hooks ran.
-# The heap is capped at build time, at the -Xmx128m the service runs the
-# JVM with; the uncapped serial heap held 125-186 MB RSS on a copy of the
-# live notebook against 85-95 MB with the cap.
+# The heap is capped at build time, at 512 MB. The uncapped serial heap
+# held 125-186 MB RSS on a copy of the live notebook against 85-95 MB with
+# a cap of 128 MB, but 128 MB ran out on a search whose selector picks most
+# of a notebook of 1500 entries.
 #
 # NATIVE_IMAGE_OPTS adds options, such as -Ob for a quicker build while
 # developing, or --gc=G1.
@@ -56,7 +57,7 @@ native-image \
   --initialize-at-build-time=com.fasterxml.jackson \
   --initialize-at-build-time=org.commonmark \
   -H:+UnlockExperimentalVMOptions -H:-ParseRuntimeOptions -H:-UnlockExperimentalVMOptions \
-  -R:MaxHeapSize=128m \
+  -R:MaxHeapSize=512m \
   -J-Xmx6g \
   ${NATIVE_IMAGE_OPTS:-}
 
