@@ -167,3 +167,95 @@
       (is (= :kajero/no-notebook
              (:reason (ex-data (try (run {"KAJERO_ACTORS" actors} [(str (:dir a) "-missing") (:dir b)]) nil
                                     (catch clojure.lang.ExceptionInfo e e)))))))))
+
+(defn- organisations
+  "A notebook at `backend` holding two entries of organisation a, linked
+   to each other and observed, and one of organisation b linked from one
+   of them, plus a page; nil without ssh-keygen."
+  [backend]
+  (when-let [{:keys [key actors]} (keys/keypair "claude")]
+    (let [from (place backend "from")
+          w {:actor "claude" :key key}
+          nb (k/notebook (assoc from :actors actors :signing :required))
+          a1 (k/write! nb (merge w {:title "a one" :labels {"kind" "fact" "org" "a"}}))
+          a2 (k/write! nb (merge w {:title "a two" :labels {"kind" "fact" "org" "a"}}))
+          b1 (k/write! nb (merge w {:title "b one" :labels {"kind" "fact" "org" "b"}}))]
+      (k/revise! nb (:entry a1) (merge w {:base (:revision a1) :body "revised"}))
+      (k/observe! nb (:entry a2) (merge w {:outcome "held" :evidence ["checked"]}))
+      (k/link! nb (merge w {:source (:entry a1) :type "see-also" :target (:entry a2)}))
+      (k/link! nb (merge w {:source (:entry a1) :type "see-also" :target (:entry b1)}))
+      (k/save-page! nb (merge w {:name "facts" :selector "label:kind=fact"}))
+      (k/close! nb)
+      {:from from :key key :actors actors :a1 (:entry a1) :a2 (:entry a2) :b1 (:entry b1)})))
+
+(defn- select-by
+  [actors selector]
+  #(k/selected-entries % actors selector))
+
+(deftest a-selector-copies-the-entries-it-picks-with-their-records-and-links
+  (doseq [[bf bt] [[:files :files] [:files :sqlite] [:sqlite :files] [:sqlite :sqlite]]]
+    (testing (str (name bf) " to " (name bt))
+      (when-let [{:keys [from actors a1 a2 b1]} (organisations bf)]
+        (let [to (place bt "to")
+              r (sync! from to actors {:select (select-by actors "label:org=a")})]
+          (is (= {:link 1 :observation 1 :revision 3} (:added r)))
+          (is (= 2 (:selected r)))
+          (is (= 5 (:examined r)))
+          (let [nt (k/notebook (assoc to :actors actors))]
+            (testing "the copy holds the picked entries, signed, with the link between them"
+              (is (= #{a1 a2} (set (map :entry (k/search nt "")))))
+              (is (= "revised" (:body (k/entry nt a1))))
+              (is (true? (:signed? (k/entry nt a1))))
+              (is (= 1 (get-in (k/entry nt a2) [:standing :held])))
+              (is (= [{:source a1 :type "see-also" :target a2}] (:links (k/entry nt a1)))))
+            (testing "nothing of the entry left out and no page travels"
+              (is (nil? (k/entry nt b1)))
+              (is (empty? (k/pages nt))))
+            (k/close! nt))
+          (testing "a second sync of the same part copies nothing"
+            (is (= {} (:added (sync! from to actors {:select (select-by actors "label:org=a")})))))
+          (testing "syncing the rest afterwards adds the other organisation and the link across"
+            (is (= {:link 1 :revision 1} (:added (sync! from to actors {:select (select-by actors "label:org=b|label:org=a")}))))))))))
+
+(deftest a-selector-checks-only-the-records-it-copies
+  (when-let [{:keys [from actors b1]} (organisations :files)]
+    (let [d (io/file (:dir from) "entries" b1 "revisions")]
+      (doseq [^java.io.File s (.listFiles d) :when (str/ends-with? (.getName s) ".sig")] (.delete s))
+      (is (= ["the record carries no signature"]
+             (refused (sync! from (place :files "whole") actors))))
+      (is (= {:link 1 :observation 1 :revision 3}
+             (:added (sync! from (place :files "part") actors {:select (select-by actors "label:org=a")}))))
+      (testing "a picked entry with a bad record still refuses the sync"
+        (is (= ["the record carries no signature"]
+               (refused (sync! from (place :files "b") actors {:select (select-by actors "label:org=b")}))))))))
+
+(deftest a-selector-leaves-retired-entries-unless-it-names-them
+  (when-let [{:keys [from key actors a2]} (organisations :files)]
+    (let [nb (k/notebook (assoc from :actors actors :signing :required))]
+      (k/retire! nb a2 {:base (:revision (k/entry nb a2)) :reason "a duplicate written by mistake"
+                        :actor "claude" :key key})
+      (k/close! nb))
+    (is (= 1 (:selected (sync! from (place :files "live") actors {:select (select-by actors "label:org=a")}))))
+    (is (= 1 (:selected (sync! from (place :files "retired") actors {:select (select-by actors "label:org=a retired")}))))))
+
+(deftest the-command-line-syncs-the-part-a-selector-picks
+  (when-let [{:keys [from actors a1 a2]} (organisations :files)]
+    (let [run (fn [args] (#'cli/run-sync {"KAJERO_ACTORS" actors} (#'cli/parse (cons "sync" args))))
+          to (place :files "to")]
+      (is (= {:link 1 :observation 1 :revision 3}
+             (:added (run [(:dir from) (:dir to) "--selector" "label:org=a"]))))
+      (let [nt (k/notebook (assoc to :actors actors))]
+        (is (= #{a1 a2} (set (map :entry (k/search nt "")))))
+        (k/close! nt))
+      (testing "a selector naming what a bare store does not keep is refused before TO is created"
+        (doseq [[i s] (map-indexed vector ["never-returned" "not missing-records" "label:org=a|missing-records"
+                                           "returned-unopened=4"])]
+          (let [other (place :files (str "refused-" i))]
+            (is (= :kajero/bad-selector
+                   (:reason (ex-data (try (run [(:dir from) (:dir other) "--selector" s]) nil
+                                          (catch clojure.lang.ExceptionInfo e e))))))
+            (is (not (.exists (io/file (:dir other))))))))
+      (testing "a selector that does not compile is refused"
+        (is (= :select/bad-term
+               (:reason (ex-data (try (run [(:dir from) (:dir to) "--selector" "label:"]) nil
+                                      (catch clojure.lang.ExceptionInfo e e))))))))))

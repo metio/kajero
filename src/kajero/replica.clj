@@ -68,14 +68,14 @@
 
     :else (when (not= key h) "the stored hash is not the record's hash")))
 
-(defn examine
-  "Every record of `store` as {:kind :key :hash :record :verdict} with
-   :problem when it must not be vouched for: unreadable, a name that does
-   not fit, a signature that does not verify against the actors file of
-   `verifier`, or - unless :allow-unsigned? - no signature at all."
-  [s verifier {:keys [allow-unsigned?]}]
+(defn examine-items
+  "Every item of a store/listing as {:kind :key :hash :record :verdict}
+   with :problem when it must not be vouched for: unreadable, a name that
+   does not fit, a signature that does not verify against the actors file
+   of `verifier`, or - unless :allow-unsigned? - no signature at all."
+  [items verifier {:keys [allow-unsigned?]}]
   (let [reg (verify/registry verifier)]
-    (vec (for [{:keys [kind key record error] :as item} (store/listing s)]
+    (vec (for [{:keys [kind key record error] :as item} items]
            (if error
              {:kind kind :key key :problem (str "the record can not be read: " error)}
              (let [h (record/hash-of record)
@@ -87,6 +87,31 @@
                            nil))]
                (cond-> {:kind kind :key key :hash h :record record :verdict v}
                  p (assoc :problem p))))))))
+
+(defn examine
+  "Every record of `store`, examined as examine-items examines them."
+  [s verifier opts]
+  (examine-items (store/listing s) verifier opts))
+
+(defn belongs?
+  "Whether the record of `kind` travels with the entries `chosen`: a
+   revision or observation of one of them, or a link between two of them.
+   Pages are named selectors over the whole notebook, so none travels
+   with a part of it."
+  [chosen kind rec]
+  (case kind
+    (:revision :observation) (contains? chosen (:entry rec))
+    :link (and (contains? chosen (:source rec)) (contains? chosen (:target rec)))
+    false))
+
+(defn- chosen-items
+  "The items of a listing a sync with :select considers, and the entries
+   `select` picked from them: the records belonging to those entries -
+   see belongs? - and every unreadable item, which names no entry it could
+   be told apart by and so refuses the sync as it would a whole one."
+  [items select]
+  (let [chosen (set (select (store/snapshot items)))]
+    [chosen (filterv (fn [{:keys [kind record]}] (or (nil? record) (belongs? chosen kind record))) items)]))
 
 (defn problem-report
   "The problems of `examined` as a report lists them."
@@ -187,13 +212,23 @@
    refused with :kajero/layout-1. With :parallelism n above 1, the records
    of one level - see levels - are put n at a time, which only a `to`
    whose put! is safe to call from several threads may be given (see
-   put-levels)."
-  [from to verifier {:keys [dry-run? parallelism] :as opts}]
+   put-levels).
+
+   :select, a function of a read-only store - see store/snapshot - to
+   entry ids, copies a part: the entries it picks from the records `from`
+   holds, with their revisions, observations and signatures, and the links
+   whose source and target it both picks. Only those records are checked
+   and counted, and the report carries how many entries were picked as
+   :selected."
+  [from to verifier {:keys [dry-run? parallelism select] :as opts}]
   (when (= 1 (store/layout to))
     (throw (ex-info "the receiving notebook names revisions by :seq; run kajero store migrate on it first"
                     {:reason :kajero/layout-1})))
-  (let [examined (examine from verifier opts)
-        {:keys [problems] :as report} (problem-report examined)]
+  (let [items (store/listing from)
+        [chosen items] (if select (chosen-items items select) [nil items])
+        examined (examine-items items verifier opts)
+        {:keys [problems] :as report} (problem-report examined)
+        report (cond-> report select (assoc :selected (count chosen)))]
     (if (pos? (long problems))
       (with-meta (assoc report :refused true :dry-run? (boolean dry-run?)
                         :added {} :signed 0 :forked [])
@@ -208,15 +243,16 @@
             results (if dry-run? (mapv put todo) (put-levels parallelism put todo))
             added (frequencies (keep (fn [[kind r]] (when (= :added r) kind)) results))
             touched (into (sorted-set) (keep (fn [[kind _ rec]] (when (= :revision kind) (:entry rec)))) results)]
-        {:examined (count examined)
-         :added (into (sorted-map) added)
-         :signed (count (filter #(= :signed (second %)) results))
-         :present (- (count examined) (count results))
-         :forked (if dry-run?
-                   []
-                   (filterv #(revs/forked? (store/heads to %)) touched))
-         :dry-run? (boolean dry-run?)
-         :refused false}))))
+        (cond-> {:examined (count examined)
+                 :added (into (sorted-map) added)
+                 :signed (count (filter #(= :signed (second %)) results))
+                 :present (- (count examined) (count results))
+                 :forked (if dry-run?
+                           []
+                           (filterv #(revs/forked? (store/heads to %)) touched))
+                 :dry-run? (boolean dry-run?)
+                 :refused false}
+          select (assoc :selected (count chosen)))))))
 
 (def ^:private checkpoint-name #"[0-9A-Za-z]+-[0-9a-f]+\.checkpoint")
 

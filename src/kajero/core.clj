@@ -878,6 +878,35 @@
   [nb n]
   (search nb "" {:limit n}))
 
+(defn check-bare-selector!
+  "`selector` when it can pick entries of a bare store, which keeps no
+   usage counts and no checkpoint: it compiles - see kajero.select - and
+   names no never-returned, returned-unopened or missing-records term,
+   anywhere, which is refused with :kajero/bad-selector."
+  [selector]
+  (select/compile selector)
+  (let [alternatives (mapcat #(str/split % #"\|") (str/split (str/trim (str selector)) #"\s+"))]
+    (when (or (select/reads-usage? selector) (some #{"missing-records"} alternatives))
+      (refuse! :kajero/bad-selector
+               (str "a selector over a bare store can not read usage counts or checkpoints: "
+                    "never-returned, returned-unopened and missing-records name nothing there")
+               {:selector selector})))
+  selector)
+
+(defn selected-entries
+  "The ids of the entries of the bare store `s` that `selector` picks, as
+   search picks them in a notebook over `s` whose signatures are judged
+   against the actors file `actors`: retired entries only when the
+   selector names `retired`. The selector must pass check-bare-selector!."
+  [s actors selector]
+  (check-bare-selector! selector)
+  (let [nb {:store s
+            :derived (derived/caches)
+            :verifier (verify/verifier actors)
+            :actors actors
+            :citations (atom nil)}]
+    (into #{} (map :entry) (search nb selector))))
+
 (defn search!
   "The search, counting that it returned its entries, for `session` when
    there is one - see kajero.usage. A selector naming no term, or reading

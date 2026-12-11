@@ -1161,6 +1161,32 @@ layout 2; a layout-1 `FROM` syncs into it as usual. The report names how
 many records of each kind were added, how many signatures were added to
 records `TO` held unsigned, and the entries that are forked afterwards.
 
+### Copying part of a notebook
+
+`--selector` copies only the entries a [selector](#selectors) picks in
+`FROM`, so one notebook splits into several - one per organisation, say -
+without a tool of its own:
+
+```sh
+kajero sync ~/notes ~/notes-metio --selector 'label:project=metio' --dry-run
+kajero sync ~/notes ~/notes-metio --selector 'label:project=metio'
+```
+
+The selector picks entries as a search does, by their current revisions,
+and each picked entry travels whole: every revision of it, every
+observation of it and the links between two picked entries, each with its
+signature. A link to an entry the selector leaves out stays behind, and so
+do pages, which are selectors over the whole notebook, and checkpoints,
+which cover records the part leaves out. Only the records that travel are
+checked, so a record of an entry left behind does not refuse the sync; a
+record that can not be read names no entry and refuses it as before.
+Retired entries travel only with a selector that names `retired`, so a
+split that keeps them runs a second sync with `retired` added. The report
+carries how many entries were picked as `:selected`. A selector can not use
+`never-returned`, `returned-unopened` or `missing-records`, since the usage
+counts and checkpoints they read belong to a running notebook, not to its
+records.
+
 A flat-file notebook in git also replicates with `git pull` and `git push`,
 since two copies never write the same file with different bytes.
 
