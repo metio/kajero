@@ -6,6 +6,7 @@
    token, a session, a form, a reference, a search, a label count, a
    citation rank, a rate limit, a cache."
   (:require [cheshire.core :as json]
+            [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [kajero.auth :as auth]
@@ -178,7 +179,7 @@
           nb (k/notebook {:dir (str d "/notes") :actors actors :signing :required})
           {:keys [token]} (tokens/issue! store {:actor "claude" :key key :actors actors})
           env {"KAJERO_MCP_TOKENS" store "KAJERO_ACTORS" actors "KAJERO_ACTOR" "claude" "KAJERO_KEY" key}]
-      {:name nb-name :nb nb :token token :key key :actors actors
+      {:name nb-name :nb nb :token token :key key :actors actors :dir (str d "/notes")
        :writer {:actor "claude" :key key}
        :mcp (web/mcp-config nb #(get env %))})))
 
@@ -320,10 +321,50 @@
       (let [[[hit]] (tool s "/n/alpha/mcp" (:token a) "kajero_search" {:selector "~zebra"})]
         (is (= 1 (get hit "citations")) "a citation within alpha counts")))))
 
+(defn- climb
+  "The relative path from the entries/ of the flat-file notebook `from`
+   to the directory of the entry `id` in the notebook `to`."
+  [from to id]
+  (str (.relativize (path-of (str (:dir from) "/entries")) (path-of (str (:dir to) "/entries/" id)))))
+
+(defn- files-below
+  "The paths of every file below `dir`, sorted."
+  [dir]
+  (->> (file-seq (io/file dir)) (filter #(.isFile ^java.io.File %)) (map str) sort vec))
+
 (defn- page
   "The response of `s` to a GET of `path`."
   [s path & [query]]
   (route s {:path path :query query}))
+
+(deftest a-relative-entry-id-never-climbs-into-another-notebook
+  (when-let [{:keys [a b] :as s} (two)]
+    (let [[written] (tool s "/n/alpha/mcp" (:token a) "kajero_write"
+                          {:title "Alpha secret: the vault code" :body "classified" :labels {"kind" "fact"}})
+          id (get written "entry")
+          rev (get written "revision")
+          ref (climb b a id)
+          before (files-below (str (:dir a) "/entries"))
+          beta (fn [t args] (tool s "/n/beta/mcp" (:token b) t args))]
+      ;; the path resolves only through a beta/entries/ that exists
+      (beta "kajero_write" {:title "Beta note" :labels {"kind" "fact"}})
+      (is (str/starts-with? ref ".."))
+      (is (.isDirectory (io/file (:dir b) "entries" ref)) "the path does reach alpha's entry from beta")
+      (testing "kajero_history"
+        (let [[v err?] (beta "kajero_history" {:entry ref})]
+          (is err?)
+          (is (not (str/includes? (pr-str v) "vault")))))
+      (testing "kajero_observe"
+        (let [[v err?] (beta "kajero_observe" {:entry ref :revision rev :outcome "held" :evidence ["checked"]})]
+          (is err?)
+          (is (not (str/includes? (pr-str v) "vault")))))
+      (testing "the history page"
+        (let [r (page s (str "/n/beta/e/" (str/replace ref "/" "%2F") "/history.edn"))]
+          (is (= 400 (:status r)))
+          (is (not (str/includes? (str (:body r)) "vault")))))
+      (is (= before (files-below (str (:dir a) "/entries"))) "nothing was written into alpha")
+      (let [[e] (tool s "/n/alpha/mcp" (:token a) "kajero_get" {:entry id})]
+        (is (zero? (get-in e ["standing" "held"])))))))
 
 (deftest pages-and-edn-reads-never-cross-notebooks
   (when-let [{:keys [a] :as s} (two)]
