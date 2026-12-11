@@ -343,11 +343,26 @@
         a (write! nb "CoreDNS caches answers")
         session (binding [k/*now* t0] (k/start-session! nb))]
     (binding [k/*now* t0]
-      (is (= [a] (map #(get % "entry") (mcp-call nb session "kajero_search" {:selector "coredns"}))))
+      (is (= [a] (map #(get % "entry") (get (mcp-call nb session "kajero_search" {:selector "coredns"}) "entries"))))
       (is (= a (get (mcp-call nb session "kajero_get" {:entry (subs a 0 8)}) "entry"))))
     (is (= {:returned 1 :opened 1 :opened-after-return 1} (day-counts nb a)))
-    (is (= [a] (map #(get % "entry") (mcp-call nb session "kajero_search" {:selector "never-returned=2026-11-26"})))
+    (is (= [a] (map #(get % "entry") (get (mcp-call nb session "kajero_search" {:selector "never-returned=2026-11-26"}) "entries")))
         "the selector terms reach MCP")))
+
+(deftest an-mcp-search-counts-only-the-entries-of-its-page
+  (let [nb (sqlite)
+        a (write! nb "CoreDNS caches answers")
+        b (write! nb "CoreDNS forwards to the resolver")
+        session (binding [k/*now* t0] (k/start-session! nb))
+        page (binding [k/*now* t0] (mcp-call nb session "kajero_search" {:selector "coredns" :limit 1}))
+        [shown] (map #(get % "entry") (get page "entries"))
+        unshown (first (disj #{a b} shown))]
+    (is (string? (get page "next_cursor")))
+    (is (= 1 (:returned (day-counts nb shown))))
+    (is (nil? (:returned (day-counts nb unshown))) "an entry of a later page is not returned yet")
+    (binding [k/*now* t0]
+      (mcp-call nb session "kajero_search" {:selector "coredns" :limit 1 :cursor (get page "next_cursor")}))
+    (is (= 1 (:returned (day-counts nb unshown))))))
 
 (defn- tool-body
   "The text of a tools/call request calling tool with args."
@@ -418,7 +433,7 @@
         a (write! nb "Etherpad runs in the lernraum namespace")
         session (binding [k/*now* t0] (k/start-session! nb))]
     (binding [k/*now* t0]
-      (is (empty? (mcp-call nb session "kajero_search" {:selector "wiki"})))
+      (is (empty? (get (mcp-call nb session "kajero_search" {:selector "wiki"}) "entries")))
       (is (contains? (mcp-call nb session "kajero_observe" {:entry a :outcome "missed" :selector "wiki"
                                                             :evidence ["found by label"]})
                      "observation"))

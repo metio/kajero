@@ -114,7 +114,7 @@
 (deftest data-terms-over-mcp
   (let [nb (notebook)
         {:keys [dns]} (fixture nb)
-        [r] (mcp/call-tool nb {:actor "claude"} "kajero_search" {"selector" "data:domain=pad.example.org"})]
+        {[r] :entries} (mcp/call-tool nb {:actor "claude"} "kajero_search" {"selector" "data:domain=pad.example.org"})]
     (is (= dns (:entry r)))
     (is (= [(nth readings 2)] (:rows r)))))
 

@@ -98,8 +98,11 @@
     (->> views
          (filter (comp pred row-of))
          (map ranked)
-         (sort (fn [x y] (let [by-rank (compare (:rank y 0) (:rank x 0))]
-                           (if (zero? by-rank) (compare (:at y) (:at x)) by-rank))))
+         (sort (fn [x y] (let [by-rank (compare (:rank y 0) (:rank x 0))
+                               by-at (compare (:at y) (:at x))]
+                           (cond (not (zero? by-rank)) by-rank
+                                 (not (zero? by-at)) by-at
+                                 :else (compare (:entry x) (:entry y))))))
          (mapv (fn [v]
                  (-> (select-keys v [:entry :revision :title :labels :at :standing :signature :score :citations :rank :matches])
                      (cond-> (:retired v) (assoc :retired (:retired v))

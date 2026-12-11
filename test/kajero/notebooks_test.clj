@@ -265,11 +265,11 @@
           beta (fn [t args] (tool s "/n/beta/mcp" (:token b) t args))]
       (is (string? id))
       (testing "searching"
-        (is (empty? (first (beta "kajero_search" {:selector "~vault"}))))
-        (is (empty? (first (beta "kajero_search" {:selector "label:team=red"}))))
-        (is (empty? (first (beta "kajero_search" {:selector (str "link=" id)}))))
-        (is (empty? (first (beta "kajero_search" {:selector ""}))))
-        (is (= 1 (count (first (tool s "/n/alpha/mcp" (:token a) "kajero_search" {:selector "~vault"}))))))
+        (is (empty? (get (first (beta "kajero_search" {:selector "~vault"})) "entries")))
+        (is (empty? (get (first (beta "kajero_search" {:selector "label:team=red"})) "entries")))
+        (is (empty? (get (first (beta "kajero_search" {:selector (str "link=" id)})) "entries")))
+        (is (empty? (get (first (beta "kajero_search" {:selector ""})) "entries")))
+        (is (= 1 (count (get (first (tool s "/n/alpha/mcp" (:token a) "kajero_search" {:selector "~vault"})) "entries")))))
       (testing "reading by id or prefix"
         (doseq [ref [id prefix]]
           (let [[v err?] (beta "kajero_get" {:entry ref})]
@@ -313,12 +313,12 @@
       (dotimes [i 3]
         (tool s "/n/beta/mcp" (:token b) "kajero_write"
               {:title (str "Citer " i) :body (str "see [[" target "]] and [[" (subs target 0 8) "]]") :labels {"kind" "fact"}}))
-      (let [[[hit]] (tool s "/n/alpha/mcp" (:token a) "kajero_search" {:selector "~zebra"})]
+      (let [[{[hit] "entries"}] (tool s "/n/alpha/mcp" (:token a) "kajero_search" {:selector "~zebra"})]
         (is (= target (get hit "entry")))
         (is (zero? (get hit "citations")) "beta's references to the id count nothing in alpha"))
       (tool s "/n/alpha/mcp" (:token a) "kajero_write"
             {:title "Alpha citer" :body (str "see [[" target "]]") :labels {"kind" "fact"}})
-      (let [[[hit]] (tool s "/n/alpha/mcp" (:token a) "kajero_search" {:selector "~zebra"})]
+      (let [[{[hit] "entries"}] (tool s "/n/alpha/mcp" (:token a) "kajero_search" {:selector "~zebra"})]
         (is (= 1 (get hit "citations")) "a citation within alpha counts")))))
 
 (defn- climb

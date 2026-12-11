@@ -810,6 +810,26 @@
                 data-terms (assoc :rows (dq/matching (:data rev) data-terms)))
         (assoc :summary (first-line (:body rev))))))
 
+(defn- page-key
+  "Where a ranked entry stands among the results of a search: its rank,
+   the time of its current revision and its id."
+  [{:keys [facts at] :as scored}]
+  {:rank (:rank scored 0) :at at :entry (:id facts)})
+
+(defn- order
+  "The order of search results by their page-key: the highest rank first,
+   equal ranks most recently changed first, and equal times by entry id,
+   so that every result has one place and a page can start after any of
+   them."
+  [x y]
+  (let [by-rank (compare (:rank y) (:rank x))]
+    (if (zero? by-rank)
+      (let [by-at (compare (:at y) (:at x))]
+        (if (zero? by-at) (compare (:entry x) (:entry y)) by-at))
+      by-rank)))
+
+(declare search-page)
+
 (defn search
   "Summaries of the entries the selector picks. With text terms, each
    summary carries its term :score - see kajero.rank - the number of
@@ -830,47 +850,65 @@
    standing, signature and matches only for the entries returned; :limit
    returns the first that many. Every signature a term judges, and every
    signature a summary shows, is judged under the actors file read once
-   for the search."
+   for the search. search-page answers the same results a page at a time."
   ([nb selector] (search nb selector nil))
   ([nb selector {:keys [limit]}]
-   (let [retired? (select/names? selector "retired")
-         pred (select/compile selector)
-         fields (select-keys row-fields (cond-> (select/reads pred) (not retired?) (conj :retired?)))
-         missing (when (contains? fields :missing-records?)
-                   (or (some-> (missing-records nb) (->> (into #{} (mapcat :entries))))
-                       (refuse! :kajero/warming-up
-                                (str "missing-records is pending: the notebook is still comparing its records "
-                                     "with the latest checkpoint; ask again once kajero_checkpoint reports the warm-up ready")
-                                {})))
-         fields (cond-> fields missing (assoc :missing-records? (fn [{:keys [id]}] (contains? missing id))))
-         counts (when (select/reads-usage? selector) (usage/counts (:usage nb)))
-         terms (select/text-terms selector)
-         compiled (when (seq terms) (rank/compile-terms terms))
-         data-terms (not-empty (select/data-terms selector))
-         reg (registry nb)
-         at (now)
-         matched (into []
-                       (keep (fn [id]
-                               (let [f (facts nb reg at counts id (current nb id))
-                                     r (row fields f)]
-                                 (when (and (or retired? (not (:retired? r))) (pred r))
-                                   f))))
-                       (entry-ids nb))
-         cited (when (seq terms) (citations nb))
-         scored (mapv (fn [{:keys [id rev hash] :as f}]
-                        (if (seq terms)
-                          (let [text (derived/search-text (:derived nb) @hash rev)
-                                score (rank/score-compiled text compiled)
-                                n (get cited id 0)]
-                            {:facts f :at (:at rev) :text text :score score :citations n
-                             :rank (+ score (cite/boost n))})
-                          {:facts f :at (:at rev)}))
-                      matched)]
-     (->> scored
-          (sort (fn [x y] (let [by-rank (compare (:rank y 0) (:rank x 0))]
-                            (if (zero? by-rank) (compare (:at y) (:at x)) by-rank))))
-          (#(if limit (take limit %) %))
-          (mapv #(summary (:facts %) terms compiled data-terms %))))))
+   (:entries (search-page nb selector {:limit limit}))))
+
+(defn search-page
+  "One page of the summaries search gives for `selector`: at most `limit`
+   of them (all with a nil limit), starting after the result whose
+   page-key is `after`, or with the first without one. Answers
+   {:entries summaries :next key}, :next being the page-key of the last
+   summary when more results follow, so that it is the `after` of the
+   next page. A page starts after a key, never at an offset, so an entry
+   written or retired between two pages neither repeats a result already
+   returned nor skips one of the next page. An entry whose rank or time
+   changes between two pages can move across the key; a reader that needs
+   one consistent answer reads the pages again.
+
+   Every match is ranked, since the order needs them all, but only the
+   summaries of the page are built."
+  [nb selector {:keys [limit after]}]
+  (let [retired? (select/names? selector "retired")
+        pred (select/compile selector)
+        fields (select-keys row-fields (cond-> (select/reads pred) (not retired?) (conj :retired?)))
+        missing (when (contains? fields :missing-records?)
+                  (or (some-> (missing-records nb) (->> (into #{} (mapcat :entries))))
+                      (refuse! :kajero/warming-up
+                               (str "missing-records is pending: the notebook is still comparing its records "
+                                    "with the latest checkpoint; ask again once kajero_checkpoint reports the warm-up ready")
+                               {})))
+        fields (cond-> fields missing (assoc :missing-records? (fn [{:keys [id]}] (contains? missing id))))
+        counts (when (select/reads-usage? selector) (usage/counts (:usage nb)))
+        terms (select/text-terms selector)
+        compiled (when (seq terms) (rank/compile-terms terms))
+        data-terms (not-empty (select/data-terms selector))
+        reg (registry nb)
+        at (now)
+        matched (into []
+                      (keep (fn [id]
+                              (let [f (facts nb reg at counts id (current nb id))
+                                    r (row fields f)]
+                                (when (and (or retired? (not (:retired? r))) (pred r))
+                                  f))))
+                      (entry-ids nb))
+        cited (when (seq terms) (citations nb))
+        scored (mapv (fn [{:keys [id rev hash] :as f}]
+                       (if (seq terms)
+                         (let [text (derived/search-text (:derived nb) @hash rev)
+                               score (rank/score-compiled text compiled)
+                               n (get cited id 0)]
+                           {:facts f :at (:at rev) :text text :score score :citations n
+                            :rank (+ score (cite/boost n))})
+                         {:facts f :at (:at rev)}))
+                     matched)
+        sorted (sort-by page-key order scored)
+        from (if after (drop-while #(not (neg? (order after (page-key %)))) sorted) sorted)
+        [page more] (if limit (split-at limit from) [from nil])
+        page (vec page)]
+    {:entries (mapv #(summary (:facts %) terms compiled data-terms %) page)
+     :next (when (and (seq page) (seq more)) (page-key (peek page)))}))
 
 (defn recent
   "The `n` most recently changed entries that are not retired, summarised
@@ -919,6 +957,15 @@
     (when (select/retrieval? selector)
       (usage/searched! (:usage nb) session (mapv :entry results) (now)))
     results))
+
+(defn search-page!
+  "The page search-page gives, counting as search! counts that it returned
+   the entries of that page."
+  [nb session selector opts]
+  (let [page (search-page nb selector opts)]
+    (when (select/retrieval? selector)
+      (usage/searched! (:usage nb) session (mapv :entry (:entries page)) (now)))
+    page))
 
 (defn open!
   "The entry, as `entry` reads it, counting that it was read and whether a

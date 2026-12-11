@@ -633,7 +633,7 @@
                         id (:entry written)
                         _ (check! (string? id) "MCP kajero_write wrote entry" id)
                         found (tool url token session 4 "kajero_search" {:selector "label:system=smoke ~smoke"})
-                        _ (check! (= [id] (map :entry found)) "MCP kajero_search found it")
+                        _ (check! (= [id] (map :entry (:entries found))) "MCP kajero_search found it")
                         got (tool url token session 5 "kajero_get" {:entry id})]
                     (check! (and (= "verified" (:signature got)) (= (:actor agent) (:actor got)))
                             "MCP kajero_get reads it as verified, written by" (:actor got))
