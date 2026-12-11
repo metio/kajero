@@ -5,7 +5,10 @@
 
    A record is a map of plain data. Its canonical form prints every map with
    sorted keys, so the same record always gives the same bytes, the same
-   hash and a signature that verifies wherever the bytes are read. The
+   hash and a signature that verifies wherever the bytes are read; and the
+   order keeps every key apart, so two different records never give the
+   same bytes. A record holding two keys that print alike, which only
+   ##NaN can do, has no canonical form and is refused. The
    text is printed by kajero.print under fixed print settings, so the
    bytes do not depend on the thread or process that prints them."
   (:require [briko.digest :as digest]
@@ -19,11 +22,96 @@
    can never pass as a tik event signature and the reverse."
   "kajero")
 
+(defn- kind
+  "The group a value sorts in before its own order applies: nil first,
+   then every number, then each kind of collection and each other class by
+   name. Collections group by kind rather than class, so a key sorts the
+   same whether it was read as an array map or built as a hash map."
+  ^String [x]
+  (cond
+    (nil? x) "0"
+    (number? x) "1"
+    (map? x) "map"
+    (set? x) "set"
+    (vector? x) "vector"
+    (sequential? x) "seq"
+    :else (.getName (class x))))
+
+(defn- infinite-or-nan?
+  [x]
+  (or (and (instance? Double x) (or (Double/isNaN x) (Double/isInfinite x)))
+      (and (instance? Float x) (or (Float/isNaN x) (Float/isInfinite x)))))
+
+(defn- number-tier
+  "Where a number lies on the line: -Infinity, finite, +Infinity, NaN."
+  ^long [x]
+  (cond
+    (not (infinite-or-nan? x)) 1
+    (Double/isNaN (double x)) 3
+    (pos? (double x)) 2
+    :else 0))
+
+(defn- number-order
+  "Numbers by exact value, then by class and printed form. compare ranks
+   1, 1.0 and 1M as equal and ##NaN as equal to every number; this order
+   keeps each of them apart and ranks NaN above +Infinity, so it is total.
+   It agrees with compare wherever compare answers non-zero, because
+   rounding to a double never reverses the order of two values."
+  [a b]
+  (let [ta (number-tier a) tb (number-tier b)
+        c (cond
+            (not= ta tb) (compare ta tb)
+            (= 1 ta) (compare (rationalize a) (rationalize b))
+            :else 0)]
+    (if (zero? c)
+      (let [c (compare (.getName (class a)) (.getName (class b)))]
+        (if (zero? c) (compare (str a) (str b)) c))
+      c)))
+
+(declare canonical canonical-order)
+
+(defn- seq-order
+  "Sequences by length, then element by element, as vectors compare."
+  [a b]
+  (let [c (compare (count a) (count b))]
+    (if (zero? c)
+      (or (some #(when-not (zero? %) %) (map canonical-order a b)) 0)
+      c)))
+
+(defn- canonical-order
+  "The total order canonical sorts map keys and set members by. It agrees
+   with compare wherever compare orders two values, so a record that
+   sorted under compare keeps its bytes; and it orders the values compare
+   ranks as equal although they differ, and values of kinds compare can
+   not mix, so no two keys collapse into one and sorting never throws."
+  [a b]
+  (if (and (identical? (class a) (class b)) (or (keyword? a) (string? a)))
+    (compare a b)
+    (let [ka (kind a) kb (kind b)]
+      (if (not= ka kb)
+        (compare ka kb)
+        (case ka
+          "0" 0
+          "1" (number-order a b)
+          ("vector" "seq") (seq-order a b)
+          ("map" "set") (compare (kp/edn-str (canonical a)) (kp/edn-str (canonical b)))
+          (if (instance? Comparable a)
+            (compare a b)
+            (compare (kp/edn-str a) (kp/edn-str b))))))))
+
+(defn- sorted-or-refuse
+  "`sorted`, the sorted form of `x`, when it kept every entry of `x`."
+  [x sorted]
+  (when (< (count sorted) (count x))
+    (throw (ex-info "the record has two map keys or set members that print alike, so it has no canonical form"
+                    {:type ::no-canonical-form})))
+  sorted)
+
 (defn- canonical
   [x]
   (cond
-    (map? x) (into (sorted-map) (update-vals x canonical))
-    (set? x) (into (sorted-set) (map canonical x))
+    (map? x) (sorted-or-refuse x (into (sorted-map-by canonical-order) (update-vals x canonical)))
+    (set? x) (sorted-or-refuse x (into (sorted-set-by canonical-order) (map canonical x)))
     (sequential? x) (mapv canonical x)
     :else x))
 
