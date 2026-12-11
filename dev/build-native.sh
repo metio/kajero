@@ -31,6 +31,11 @@
 # a cap of 128 MB, but 128 MB ran out on a search whose selector picks most
 # of a notebook of 1500 entries.
 #
+# An OutOfMemoryError ends the binary with exit code 3. kajero catches
+# every Throwable a request throws and answers it as an internal error, so
+# a process whose heap ran out would otherwise stay up and answer -32603
+# to every request after it; exiting lets the service manager restart it.
+#
 # NATIVE_IMAGE_OPTS adds options, such as -Ob for a quicker build while
 # developing, or --gc=G1.
 set -eu
@@ -58,6 +63,7 @@ native-image \
   --initialize-at-build-time=org.commonmark \
   -H:+UnlockExperimentalVMOptions -H:-ParseRuntimeOptions -H:-UnlockExperimentalVMOptions \
   -R:MaxHeapSize=512m \
+  -R:+ExitOnOutOfMemoryError \
   -J-Xmx6g \
   ${NATIVE_IMAGE_OPTS:-}
 

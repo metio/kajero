@@ -17,3 +17,10 @@
 (deftest the-binary-parses-no-runtime-options
   (is (str/includes? script "-H:-ParseRuntimeOptions"))
   (is (not (re-find #"-H:\+ParseRuntimeOptions" script))))
+
+(deftest the-binary-exits-when-its-heap-runs-out
+  ;; The request boundaries answer any Throwable as an internal error, so
+  ;; without the option a process whose heap ran out stays up and fails
+  ;; every request after it instead of being restarted.
+  (is (= ["-R:+ExitOnOutOfMemoryError"] (re-seq #"-R:[+-]ExitOnOutOfMemoryError" script)))
+  (is (str/includes? (slurp "README.md") "it exits with code 3 when that heap runs out")))
