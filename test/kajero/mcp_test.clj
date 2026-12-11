@@ -88,7 +88,7 @@
         short (subs entry 0 8)]
     (testing "every tool that takes an entry resolves the eight characters prose quotes"
       (is (= entry (get (:value (call nb "kajero_get" {:entry short})) "entry")))
-      (is (seq (:value (call nb "kajero_history" {:entry short}))))
+      (is (seq (get (:value (call nb "kajero_history" {:entry short})) "records")))
       (is (false? (:error? (call nb "kajero_revise" {:entry short :base revision :body "b"}))))
       (is (false? (:error? (call nb "kajero_observe" {:entry short :outcome "held"})))))
     (testing "a prefix below four characters is not an id"
@@ -218,14 +218,14 @@
 (deftest a-search-without-limit-answers-the-default-page
   (let [nb (notebook)]
     (dotimes [i 4] (call nb "kajero_write" {:title (str "Fact " i) :labels {"kind" "fact"}}))
-    (with-redefs [mcp/search-limits {:default 3 :max 4}]
+    (with-redefs [mcp/page-limits {:default 3 :max 4}]
       (let [{:strs [entries next_cursor]} (:value (call nb "kajero_search" {:selector "label:kind=fact"}))]
         (is (= 3 (count entries)))
         (is (string? next_cursor)))
       (is (= 4 (count (get (:value (call nb "kajero_search" {:selector "label:kind=fact" :limit 4})) "entries"))))
       (is (= "bad-limit" (get (:value (call nb "kajero_search" {:selector "" :limit 5})) "refused"))))
-    (is (= 100 (:default mcp/search-limits)))
-    (is (= 500 (:max mcp/search-limits)))))
+    (is (= 100 (:default mcp/page-limits)))
+    (is (= 500 (:max mcp/page-limits)))))
 
 (deftest a-search-refuses-a-limit-or-cursor-it-cannot-take
   (let [nb (notebook)]
@@ -245,6 +245,122 @@
           (let [{:keys [error? value]} (call nb "kajero_search" {:selector "label:kind=fact" :cursor bad})]
             (is (true? error?) bad)
             (is (= "bad-cursor" (get value "refused")) bad)))))))
+
+(defn- every-page
+  "Every page of `tool` called with `args` at `limit`, following each
+   next_cursor: the value `of` reads from each page, in order."
+  [nb tool args limit of]
+  (loop [args (assoc args :limit limit) acc []]
+    (let [{:keys [error? value]} (call nb tool args)
+          _ (is (false? error?) (pr-str value))
+          acc (conj acc (of value))]
+      (if-let [c (get value "next_cursor")]
+        (recur (assoc args :cursor c) acc)
+        acc))))
+
+(deftest a-history-pages-its-records-oldest-first
+  (let [nb (notebook)
+        {{:strs [entry revision]} :value} (call nb "kajero_write" {:title "Paged history" :labels {"kind" "fact"}})
+        other (get-in (call nb "kajero_write" {:title "Other" :labels {"kind" "fact"}}) [:value "entry"])]
+    (is (string? (reduce (fn [base i]
+                           (get-in (call nb "kajero_revise" {:entry entry :base base :body (str "body " i)}) [:value "revision"]))
+                         revision (range 3)))
+        "every revision lands on the one before")
+    (dotimes [i 2] (call nb "kajero_observe" {:entry entry :outcome "held" :evidence [(str "check " i)]}))
+    (call nb "kajero_link" {:source other :type "see-also" :target entry})
+    (let [whole (mapv :hash (k/history nb entry))
+          paged (every-page nb "kajero_history" {:entry entry} 3 #(mapv (fn [r] (get r "hash")) (get % "records")))]
+      (is (= 7 (count whole)) "four revisions, two observations and a link")
+      (is (= [3 3 1] (map count paged)))
+      (is (= whole (vec (apply concat paged))) "the pages in turn are the whole history"))
+    (is (= 7 (count (get (:value (call nb "kajero_history" {:entry entry})) "records")))
+        "a call without limit answers the default page")
+    (let [c (get-in (call nb "kajero_history" {:entry entry :limit 1}) [:value "next_cursor"])]
+      (is (string? c))
+      (testing "a cursor belongs to its entry and its tool"
+        (is (= "bad-cursor" (get-in (call nb "kajero_history" {:entry other :cursor c}) [:value "refused"])))
+        (is (= "bad-cursor" (get-in (call nb "kajero_labels" {:cursor c}) [:value "refused"])))
+        (is (= "bad-cursor" (get-in (call nb "kajero_search" {:selector "" :cursor c}) [:value "refused"]))))
+      (testing "the eight-character id takes the cursor of the full id"
+        (is (false? (:error? (call nb "kajero_history" {:entry (subs entry 0 8) :cursor c}))))))
+    (doseq [limit [0 501]]
+      (is (= "bad-limit" (get-in (call nb "kajero_history" {:entry entry :limit limit}) [:value "refused"]))))))
+
+(deftest labels-page-by-key-and-value
+  (let [nb (notebook)]
+    (doseq [[i labels] (map-indexed vector [{"kind" "fact" "system" "dns"}
+                                            {"kind" "fact" "system" "calico"}
+                                            {"kind" "gotcha" "system" "dns" "a|b" "c.d"}])]
+      (call nb "kajero_write" {:title (str "Label " i) :labels labels}))
+    (let [paged (every-page nb "kajero_labels" {} 2 #(get % "labels"))
+          merged (apply merge-with merge paged)]
+      (is (= [2 2 1] (map #(reduce + (map count (vals %))) paged)) "a page counts label pairs")
+      (is (= {"a|b" {"c.d" 1} "kind" {"fact" 2 "gotcha" 1} "system" {"calico" 1 "dns" 2}} merged))
+      (is (= (k/labels nb) (into (sorted-map) (update-vals merged #(into (sorted-map) %))))))
+    (is (= "bad-limit" (get-in (call nb "kajero_labels" {:limit 501}) [:value "refused"])))
+    (is (= "bad-cursor" (get-in (call nb "kajero_labels" {:cursor "bm90IGEgY3Vyc29y"}) [:value "refused"])))))
+
+(deftest a-migration-dry-run-pages-its-entries
+  (let [nb (notebook)
+        write (fn [args] (get-in (call nb "kajero_write" args) [:value "entry"]))
+        s1 (write {:title "v1" :labels {"kind" "schema"} :data_edn "[:vector [:map [:name :string]]]"})
+        s2 (write {:title "v2" :labels {"kind" "schema"} :data_edn "[:vector [:map [:host [:string {:min 3}]]]]"})
+        es (mapv #(write {:title (str "nodes " %) :labels {"kind" "fact" "schema" s1 "n" (str %)}
+                          :data_edn (pr-str [{:name (if (= 2 %) "w" (str "w-" %))}])})
+                 (range 5))
+        m (write {:title "v1 to v2" :labels {"kind" "migration"}
+                  :data_edn (pr-str {:from s1 :to s2 :steps [[:rename :name :host]]})})
+        answers (every-page nb "kajero_migrate" {:migration m :dry_run true} 2 identity)]
+    (is (= [2 2 1] (map #(count (get % "entries")) answers)))
+    (is (= (sort es) (mapcat #(map (fn [e] (get e "entry")) (get % "entries")) answers))
+        "the pages hold every entry once, in the order of their ids")
+    (is (every? #(= [5 1] [(get % "total") (get % "failed")]) answers))
+    (is (= 1 (count (filter #(get % "error") (mapcat #(get % "entries") answers)))))
+    (testing "a cursor belongs to its migration"
+      (let [c (get (first answers) "next_cursor")]
+        (is (= "bad-cursor" (get-in (call nb "kajero_migrate" {:migration s1 :dry_run true :cursor c}) [:value "refused"])))))
+    (testing "a refused migration names its failures"
+      (with-redefs [k/failures-named 0]
+        (let [{:keys [error? value]} (call nb "kajero_migrate" {:migration m})]
+          (is error?)
+          (is (= "migration-failed" (get value "refused")))
+          (is (str/includes? (get value "message") "1 of 5 entries do not convert: [] and 1 more")))))))
+
+(deftest a-get-bounds-the-lists-that-grow-and-names-where-the-rest-is
+  (let [nb (notebook)
+        write (fn [args] (get-in (call nb "kajero_write" args) [:value "entry"]))
+        target (write {:title "Linked a lot" :labels {"kind" "fact"}})
+        schema (write {:title "schema" :labels {"kind" "schema"} :data_edn "[:vector :int]"})]
+    (dotimes [i 3]
+      (let [e (write {:title (str "Linker " i) :labels {"kind" "fact" "schema" schema} :data_edn "[1]"})]
+        (call nb "kajero_link" {:source e :type "see-also" :target target})))
+    (with-redefs [mcp/list-max 2]
+      (let [got (:value (call nb "kajero_get" {:entry target}))]
+        (is (= 2 (count (get got "links"))))
+        (is (= {"total" 3 "shown" 2} (select-keys (get-in got ["truncated" "links"]) ["total" "shown"])))
+        (is (str/includes? (get-in got ["truncated" "links" "more"]) "kajero_history")))
+      (let [got (:value (call nb "kajero_get" {:entry schema}))]
+        (is (= 2 (count (get got "used_by"))))
+        (is (= 3 (get-in got ["truncated" "used_by" "total"])))
+        (is (str/includes? (get-in got ["truncated" "used_by" "more"]) (str "label:schema=" schema)))))
+    (testing "a list within the bound is whole and nothing is truncated"
+      (let [got (:value (call nb "kajero_get" {:entry target}))]
+        (is (= 3 (count (get got "links"))))
+        (is (not (contains? got "truncated")))))))
+
+(deftest a-write-bounds-its-similar-entries-and-label-warnings
+  (let [nb (notebook)]
+    (dotimes [i 3] (call nb "kajero_write" {:title (str "Same " i) :labels {"kind" "fact" "system" (str "s" i)}}))
+    (dotimes [i 3] (call nb "kajero_write" {:title (str "Twin " i) :labels {"kind" "twin"}}))
+    (with-redefs [mcp/list-max 2
+                  k/warned-labels 2]
+      (let [{:strs [similar truncated warnings]} (:value (call nb "kajero_write" {:title "Twin 3" :labels {"kind" "twin" "system" "new"}}))]
+        (is (empty? similar) "other labels and title are not similar")
+        (is (nil? truncated))
+        (is (some #(str/includes? % "in use: system=s0 (1), system=s1 (1) and 1 more") warnings) (pr-str warnings)))
+      (let [{:strs [similar truncated]} (:value (call nb "kajero_write" {:title "Twin 4" :labels {"kind" "twin"}}))]
+        (is (= 2 (count similar)))
+        (is (= 3 (get-in truncated ["similar" "total"])))))))
 
 ;; ------------------------------------------------------------ skills
 

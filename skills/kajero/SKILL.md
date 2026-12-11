@@ -268,11 +268,13 @@ few seconds instead of reading the refusal as "none".
   findings is three entries.
 - Lead with the finding, then the evidence; keep the qualifiers the evidence
   needs ("on Calico v3.32", "on staging").
-- Call `kajero_labels` first and reuse the labels in use. Common keys:
+- Call `kajero_labels` first and reuse the labels in use; it pages like
+  every long answer (see Long answers), so follow `next_cursor` until you
+  have seen the keys you need. Common keys:
   `kind` (`fact`, `gotcha`, `howto`, `decision`, `reference`), `system`,
   `project`, `env`. A label nobody used before is accepted with a warning
-  that lists the existing ones: if the warning shows the label you meant,
-  revise the entry to use it.
+  that lists the existing ones, the first 20 of them and how many more:
+  if the warning shows the label you meant, revise the entry to use it.
 - Give evidence a reader can repeat: the command and what it showed, a
   commit, a URL. Cite the tik ticket you worked under as `tik:<ticket id>`;
   the notebook checks it exists, and `ticket=<id>` later finds everything
@@ -326,7 +328,8 @@ few seconds instead of reading the refusal as "none".
   placeholder such as `<redacted>` or `$TOKEN` and write again; there is
   no override. Observations, retirements and pages are checked the same
   way.
-- `kajero_write` returns `similar` entries with the same title or labels.
+- `kajero_write` returns `similar` entries with the same title or labels,
+  at most 100 of them; a longer list is named under `truncated`.
   When one of them covers your finding, revise it and leave the new entry
   unused, or link the two.
 
@@ -372,7 +375,10 @@ Otherwise write a new schema, link it as `supersedes` the old one, and write
 a `kind=migration` entry whose data is
 `{:from old :to new :steps [[:rename :name :host] ...]}`. Run
 `kajero_migrate` with `dry_run` first, then without; it converts every entry
-on the old schema or nothing. `outdated-schema` finds entries checked
+on the old schema or nothing. The dry run pages its entries in the order of
+their ids and says in `total` how many entries the migration covers and in
+`failed` how many of them do not convert, so the first page already tells
+whether the migration would run. `outdated-schema` finds entries checked
 against an older revision of their schema.
 
 ## Checklists
@@ -407,6 +413,42 @@ kajero_search {"selector": "data:items.done=false"}
 A Markdown task list in the body (`- [ ] step`, `- [x] step`) shows as
 read-only checkboxes on the pages, but search never reads it: the data is
 the queryable checklist, and the body only displays one.
+
+## Long answers
+
+No answer grows without bound with the notebook or with one entry. Four
+tools page: `kajero_search` (summaries), `kajero_history` (records of the
+entry, oldest first), `kajero_labels` (label pairs, one key with one
+value, ordered by key and value) and the dry run of `kajero_migrate`
+(entries, in the order of their ids). Each takes `limit` (1 to 500, 100
+when left out) and `cursor`, and its answer carries `next_cursor` only when
+more follow:
+
+```
+kajero_history {"entry": "7f3a91c2", "limit": 50}
+kajero_history {"entry": "7f3a91c2", "limit": 50, "cursor": "<next_cursor of that answer>"}
+```
+
+A cursor is opaque and belongs to the tool and the arguments that answered
+it: sent to another tool, with another selector, entry or migration, or
+damaged, it is refused with `bad-cursor`; a limit outside 1 to 500 is
+refused with `bad-limit`. A page continues after the last item of the one
+before, so an item added in between neither repeats one nor pushes one out.
+
+`kajero_get` does not page, but shows at most the first 100 items of each
+list that grows with the entry's records or with the notebook: `links`,
+`corrections`, `missed`, `tickets`, `evidence-checks` and `used_by`. A
+longer list is named under `truncated`, with its `total`, the number
+`shown` and in `more` the paging call that reads all of it:
+`kajero_history` for what the entry's records hold, and
+`kajero_search {"selector": "label:schema=<id>"}` for the entries
+using a schema. The other tools answer within a bound of their own:
+`kajero_verify_citations` takes at most 100 citations and
+`kajero_observe_many` at most 500 observations, `kajero_checkpoint` lists
+at most 100 missing records with their count, `kajero_rechecks` lists the
+checks the operator configured, and every other write answers about the
+one record it wrote. A migration that writes answers one short row per
+entry it converted, since it converts all of them in one call.
 
 ## Entry ids
 

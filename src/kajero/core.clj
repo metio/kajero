@@ -828,6 +828,22 @@
         (if (zero? by-at) (compare (:entry x) (:entry y)) by-at))
       by-rank)))
 
+(defn- page-of
+  "The page of the ordered `items` that starts after the item whose key
+   is `after` (with the first item without one) and holds at most `limit`
+   items (all with a nil limit). `key-of` gives the key of an item and
+   `cmp` compares two keys in the order of `items`. Answers {:page items
+   :next key}, :next being the key of the last item of the page when more
+   items follow, so that it is the `after` of the next page. A page starts
+   after a key, never at an offset, so an item added or removed between
+   two pages neither repeats an item already answered nor skips one of
+   the next page."
+  [cmp key-of items {:keys [limit after]}]
+  (let [from (if (some? after) (drop-while #(not (neg? (cmp after (key-of %)))) items) items)
+        [page more] (if limit (split-at limit from) [from nil])
+        page (vec page)]
+    {:page page :next (when (and (seq page) (seq more)) (key-of (peek page)))}))
+
 (declare search-page)
 
 (defn search
@@ -903,12 +919,9 @@
                             :rank (+ score (cite/boost n))})
                          {:facts f :at (:at rev)}))
                      matched)
-        sorted (sort-by page-key order scored)
-        from (if after (drop-while #(not (neg? (order after (page-key %)))) sorted) sorted)
-        [page more] (if limit (split-at limit from) [from nil])
-        page (vec page)]
+        {:keys [page next]} (page-of order page-key (sort-by page-key order scored) {:limit limit :after after})]
     {:entries (mapv #(summary (:facts %) terms compiled data-terms %) page)
-     :next (when (and (seq page) (seq more)) (page-key (peek page)))}))
+     :next next}))
 
 (defn recent
   "The `n` most recently changed entries that are not retired, summarised
@@ -994,28 +1007,43 @@
                          :observed observed})))))
           (sort (entry-ids nb)))))
 
+(defn history-page
+  "One page of the records history gives for the entry `id`: at most
+   `limit` of them (all with a nil limit), starting after the record whose
+   key [at hash] is `after`, or with the oldest without one. Answers
+   {:records records :next key} as page-of does. Records are ordered by
+   their time and, at equal times, by their hash, so that every record has
+   one place; only the signatures of the page are judged."
+  [nb id opts]
+  (let [reg (registry nb)
+        rows (concat (for [r (revisions-of nb id)] [:revision r nil])
+                     (let [obs (observations-of nb id)
+                           corrector (into {} (keep #(when (:corrects %) [(:corrects %) (record/hash-of %)])) obs)]
+                       (for [o obs
+                             :let [h (record/hash-of o)]]
+                         [:observation o (when (corrector h) {:corrected-by (corrector h)})]))
+                     (for [l (links-of nb id)] [:link l nil]))
+        keyed (sort-by :key (map (fn [[kind r extra]]
+                                   (let [h (record/hash-of r)]
+                                     {:key [(:at r) h] :kind kind :record r :hash h :extra extra}))
+                                 rows))
+        {:keys [page next]} (page-of compare :key keyed opts)]
+    {:records (mapv (fn [{:keys [kind record hash extra]}]
+                      (let [{state :signature} (signature nb reg record hash)]
+                        (-> record
+                            (dissoc :sig)
+                            (assoc :kind kind :hash hash
+                                   :signed? (= :verified state) :signature state)
+                            (merge extra))))
+                    page)
+     :next next}))
+
 (defn history
-  "Every revision, observation and link of the entry, oldest first. An
-   observation a later one corrected carries :corrected-by."
+  "Every revision, observation and link of the entry, oldest first and at
+   equal times by hash. An observation a later one corrected carries
+   :corrected-by."
   [nb id]
-  (let [reg (registry nb)]
-    (->> (concat (for [r (revisions-of nb id)] [:revision r nil])
-                 (let [obs (observations-of nb id)
-                       corrector (into {} (keep #(when (:corrects %) [(:corrects %) (record/hash-of %)])) obs)]
-                   (for [o obs
-                         :let [h (record/hash-of o)]]
-                     [:observation o (when (corrector h) {:corrected-by (corrector h)})]))
-                 (for [l (links-of nb id)] [:link l nil]))
-         (map (fn [[kind r extra]]
-                (let [h (record/hash-of r)
-                      {state :signature} (signature nb reg r h)]
-                  (-> r
-                      (dissoc :sig)
-                      (assoc :kind kind :hash h
-                             :signed? (= :verified state) :signature state)
-                      (merge extra)))))
-         (sort-by :at)
-         vec)))
+  (:records (history-page nb id nil)))
 
 (defn- resolve-citation
   "[status entry-id] for the entry part of a citation: the full id when it
@@ -1107,6 +1135,30 @@
           (sorted-map)
           (filter #(live? nb %) (entry-ids nb))))
 
+(defn labels-page
+  "One page of labels: at most `limit` label pairs (all with a nil limit)
+   in the order of key and value, starting after the pair [key value]
+   `after`, or with the first without one. Answers {:labels {key {value
+   count}} :next [key value]} as page-of does."
+  [nb opts]
+  (let [pairs (sort-by first (for [[k values] (labels nb) [v n] values] [[k v] n]))
+        {:keys [page next]} (page-of compare first pairs opts)]
+    {:labels (reduce (fn [acc [[k v] n]] (assoc-in acc [k v] n)) (sorted-map) page)
+     :next next}))
+
+(def warned-labels
+  "The most labels in use a warning about a new label names; the warning
+   says how many more there are, and kajero_labels pages through them all."
+  20)
+
+(defn- in-use-list
+  "`items` as a warning lists them: the first warned-labels of them, then
+   how many more there are."
+  [items]
+  (let [[shown more] (split-at warned-labels items)]
+    (cond-> (str/join ", " shown)
+      (seq more) (str " and " (count more) " more"))))
+
 ;; ----------------------------------------------------------------- writes
 
 (defn- label-warnings
@@ -1121,8 +1173,8 @@
                           :when (not (get-in in-use [k v]))]
                       (if-let [values (get in-use k)]
                         (format "new label %s=%s; in use: %s" k v
-                                (str/join ", " (map (fn [[v n]] (format "%s=%s (%d)" k v n)) values)))
-                        (format "new label key %s; keys in use: %s" k (str/join ", " (keys in-use)))))))
+                                (in-use-list (map (fn [[v n]] (format "%s=%s (%d)" k v n)) values)))
+                        (format "new label key %s; keys in use: %s" k (in-use-list (keys in-use)))))))
         advice (recheck/advice (:rechecks nb) new-labels)]
     (if (seq advice) (into (or news []) advice) news)))
 
@@ -1492,6 +1544,32 @@
            {:entry e :title (:title rev) :schema-revision (get-in rev [:schema :revision])
             :current? (= now-rev (get-in rev [:schema :revision]))}))))
 
+(def failures-named
+  "The most entries a refused migration names in its message, with the
+   reason each does not convert; the message says how many more failed."
+  20)
+
+(defn- dry-run-page
+  "What a dry run reports: every row of `plan` counted in :total and,
+   when it does not convert, in :failed, but only the rows of the page
+   that starts after the entry id `after` and holds at most `limit` rows
+   (all with a nil limit) kept, with :next the id of the last of them when
+   more rows follow. Rows outside the page are converted to be counted and
+   then dropped, so the converted data of one page at most is held."
+  [plan {:keys [limit after]}]
+  (reduce (fn [acc {:keys [entry] :as row}]
+            (cond-> (update acc :total inc)
+              (:error row) (update :failed inc)
+              (and (or (nil? after) (pos? (compare entry after)))
+                   (or (nil? limit) (< (count (:entries acc)) limit)))
+              (update :entries conj row)
+              ;; rows come in the order of their ids, so a row that finds
+              ;; the page full follows it
+              (and (some? limit) (= limit (count (:entries acc))))
+              (assoc :more? true)))
+          {:entries [] :total 0 :failed 0 :more? false}
+          plan))
+
 (defn migrate!
   "Moves every entry whose current revision uses the migration's :from
    schema onto its :to schema: a new revision per entry, with the data the
@@ -1505,8 +1583,13 @@
    afterwards, most often because somebody revised the entry meanwhile;
    that entry is reported as stale or refused, keeps its schema, and the
    others are written, so running the migration again converts what is
-   left."
-  [nb migration-id {:keys [actor key dry-run?]}]
+   left.
+
+   A dry run reports the entries in the order of their ids, a page at a
+   time with :limit and :after as dry-run-page takes them, with how many
+   entries the migration covers (:total), how many of them do not convert
+   (:failed) and, when more follow, the :next id to continue after."
+  [nb migration-id {:keys [actor key dry-run? limit after]}]
   (check-actor! actor)
   (let [mig (or (current nb migration-id)
                 (refuse! :kajero/no-entry (str "no entry " migration-id) {:entry migration-id}))
@@ -1516,25 +1599,30 @@
         _ (when-let [why (deprecation nb to (schema-entry! nb to))]
             (refuse! :kajero/deprecated-schema (str "the migration targets a deprecated schema: " why) {:schema to}))
         evidence [(str "kajero:migration " migration-id "@" (record/hash-of mig))]
-        plan (vec (for [e (entry-ids nb)
-                        :let [rev (current nb e)]
-                        :when (= from (get-in rev [:labels "schema"]))]
-                    (try
-                      (let [new-data (migrate/run spec (:data rev))
-                            labels (assoc (:labels rev) "schema" to)]
-                        (when (not= new-data (:data rev)) (secrets/check! {"data" new-data}))
-                        (check-data! nb {:labels labels :data new-data} from)
-                        {:entry e :base (record/hash-of rev) :data new-data :labels labels})
-                      (catch Exception ex
-                        {:entry e :error (ex-message ex)}))))
-        failed (filterv :error plan)]
+        plan (for [e (sort (entry-ids nb))
+                   :let [rev (current nb e)]
+                   :when (= from (get-in rev [:labels "schema"]))]
+               (try
+                 (let [new-data (migrate/run spec (:data rev))
+                       labels (assoc (:labels rev) "schema" to)]
+                   (when (not= new-data (:data rev)) (secrets/check! {"data" new-data}))
+                   (check-data! nb {:labels labels :data new-data} from)
+                   {:entry e :base (record/hash-of rev) :data new-data :labels labels})
+                 (catch Exception ex
+                   {:entry e :error (ex-message ex)})))
+        failed (when-not dry-run? (filterv :error plan))]
     (cond
-      dry-run? {:migration migration-id :entries (mapv #(dissoc % :labels :base) plan)}
+      dry-run? (let [{:keys [entries total failed more?]} (dry-run-page plan {:limit limit :after after})]
+                 (cond-> {:migration migration-id :entries (mapv #(dissoc % :labels :base) entries)
+                          :total total :failed failed}
+                   more? (assoc :next (:entry (peek entries)))))
 
       (seq failed)
       (refuse! :kajero/migration-failed
                (str (count failed) " of " (count plan) " entries do not convert: "
-                    (pr-str (mapv #(select-keys % [:entry :error]) failed)))
+                    (pr-str (mapv #(select-keys % [:entry :error]) (take failures-named failed)))
+                    (when (< failures-named (count failed))
+                      (str " and " (- (count failed) failures-named) " more")))
                {:failed failed})
 
       :else
