@@ -39,8 +39,11 @@ class Rules(unittest.TestCase):
     def test_tests_run_clojure_alone(self):
         self.assertEqual(running(["test/kajero/core_test.clj", "tests.edn"]), {"clojure"})
 
-    def test_native_build_runs_native_alone(self):
-        self.assertEqual(running(["dev/build-native.sh"]), {"native"})
+    def test_native_build_runs_both_native_jobs(self):
+        self.assertEqual(running(["dev/build-native.sh"]), {"native", "aarch64"})
+
+    def test_darwin_binary_check_runs_aarch64_alone(self):
+        self.assertEqual(running(["dev/check-darwin-binary.sh"]), {"aarch64"})
 
     def test_container_image_runs_native_alone(self):
         for path in ("Containerfile", ".dockerignore", "container/collect.sh", "dev/image-smoke.sh"):

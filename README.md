@@ -1650,10 +1650,16 @@ signature no reader could judge fails as `unchecked`.
 ## Binary and uberjar
 
 Each release on GitHub carries a native binary for Linux on amd64 with
-glibc (`kajero-linux-amd64-glibc`), an uberjar for any platform with a JDK
-25 (`kajero.jar`), and a `SHA256SUMS` file signed with cosign keyless
-(`SHA256SUMS.bundle`); the same binary goes into the container image (see
-[Container image](#container-image)). Check a download before running it:
+glibc (`kajero-linux-amd64-glibc`), one for Linux on arm64 with glibc
+(`kajero-linux-aarch64-glibc`), one for macOS on Apple silicon
+(`kajero-darwin-aarch64`), an uberjar for any platform with a JDK 25
+(`kajero.jar`), and a `SHA256SUMS` file signed with cosign keyless
+(`SHA256SUMS.bundle`); the Linux amd64 binary goes into the container
+image (see [Container image](#container-image)). The macOS binary carries
+the ad-hoc code signature Apple silicon requires to run it; it has no
+Developer ID signature and is not notarised. Check a download before
+running it; on a Mac without `sha256sum`, compare the output of
+`shasum -a 256 kajero-darwin-aarch64` with its line in `SHA256SUMS`:
 
 ```sh
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.bundle \

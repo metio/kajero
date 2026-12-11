@@ -20,6 +20,7 @@ jobs:
     outputs:
       clojure: ${{ steps.detect.outcome == 'success' && steps.detect.outputs.clojure || 'true' }}
       native: ${{ steps.detect.outcome == 'success' && steps.detect.outputs.native || 'true' }}
+      aarch64: ${{ steps.detect.outcome == 'success' && steps.detect.outputs.aarch64 || 'true' }}
     steps:
       # A pull request checks out its merge commit, whose first parent is
       # the base branch it merges into.
@@ -58,7 +59,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: metio/ci/breto@4ffe6343c7dad75502de503165b853f1959afc8c # 2026.11.21090200
+      - uses: metio/ci/breto@ca68d4ecc3737498d4c1dba01bc18d92ecf5f627 # 2026.12.6061309
         with:
           registries: github:metio/toolchains
       - uses: metio/ci/clojure-deps@ca68d4ecc3737498d4c1dba01bc18d92ecf5f627 # 2026.12.6061309
@@ -87,10 +88,55 @@ jobs:
         # The runner has libraries and programs the image may lack, so the
         # binary passing above says nothing about the image.
         run: sh dev/image-smoke.sh kajero:verify
+  aarch64:
+    needs: changes
+    if: needs.changes.outputs.aarch64 == 'true'
+    # The native binaries for arm64 the release publishes, Linux with glibc
+    # and macOS on Apple silicon, each built on a runner of its platform
+    # because native-image cannot cross-compile, and smoke-tested there with
+    # the uberjar.
+    name: Native (${{ matrix.asset }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04-arm
+            asset: kajero-linux-aarch64-glibc
+          - runner: macos-15
+            asset: kajero-darwin-aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: metio/ci/breto@ca68d4ecc3737498d4c1dba01bc18d92ecf5f627 # 2026.12.6061309
+        with:
+          # The whole .breto.edn: breto runs a command such as clojure in
+          # the project it was installed for, so a package list of its own
+          # would run clojure outside the checkout.
+          registries: github:metio/toolchains
+      - uses: metio/ci/clojure-deps@ca68d4ecc3737498d4c1dba01bc18d92ecf5f627 # 2026.12.6061309
+        with:
+          prepare: |
+            clojure -P -T:build
+            clojure -P -M:native
+      - name: Install the static zlib the native binary links
+        if: runner.os == 'Linux'
+        run: sudo apt-get install --yes zlib1g-dev
+      - name: Build the uberjar and the native binary
+        run: sh dev/build-native.sh
+      - name: Check that the binary is an arm64 executable with an ad-hoc code signature
+        if: runner.os == 'macOS'
+        run: sh dev/check-darwin-binary.sh target/kajero
+      - name: Smoke-test the native binary
+        run: bb dev/smoke.clj target/kajero
+      - name: Smoke-test the uberjar
+        run: bb dev/smoke.clj java --enable-native-access=ALL-UNNAMED -jar target/kajero.jar
   verify:
     # The single required check: new jobs only need to be listed here.
     name: Verify
-    needs: [changes, clojure, native]
+    needs: [changes, clojure, native, aarch64]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
