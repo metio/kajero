@@ -237,12 +237,12 @@
   {:revision "revisions" :observation "observations" :link "links" :page "pages"})
 
 (defn- readable
-  "What (read) returns, or nil with a warning naming the record of `kind`
+  "What (parse) returns, or nil with a warning naming the record of `kind`
    at `where` when it throws. A Feed leaves out a record it can not read,
    as a listing reports it apart, so one broken record never stops a
    reader from taking in all the others."
-  [kind where read]
-  (try (read)
+  [kind where parse]
+  (try (parse)
        (catch Exception e
          (log/message! "warning" "the" (name kind) "record at" where "can not be read and is left out -"
                        (or (ex-message e) (.getName (class e))))

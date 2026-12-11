@@ -231,7 +231,7 @@
   "Puts a link record that is no EDN into the notebook at `where`."
   [{:keys [dir path]}]
   (if dir
-    (let [f (io/file dir "links" (str "sha256-" (apply str (repeat 64 "0")) ".edn"))]
+    (let [f (io/file dir "links" (str "sha256-" (str/join (repeat 64 "0")) ".edn"))]
       (io/make-parents f)
       (spit f "{:source \"a\" :target")
       f)
@@ -267,7 +267,7 @@
     (let [{:keys [dir] :as where} (location)
           nb (k/notebook (assoc where :refresh-ms 0))
           {:keys [entry revision]} (write! nb "first")]
-      (spit (io/file dir "entries" entry "revisions" (str "sha256-" (apply str (repeat 64 "1")) ".edn")) "{:entry")
+      (spit (io/file dir "entries" entry "revisions" (str "sha256-" (str/join (repeat 64 "1")) ".edn")) "{:entry")
       (binding [*err* (java.io.StringWriter.)]
         (k/revise! nb entry {:base revision :body "second" :actor "claude"})
         (is (= "second" (:body (k/entry nb entry)))))
