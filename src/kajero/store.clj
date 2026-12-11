@@ -600,18 +600,27 @@
         start {:records [] :cursor {:known known :unsigned unsigned}}]
     (reduce read-new (reduce recheck start unsigned) (record-files dir))))
 
+(defn- entry-dir
+  "The directory `sub` of the entry `entry` below `dir`. The entry id
+   comes from callers, so one that is not a plain name is refused before
+   it can climb out of entries/ into another directory."
+  ^File [^File dir entry sub]
+  (when-not (plain-entry? entry)
+    (throw (ex-info "an entry id that is not a plain name" {:reason :kajero/bad-entry})))
+  (io/file dir "entries" entry sub))
+
 (defn- home
   "The directory below `dir` that holds records of `kind` like `rec`."
   ^File [^File dir kind rec]
   (case kind
-    :revision (io/file dir "entries" (:entry rec) "revisions")
-    :observation (io/file dir "entries" (:entry rec) "observations")
+    :revision (entry-dir dir (:entry rec) "revisions")
+    :observation (entry-dir dir (:entry rec) "observations")
     :link (io/file dir "links")
     :page (io/file dir "pages")))
 
 (defn- file-revisions
   [^File dir entry]
-  (revs/ordered record/hash-of (mapv read-file (edn-files (io/file dir "entries" entry "revisions")))))
+  (revs/ordered record/hash-of (mapv read-file (edn-files (entry-dir dir entry "revisions")))))
 
 (defn- refuse-read-only!
   [read-only?]
@@ -640,7 +649,7 @@
   Store
   (revisions [_ entry] (file-revisions dir entry))
   (observations [_ entry]
-    (mapv read-file (edn-files (io/file dir "entries" entry "observations"))))
+    (mapv read-file (edn-files (entry-dir dir entry "observations"))))
   (links [_ entry]
     (->> (edn-files (io/file dir "links"))
          (map read-file)
