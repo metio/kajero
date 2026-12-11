@@ -1121,12 +1121,13 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
 (defn ops-route
   "The response of the operator listener to `request`: /healthz, /readyz
    under `checks`, /metrics from the registry `reg` to a request bearing
-   `metrics-token`, and 404 for every other path."
+   `metrics-token`, and 404 for every other path. Without a metrics token
+   /metrics is not served, so it answers 404 like any unknown path."
   [checks reg metrics-token {:keys [path] :as request}]
   (case path
     "/healthz" (ops/healthz request)
     "/readyz" (ops/readyz checks request)
-    "/metrics" (ops/metrics-response reg metrics-token request)
+    "/metrics" (or (ops/metrics-response reg metrics-token request) ops-not-found)
     ops-not-found))
 
 (defn start-ops-route!

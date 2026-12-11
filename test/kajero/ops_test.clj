@@ -306,3 +306,19 @@
         (is (= 404 (:status (request port "POST" "/mcp" [["Content-Type" "application/json"]] "{}")))))
       (is (= 405 (:status (request port "DELETE" "/healthz"))))
       (finally (.stop server 0)))))
+
+(deftest the-operator-listener-without-a-metrics-token-answers-404-on-metrics
+  (let [port (free-port)
+        reg (metrics/registry (constantly {}))
+        server (web/start-ops! {:bind "127.0.0.1" :port port} [["notebook" (constantly true)]]
+                               {:metrics reg :metrics-token nil} nil)]
+    (try
+      (doseq [headers [[] [["Authorization" (str "Bearer " (hex-token))]]]]
+        (let [r (request port "GET" "/metrics" headers)]
+          (is (= 404 (:status r)) "no token configured: the endpoint is not served")
+          (is (= "the operator listener serves /healthz, /readyz and /metrics\n" (:body r)))))
+      (is (= 200 (:status (request port "GET" "/healthz"))))
+      (let [samples (mt/parse (metrics/text reg))]
+        (is (some (fn [[n l]] (and (= "kajero_http_requests_total" n) (= "{route=\"metrics\",status=\"404\"}" l))) samples))
+        (is (not-any? (fn [[n l]] (and (= "kajero_http_requests_total" n) (str/includes? (str l) "status=\"500\""))) samples)))
+      (finally (.stop server 0)))))
