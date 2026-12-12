@@ -69,9 +69,9 @@ jobs:
         run: bb dev/smoke.clj target/kajero
       - name: Smoke-test the uberjar
         run: bb dev/smoke.clj java --enable-native-access=ALL-UNNAMED -jar target/kajero.jar
-      - name: Smoke-test the container image
+      - name: Smoke-test the linux/amd64 container image
         run: |
-          unzip -p target/kajero.jar org/sqlite/native/Linux/x86_64/libsqlitejdbc.so > target/libsqlitejdbc.so
+          sh dev/image-stage.sh amd64 target/kajero target/kajero.jar
           docker build --tag kajero:release --file Containerfile .
           sh dev/image-smoke.sh kajero:release
       - name: Assemble the release artifacts
@@ -96,8 +96,10 @@ jobs:
     if: needs.prepare.outputs.needed == 'true'
     # The native binaries for arm64, Linux with glibc and macOS on Apple
     # silicon, each built on a runner of its platform because native-image
-    # cannot cross-compile, and smoke-tested there with the uberjar. Like
-    # the build job it holds no token that can write.
+    # cannot cross-compile, and smoke-tested there with the uberjar. The
+    # Linux one is also smoke-tested in the linux/arm64 image on its runner,
+    # as the build job does for amd64. Like the build job it holds no token
+    # that can write.
     strategy:
       fail-fast: false
       matrix:
@@ -135,6 +137,12 @@ jobs:
         run: bb dev/smoke.clj target/kajero
       - name: Smoke-test the uberjar
         run: bb dev/smoke.clj java --enable-native-access=ALL-UNNAMED -jar target/kajero.jar
+      - name: Smoke-test the linux/arm64 container image
+        if: runner.os == 'Linux'
+        run: |
+          sh dev/image-stage.sh arm64 target/kajero target/kajero.jar
+          docker build --tag kajero:release --file Containerfile .
+          sh dev/image-smoke.sh kajero:release
       - name: Assemble the binary and its checksum
         env:
           ASSET: ${{ matrix.asset }}
@@ -151,12 +159,13 @@ jobs:
 
   image:
     name: Image
-    needs: [prepare, build]
+    needs: [prepare, build, aarch64]
     if: needs.prepare.outputs.needed == 'true'
     runs-on: ubuntu-latest
-    # Packages the native binary the build job made and smoke-tested into
-    # the image, pushes it to GHCR and signs it with cosign keyless. Only
-    # this job may write packages, and it runs no build of its own.
+    # Packages the Linux native binaries the build and aarch64 jobs made and
+    # smoke-tested into one image for linux/amd64 and linux/arm64, pushes it
+    # to GHCR and signs it with cosign keyless. Only this job may write
+    # packages, and it compiles nothing of its own.
     timeout-minutes: 20
     permissions:
       contents: read
@@ -172,24 +181,37 @@ jobs:
         with:
           name: dist
           path: dist
-      - name: Check the binary and uberjar against their checksums and put them where the Containerfile reads them
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dist-kajero-linux-aarch64-glibc
+          path: dist-aarch64
+      - name: Check the binaries and uberjar against their checksums and put them where the Containerfile reads them
+        # The uberjar carries sqlite-jdbc's library for every architecture,
+        # and the arm64 binary was built from the same deps.edn.
         run: |
           ( cd dist && sha256sum --check --strict SHA256SUMS )
-          mkdir -p target
-          install -m 0755 dist/kajero-linux-amd64-glibc target/kajero
-          unzip -p dist/kajero.jar org/sqlite/native/Linux/x86_64/libsqlitejdbc.so > target/libsqlitejdbc.so
+          ( cd dist-aarch64 && sha256sum --check --strict SHA256SUMS )
+          sh dev/image-stage.sh amd64 dist/kajero-linux-amd64-glibc dist/kajero.jar
+          sh dev/image-stage.sh arm64 dist-aarch64/kajero-linux-aarch64-glibc dist/kajero.jar
+      - name: Register QEMU for arm64
+        # The Containerfile's Debian stage runs apt-get and ldd for each
+        # platform, which on this amd64 runner needs arm64 emulated. The
+        # final stage only copies the binary built natively on arm64.
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
       - id: image
         name: Build, push and sign the container image
         # Builds the Containerfile with buildx, pushes <image>:<version> and
         # :latest with SBOM and provenance, and signs the digest with cosign
-        # keyless. linux/amd64 only, since the binary is a single-platform
-        # native image.
+        # keyless, as one manifest list over both platforms.
         uses: metio/ci/container-release@ca68d4ecc3737498d4c1dba01bc18d92ecf5f627 # 2026.12.6061309
         with:
           image: ghcr.io/${{ github.repository }}
           version: ${{ needs.prepare.outputs.version }}
           file: ./Containerfile
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           licenses: AGPL-3.0-or-later
 
   publish:

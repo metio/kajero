@@ -45,9 +45,10 @@ class Rules(unittest.TestCase):
     def test_darwin_binary_check_runs_aarch64_alone(self):
         self.assertEqual(running(["dev/check-darwin-binary.sh"]), {"aarch64"})
 
-    def test_container_image_runs_native_alone(self):
-        for path in ("Containerfile", ".dockerignore", "container/collect.sh", "dev/image-smoke.sh"):
-            self.assertEqual(running([path]), {"native"}, path)
+    def test_container_image_runs_both_image_jobs(self):
+        for path in ("Containerfile", ".dockerignore", "container/collect.sh",
+                     "dev/image-smoke.sh", "dev/image-stage.sh"):
+            self.assertEqual(running([path]), {"native", "aarch64"}, path)
 
     def test_operator_examples_run_no_job(self):
         self.assertEqual(running(["contrib/systemd/kajero.service"]), set())

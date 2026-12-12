@@ -35,6 +35,9 @@ JOBS = (
 
 EVERY_JOB = frozenset(JOBS)
 
+# The jobs that build and smoke-test the container image, one per platform.
+IMAGE_JOBS = frozenset({"native", "aarch64"})
+
 # Verify has no job that reads every file; the Baseline workflow lints them.
 ALWAYS: frozenset[str] = frozenset()
 
@@ -69,11 +72,13 @@ RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("dev/build-native.sh", EVERY_JOB),
     ("dev/check-darwin-binary.sh", frozenset({"aarch64"})),
     # The container image around the native binary, built and smoke-tested
-    # by the native job.
-    ("Containerfile", frozenset({"native"})),
-    (".dockerignore", frozenset({"native"})),
-    ("container/*", frozenset({"native"})),
-    ("dev/image-smoke.sh", frozenset({"native"})),
+    # for linux/amd64 by the native job and for linux/arm64 by the aarch64
+    # job.
+    ("Containerfile", IMAGE_JOBS),
+    (".dockerignore", IMAGE_JOBS),
+    ("container/*", IMAGE_JOBS),
+    ("dev/image-smoke.sh", IMAGE_JOBS),
+    ("dev/image-stage.sh", IMAGE_JOBS),
     # Examples for operators, which nothing builds.
     ("contrib/*", frozenset()),
     ("dev/smoke.clj", EVERY_JOB),

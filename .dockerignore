@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: The kajero Authors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
-# The image packages the native binary the build made, the SQLite library
-# of the uberjar it was built from and the script that
-# collects its helper programs; nothing else of the checkout is sent.
+# The image packages the native binaries the builds made, the SQLite
+# library of the uberjar for each architecture (both as dev/image-stage.sh
+# puts them under target/image/<arch>/) and the script that collects its
+# helper programs; nothing else of the checkout is sent.
 *
-!target/kajero
-!target/libsqlitejdbc.so
+!target/image/*/kajero
+!target/image/*/libsqlitejdbc.so
 !container/

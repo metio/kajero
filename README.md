@@ -634,8 +634,10 @@ both can open the operator listener for health checks and metrics (see
 ### Container image
 
 Each release pushes `ghcr.io/metio/kajero:<version>` and `:latest` for
-linux/amd64, with an SBOM and a provenance attestation, and signs the image
-with cosign keyless. Check the signature before running a version:
+linux/amd64 and linux/arm64, with an SBOM and a provenance attestation, and
+signs the image with cosign keyless. Each platform carries the native binary
+built on a runner of its own architecture. Check the signature before running
+a version:
 
 ```sh
 cosign verify ghcr.io/metio/kajero:<version> \
@@ -1682,10 +1684,10 @@ glibc (`kajero-linux-amd64-glibc`), one for Linux on arm64 with glibc
 (`kajero-linux-aarch64-glibc`), one for macOS on Apple silicon
 (`kajero-darwin-aarch64`), an uberjar for any platform with a JDK 25
 (`kajero.jar`), and a `SHA256SUMS` file signed with cosign keyless
-(`SHA256SUMS.bundle`); the Linux amd64 binary goes into the container
-image (see [Container image](#container-image)). The macOS binary carries
-the ad-hoc code signature Apple silicon requires to run it; it has no
-Developer ID signature and is not notarised. Check a download before
+(`SHA256SUMS.bundle`); the two Linux binaries go into the container
+image, each for its platform (see [Container image](#container-image)).
+The macOS binary carries the ad-hoc code signature Apple silicon requires
+to run it; it has no Developer ID signature and is not notarised. Check a download before
 running it; on a Mac without `sha256sum`, compare the output of
 `shasum -a 256 kajero-darwin-aarch64` with its line in `SHA256SUMS`:
 
