@@ -71,3 +71,16 @@
                         ["a number literal of 101 digits" (str/join (repeat 101 "9"))]
                         ["more than 16 MiB" (str "\"" (str/join (repeat (* 16 1024 1024) "x")) "\"")]]]
       (is (= :kajero/bad-edn (refusal #(data/read-edn text))) why))))
+
+(deftest a-backtracking-regex-is-cut-off
+  (let [nb (notebook)
+        {schema :entry} (k/write! nb {:title "s" :labels {"kind" "schema"} :data [:re "^(a|a){0,100}$"] :actor "claude"})
+        answer (deref (future (refusal #(k/write! nb {:title "x" :labels {"kind" "fact" "schema" schema}
+                                                      :data "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!"
+                                                      :actor "claude"})))
+                      20000 ::timeout)]
+    (is (= :kajero/bad-schema answer)))
+  (testing "a linear pattern still checks"
+    (is (nil? (data/explain [:re "^a+b$"] (str (str/join (repeat 100000 "a")) "b"))))
+    (is (= ["should match regex"] (data/explain [:re "^a+$"] "b")))
+    (is (= {:id ["should match regex"]} (data/explain [:map [:id [:re "^[0-9]+$"]]] {:id "x"})))))
