@@ -86,6 +86,19 @@
     (is (= [{:evidence "word:x" :kind "word" :verification :unverifiable :reason "internal error"}]
            (ev/results r ["word:x"])))))
 
+(deftest an-error-in-a-background-check-leaves-the-queue-working
+  (let [r (ev/checked {:kind "word" :cites cites-word :ttl-ms 60000
+                       :check (fn [{:keys [x]}]
+                                (if (= "deep" x)
+                                  (throw (StackOverflowError.))
+                                  {:verification :verified :reason "good"}))})
+        [deep good] (ev/refs r ["word:deep" "word:good"])]
+    (is (= :pending (:verification (ev/resolve-ref r deep))))
+    (is (= {:evidence "word:deep" :kind "word" :verification :unverifiable :reason "internal error"}
+           (await-result r deep)))
+    (ev/resolve-ref r good)
+    (is (= :verified (:verification (await-result r good))) "the next reference is still checked")))
+
 (deftest two-spellings-of-one-reference-share-a-check
   (let [calls (atom [])
         r (ev/checked {:kind "word" :ttl-ms 1000 :verify :sync

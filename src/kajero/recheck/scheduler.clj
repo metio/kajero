@@ -217,7 +217,9 @@
     (.scheduleWithFixedDelay ex
                              ^Runnable (fn []
                                          (try (tick! ctx)
-                                              (catch Exception e
-                                                (log/message! "warning" "re-check tick failed:" (ex-message e)))))
+                                              ;; any Throwable would cancel every later tick
+                                              #_{:splint/disable [lint/catch-throwable]}
+                                              (catch Throwable e
+                                                (log/message! "warning" "re-check tick failed:" (or (ex-message e) (.getName (class e)))))))
                              period period TimeUnit/MILLISECONDS)
     (fn [] (.shutdownNow ex))))

@@ -124,7 +124,8 @@
             failing (usage/file-log f {:ops (fake/failing :move 1)})]
         (is (= ::bfs/failed (refusal-type #(usage/add! failing "2026-11-29" {"e-1" {:returned 1}}))))
         (is (= before (slurp f)))
-        (is (= ["notes.usage.edn"] (files-below (.getParentFile f))) "no staged file is left")))))
+        (is (= ["notes.usage.edn" "notes.usage.edn.lock"] (sort (files-below (.getParentFile f))))
+            "no staged file is left, only the lock the writers share")))))
 
 (deftest usage-counts-spell-hidden-code-points-as-escapes
   (let [f (io/file (temp/temp-dir) "notes.usage.edn")

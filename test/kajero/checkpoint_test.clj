@@ -14,6 +14,7 @@
             [kajero.cli]
             [kajero.core :as k]
             [kajero.index :as index]
+            [kajero.log :as log]
             [kajero.mcp :as mcp]
             [kajero.merkle :as merkle]
             [kajero.record :as record]
@@ -519,3 +520,28 @@
       (let [r (checkpoint/read-checkpoint (get-in env [:cfg :pubkey]) f)]
         (is (false? (:valid? r)))
         (is (str/starts-with? (:reason r) "unreadable"))))))
+
+(deftest an-error-while-signing-on-schedule-is-logged-not-thrown
+  ;; scheduleWithFixedDelay cancels every later run once its task throws
+  (let [lines (atom [])]
+    (with-redefs [k/sign-checkpoint! (fn [_] (throw (AssertionError. "x")))
+                  log/write-line! #(swap! lines conj %)]
+      (#'k/sign-quietly! nil "on schedule")
+      (is (some #(str/includes? (str %) "signing a checkpoint on schedule failed") @lines)))))
+
+(deftest writes-that-land-while-a-checkpoint-is-signed-stay-counted
+  (when-let [env (setup)]
+    (let [nb (open env)
+          _ (write-n! nb (:key env) 1)
+          entered (promise)
+          go (promise)
+          sign checkpoint/sign!]
+      (with-redefs [checkpoint/sign! (fn [& args] (deliver entered true) (deref go 10000 nil) (apply sign args))]
+        (let [signing (future (k/sign-checkpoint! nb))]
+          (is (true? (deref entered 10000 false)))
+          (dotimes [i 3]
+            (k/write! nb {:title (str "late " i) :labels {"kind" "fact"} :actor "claude" :key (:key env)}))
+          (deliver go true)
+          (is (some? (deref signing 10000 nil)))))
+      (is (= 3 (:writes-since (k/checkpoint-status nb))) "the checkpoint covers none of the three")
+      (k/close! nb))))
