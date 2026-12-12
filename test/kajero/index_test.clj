@@ -149,6 +149,24 @@
     (is (= "landed first" (:body (k/entry other entry))))
     (is (= 2 (count (store/revisions (index/inner (:store slow)) entry))) "nothing was overwritten")))
 
+(deftest a-base-the-index-has-not-seen-yet-lands-when-the-store-has-it
+  (let [where (location)
+        slow (k/notebook (assoc where :refresh-ms 3600000))
+        other (k/notebook where)
+        {:keys [entry revision]} (write! slow "base")
+        {r2 :revision} (k/revise! other entry {:base revision :body "landed elsewhere" :actor "seb"})]
+    (is (= revision (:revision (k/entry slow entry))) "the slow index has not seen the other revision")
+    (let [{r3 :revision} (k/revise! slow entry {:base r2 :body "builds on it" :actor "claude"})]
+      (is (string? r3) "the revision lands on the store's head")
+      (is (= r3 (:revision (k/entry slow entry))))
+      (index/refresh! (:store other))
+      (is (= "builds on it" (:body (k/entry other entry))) "the store holds it"))
+    (testing "a refusal after the catch-up names the store's current revision"
+      (let [{r4 :revision} (k/revise! other entry {:base (:revision (k/entry other entry)) :body "again" :actor "seb"})
+            refused (refusal #(k/revise! slow entry {:base "sha256-0" :body "lost" :actor "claude"}))]
+        (is (= :kajero/stale-base (:reason refused)))
+        (is (= r4 (:current refused)))))))
+
 (deftest a-second-process-write-becomes-visible
   (when (= :files *backend*)
     (let [{:keys [dir]} (location)

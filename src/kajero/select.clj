@@ -222,9 +222,10 @@
   (remove #{"and" ""} (str/split (str/trim (or selector "")) #"\s+")))
 
 (defn names?
-  "Whether the selector has the term `term`, alone or after `not`."
+  "Whether the selector has the term `term` anywhere: alone, after `not` or
+   as one alternative of an alternation."
   [selector term]
-  (boolean (some #{term} (terms selector))))
+  (boolean (some #{term} (mapcat #(str/split % #"\|") (terms selector)))))
 
 (defn reads-usage?
   "Whether the selector has a usage term anywhere, after `not` or in an

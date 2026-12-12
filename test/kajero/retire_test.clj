@@ -51,6 +51,16 @@
         "a search that asks for retired entries says why")
     (is (not (contains? (first (k/search nb "")) :retired)))))
 
+(deftest retired-holds-as-an-alternative-of-an-alternation
+  (let [nb (notebook)
+        {p :entry rev :revision} (k/write! nb probe)
+        {kp :entry} (k/write! nb keeper)
+        {other :entry} (k/write! nb (assoc probe :title "unrelated" :labels {"kind" "fact"}))]
+    (k/retire! nb p {:base rev :reason "a probe of the write path" :actor "claude"})
+    (is (= #{p kp} (ids (k/search nb "retired|label:kind=gotcha"))))
+    (is (= #{p kp} (ids (k/search nb "label:kind=gotcha|retired"))))
+    (is (not (contains? (ids (k/search nb "retired|label:kind=gotcha")) other)))))
+
 (deftest retiring-is-a-revision-in-the-history
   (let [nb (notebook)
         {p :entry rev :revision} (k/write! nb probe)

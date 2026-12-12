@@ -5,6 +5,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [kajero.core :as k]
+            [kajero.data :as data]
             [kajero.mcp :as mcp]
             [kajero.select :as select]
             [kajero.test-temp :as temp]))
@@ -139,6 +140,15 @@
     (is (= #{r} (ids results)))
     (is (= [(get-in reading [:hosts 1])] (:rows hit)) "the host, not the whole reading")
     (is (empty? (k/search nb "data:hosts.domain=mail.example.org")))))
+
+(deftest rows-are-read-from-edn-lists-as-from-vectors
+  (let [nb (notebook)
+        nested (write-reading nb "Hosts in a list" (data/read-edn "{:hosts ({:domain \"a\"} {:domain \"b\"})}"))
+        top (write-reading nb "Readings in a list" (data/read-edn "({:a 1} {:a 2})"))]
+    (is (= [{:domain "b"}] (:rows (first (k/search nb "data:hosts.domain=b")))))
+    (is (= #{nested} (ids (k/search nb "data:hosts.domain=b"))))
+    (is (= [{:a 1}] (:rows (first (k/search nb "data:a=1")))))
+    (is (= #{top} (ids (k/search nb "data:a=1"))))))
 
 (deftest terms-about-one-list-hold-in-the-same-element
   (let [nb (notebook)]
