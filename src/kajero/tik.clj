@@ -194,6 +194,10 @@
                       (when (seq ids)
                         (let [store (store!)
                               config (config-digest tik-root)
+                              ;; read before verifying, so an event appended
+                              ;; meanwhile makes the refusal stale instead of
+                              ;; becoming the key of a verdict that never judged it
+                              judged (into {} (map (fn [id] [id (try (events-key store id) (catch Exception _ nil))])) ids)
                               results (try (verify-batch store (vec ids))
                                            (catch ExceptionInfo e
                                              (let [p (if-let [t (api-type e)] (refusal-problem t) "tik-error")]
@@ -205,7 +209,7 @@
                                       (if-let [{:keys [type problem]} (:refused r)]
                                         ;; keyed like a verdict, so a refusal is not
                                         ;; asked again until the ticket changes
-                                        {:events (try (events-key store id) (catch Exception _ nil))
+                                        {:events (get judged id)
                                          :config config :ok false
                                          :problem (or problem (refusal-problem type))}
                                         {:events (set (map :event (:events r))) :config config

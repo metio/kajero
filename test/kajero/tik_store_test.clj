@@ -337,6 +337,21 @@
         (tik/for-display l done)
         (is (= 1 @calls))))))
 
+(deftest a-refusal-is-remembered-only-for-the-events-it-judged
+  (with-store :file
+    (fn [{:keys [root key done]}]
+      (let [calls (atom 0)
+            l (lookup root {:verify-batch (fn [store ids]
+                                            (if (= 1 (swap! calls inc))
+                                              ;; the event that fixes the ticket lands while it is judged
+                                              (do (apply tik! root "set" done "note=fixed" (signed key))
+                                                  (mapv (fn [id] {:ref id :refused {:problem "underivable"}}) ids))
+                                              (api/verify-tickets store ids)))})]
+        (is (= :pending (:verification (tik/for-display l done)))
+            "the refusal never judged the new event, so it is not its verdict")
+        (is (= :verified (:verification (tik/for-display l done))))
+        (is (= 2 @calls))))))
+
 (deftest a-notebook-read-returns-pending-tickets-at-once
   (with-store :file
     (fn [{:keys [root done]}]
