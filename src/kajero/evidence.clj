@@ -130,7 +130,8 @@
         shown (fn [ref r] (merge r {:evidence (:evidence ref) :kind kind-name}))
         check! (fn [ref]
                  (let [r (try (check ref)
-                              (catch Exception _
+                              #_{:splint/disable [lint/catch-throwable]}
+                              (catch Throwable _
                                 {:verification :unverifiable :reason "internal error"}))]
                    (lru/put! results (key-of ref) r
                              (when-let [t (when ttl-of (ttl-of r))] {:ttl-ms t}))))
@@ -140,7 +141,11 @@
                 (let [[{waiting :refs}] (swap-vals! queue update :refs #(vec (rest %)))
                       ref (first waiting)]
                   (when ref
-                    (try (check! ref) (catch Exception _ nil)))
+                    ;; an Error too, or the queue would stay :running? and
+                    ;; never start the worker again
+                    (try (check! ref)
+                         #_{:splint/disable [lint/catch-throwable]}
+                         (catch Throwable _ nil)))
                   ;; a reference stays queued while it is checked, so a read
                   ;; meanwhile does not queue it twice; the worker stops only
                   ;; when nothing arrived meanwhile, so none is left waiting

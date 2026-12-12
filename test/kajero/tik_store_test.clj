@@ -352,6 +352,18 @@
         (is (= :verified (:verification (tik/for-display l done))))
         (is (= 2 @calls))))))
 
+(deftest an-error-in-a-verification-leaves-the-worker-working
+  (with-store :file
+    (fn [{:keys [root done]}]
+      (let [calls (atom 0)
+            l (tik/store-lookup root {:verify-batch (fn [store ids]
+                                                      (when (= 1 (swap! calls inc)) (throw (AssertionError. "x")))
+                                                      (api/verify-tickets store ids))})]
+        (is (= :pending (:verification (tik/for-display l done))))
+        (is (= :verified (:verification (eventually 30000 #(= :verified (:verification %))
+                                                    #(tik/for-display l done))))
+            "a later read queues the ticket again and the worker verifies it")))))
+
 (deftest a-notebook-read-returns-pending-tickets-at-once
   (with-store :file
     (fn [{:keys [root done]}]

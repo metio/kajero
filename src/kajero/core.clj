@@ -541,7 +541,9 @@
 (defn- sign-quietly!
   [nb when-text]
   (try (sign-checkpoint! nb)
-       (catch Exception e
+       ;; any Throwable would end the schedule of keep-checkpointing!
+       #_{:splint/disable [lint/catch-throwable]}
+       (catch Throwable e
          (log! (str "signing a checkpoint " when-text " failed -") (or (ex-message e) (.getName (class e)))))))
 
 (defn keep-checkpointing!
@@ -554,7 +556,7 @@
     (when-let [{:keys [interval-ms]} (when (get-in @ck [:config :key]) (:config @ck))]
       (let [^ScheduledExecutorService exec (Executors/newSingleThreadScheduledExecutor (daemon-factory "kajero-checkpoint"))
             queued (atom false)
-            ;; an exception would end the schedule, and sign-quietly! logs its own
+            ;; a Throwable would end the schedule, and sign-quietly! logs its own
             task (fn [] (reset! queued false) (sign-quietly! nb "on schedule"))
             hook (Thread. ^Runnable (fn [] (sign-quietly! nb "at shutdown")) "kajero-checkpoint-shutdown")]
         (swap! ck assoc

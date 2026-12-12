@@ -14,6 +14,7 @@
             [kajero.cli]
             [kajero.core :as k]
             [kajero.index :as index]
+            [kajero.log :as log]
             [kajero.mcp :as mcp]
             [kajero.merkle :as merkle]
             [kajero.record :as record]
@@ -519,6 +520,14 @@
       (let [r (checkpoint/read-checkpoint (get-in env [:cfg :pubkey]) f)]
         (is (false? (:valid? r)))
         (is (str/starts-with? (:reason r) "unreadable"))))))
+
+(deftest an-error-while-signing-on-schedule-is-logged-not-thrown
+  ;; scheduleWithFixedDelay cancels every later run once its task throws
+  (let [lines (atom [])]
+    (with-redefs [k/sign-checkpoint! (fn [_] (throw (AssertionError. "x")))
+                  log/write-line! #(swap! lines conj %)]
+      (#'k/sign-quietly! nil "on schedule")
+      (is (some #(str/includes? (str %) "signing a checkpoint on schedule failed") @lines)))))
 
 (deftest writes-that-land-while-a-checkpoint-is-signed-stay-counted
   (when-let [env (setup)]

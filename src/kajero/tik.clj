@@ -219,8 +219,11 @@
         drain (fn drain []
                 (let [[{waiting :ids}] (swap-vals! queue update :ids #(vec (drop batch-bound %)))
                       batch (vec (take batch-bound waiting))]
+                  ;; an Error too, or the queue would stay :running? and
+                  ;; never start the worker again
                   (try (verify-now! batch)
-                       (catch Exception _ nil))
+                       #_{:splint/disable [lint/catch-throwable]}
+                       (catch Throwable _ nil))
                   ;; a ticket stays queued while it is verified, so a read
                   ;; meanwhile does not queue it twice; the worker stops only
                   ;; when nothing arrived meanwhile, so none is left waiting

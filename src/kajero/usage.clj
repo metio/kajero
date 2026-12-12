@@ -406,9 +406,10 @@
   [rec & [interval-ms]]
   (let [ms (long (or interval-ms flush-interval-ms))
         task (fn []
-               ;; an exception would end the schedule, and flush! logs its own failures
+               ;; any Throwable would end the schedule, and flush! logs its own failures
                (try (flush! rec)
-                    (catch Exception e (log! "kajero: usage flush failed -" (ex-message e)))))]
+                    #_{:splint/disable [lint/catch-throwable]}
+                    (catch Throwable e (log! "kajero: usage flush failed -" (or (ex-message e) (.getName (class e)))))))]
     (some-> ^ScheduledFuture (deref (:flusher rec)) (.cancel false))
     (reset! (:flusher rec)
             (.scheduleWithFixedDelay ^ScheduledExecutorService @scheduler ^Runnable task ms ms TimeUnit/MILLISECONDS))
