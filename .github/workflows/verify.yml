@@ -78,11 +78,11 @@ jobs:
       - name: Lint the Containerfile and the image scripts
         run: |
           hadolint Containerfile
-          shellcheck container/collect.sh dev/image-smoke.sh
+          shellcheck container/collect.sh dev/image-smoke.sh dev/image-stage.sh
       - name: Build the container image around the native binary
         # The SQLite library comes from the uberjar the binary was built from.
         run: |
-          unzip -p target/kajero.jar org/sqlite/native/Linux/x86_64/libsqlitejdbc.so > target/libsqlitejdbc.so
+          sh dev/image-stage.sh amd64 target/kajero target/kajero.jar
           docker build --tag kajero:verify --file Containerfile .
       - name: Smoke-test the container image
         # The runner has libraries and programs the image may lack, so the
@@ -94,7 +94,8 @@ jobs:
     # The native binaries for arm64 the release publishes, Linux with glibc
     # and macOS on Apple silicon, each built on a runner of its platform
     # because native-image cannot cross-compile, and smoke-tested there with
-    # the uberjar.
+    # the uberjar. The Linux one also goes into the linux/arm64 image, which
+    # is built and smoke-tested natively on its runner.
     name: Native (${{ matrix.asset }})
     strategy:
       fail-fast: false
@@ -133,6 +134,14 @@ jobs:
         run: bb dev/smoke.clj target/kajero
       - name: Smoke-test the uberjar
         run: bb dev/smoke.clj java --enable-native-access=ALL-UNNAMED -jar target/kajero.jar
+      - name: Build the linux/arm64 container image around the native binary
+        if: runner.os == 'Linux'
+        run: |
+          sh dev/image-stage.sh arm64 target/kajero target/kajero.jar
+          docker build --tag kajero:verify --file Containerfile .
+      - name: Smoke-test the linux/arm64 container image
+        if: runner.os == 'Linux'
+        run: sh dev/image-smoke.sh kajero:verify
   verify:
     # The single required check: new jobs only need to be listed here.
     name: Verify
