@@ -1496,7 +1496,8 @@ from the command line and the pages have no session, so they add to
 
 The counts live beside the notebook and never in it: in the `usage`,
 `usage_folded` and `usage_meta` tables of the database, or in
-`<dir>.usage.edn` next to a flat-file notebook. They are unsigned, deleting
+`<dir>.usage.edn` next to a flat-file notebook, whose writers take turns
+through an OS lock on `<dir>.usage.edn.lock`. They are unsigned, deleting
 them loses only the measurement, and daily rows older than 180 days fold
 into one total per entry. A count is kept in memory and written every 30
 seconds, when the server shuts down, and when a command-line command ends,

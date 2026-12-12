@@ -504,3 +504,14 @@
       (try
         (is (true? (deref done 5000 false)))
         (finally (some-> ^java.util.concurrent.ScheduledFuture (deref (:flusher rec)) (.cancel false)))))))
+
+(deftest two-writers-of-one-usage-file-keep-every-count
+  ;; each kajero process on a flat-file notebook has its own log of the same file
+  (let [path (str (temp/temp-dir) "/notes.usage.edn")
+        logs [(usage/file-log path) (usage/file-log path)]
+        start (java.util.concurrent.CountDownLatch. 1)
+        writers (mapv (fn [l] (future (.await start) (dotimes [_ 500] (usage/add! l "2026-11-25" {"e" {:returned 1}}))))
+                      logs)]
+    (.countDown start)
+    (run! deref writers)
+    (is (= 1000 (get-in (usage/snapshot (first logs)) [:days "e" "2026-11-25" :returned])))))
