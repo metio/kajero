@@ -122,6 +122,31 @@
              (refusal #(k/observe-many! nb {:actor "claude"
                                             :observations (repeat 501 {:entry (ids 0) :outcome "held"})})))))))
 
+(deftest an-ambiguous-short-id-is-refused-as-its-own-item
+  (let [nb (notebook)
+        placed! (fn [id]
+                  (let [rec {:entry id :seq 1 :base nil :title (str "placed " id) :body "" :labels {"kind" "fact"}
+                             :evidence [] :actor "seb" :at "2026-11-01T00:00:00Z"}]
+                    (store/append! (:store nb) :revision rec nil)
+                    id))
+        a (placed! "aaaa0001-0000-4000-8000-000000000001")
+        _ (placed! "bbbb0001-0000-4000-8000-000000000001")
+        _ (placed! "bbbb0002-0000-4000-8000-000000000002")
+        d (placed! "dddd0001-0000-4000-8000-000000000001")
+        observed (fn [id] (count (filter #(= :observation (:kind %)) (k/history nb id))))
+        [ra rb rd :as results] (k/observe-many! nb {:actor "claude"
+                                                    :observations [{:entry a :outcome "held" :evidence ["book"]}
+                                                                   {:entry "bbbb" :outcome "held" :evidence ["book"]}
+                                                                   {:entry d :outcome "held" :evidence ["book"]}]})]
+    (is (= 3 (count results)) "the call answers every item")
+    (is (= a (:entry ra)))
+    (is (string? (:observation ra)))
+    (is (= {:entry "bbbb" :refused "ambiguous-id"} (select-keys rb [:entry :refused])))
+    (is (re-find #"fits 2 entries" (:message rb)))
+    (is (= d (:entry rd)))
+    (is (string? (:observation rd)) "an item after the ambiguous one is recorded")
+    (is (= [1 1] [(observed a) (observed d)]))))
+
 (deftest a-failed-observation-disputes-until-a-new-revision-answers
   (let [nb (notebook)
         {:keys [entry revision]} (k/write! nb gotcha)]

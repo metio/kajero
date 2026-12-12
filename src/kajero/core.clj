@@ -1304,13 +1304,21 @@
    when it joins the heads of a fork. A forked entry takes only a revision
    naming every head as its bases (ADR 0002); any other entry takes one
    naming its current revision, as :base or as the one element of
-   :bases. Everything else is refused, naming the heads."
+   :bases. Everything else is refused, naming the heads.
+
+   An index answers heads from what it read at its last refresh, so bases
+   that differ from its heads may name a revision another process
+   appended since; the index catches up once before a refusal is decided,
+   and the heads a refusal names are the store's."
   [nb id base bases]
-  (let [hs (heads nb id)
+  (let [named (set (if (seq bases) bases (when base [base])))
+        hs (let [hs (heads nb id)]
+             (if (= named (set (keys hs)))
+               hs
+               (do (index/catch-up! (:store nb)) (heads nb id))))
         _ (when (empty? hs) (refuse! :kajero/no-entry (str "no entry " id) {:entry id}))
         cur (revs/current hs)
-        cur-hash (record/hash-of cur)
-        named (set (if (seq bases) bases (when base [base])))]
+        cur-hash (record/hash-of cur)]
     (cond
       (= named (set (keys hs)))
       (cond-> {:cur cur :base cur-hash :seq (inc (long (reduce max 0 (map #(long (or (:seq %) 0)) (vals hs)))))}
@@ -1506,16 +1514,27 @@
     (refuse! :kajero/too-many-observations
              (format "observe-many takes at most %d observations, got %d" max-observations (count observations))
              {:count (count observations)}))
-  (mapv (fn [{:keys [entry] :as o}]
-          (let [id (resolve-id nb (str entry))]
-            (try
-              (assoc (observe! nb id (merge (select-keys o [:outcome :revision :evidence :corrects :selector])
-                                            {:actor actor :key key}))
-                     :entry id)
-              (catch clojure.lang.ExceptionInfo e
-                (merge {:entry id :refused (some-> (:reason (ex-data e)) name) :message (ex-message e)}
-                       (select-keys (ex-data e) [:field :rule :findings]))))))
-        observations))
+  (let [refusal (fn [entry e]
+                  (merge {:entry entry :refused (some-> (:reason (ex-data e)) name) :message (ex-message e)}
+                         (select-keys (ex-data e) [:field :rule :findings])))
+        ;; Every id is resolved before the first observation is written, so a
+        ;; prefix that fits several entries is refused as its own item and
+        ;; no write depends on how far the list got.
+        resolved (mapv (fn [{:keys [entry]}]
+                         (try {:id (resolve-id nb (str entry))}
+                              (catch clojure.lang.ExceptionInfo e
+                                {:refusal (refusal (str entry) e)})))
+                       observations)]
+    (mapv (fn [o {:keys [id] :as r}]
+            (if (contains? r :refusal)
+              (:refusal r)
+              (try
+                (assoc (observe! nb id (merge (select-keys o [:outcome :revision :evidence :corrects :selector])
+                                              {:actor actor :key key}))
+                       :entry id)
+                (catch clojure.lang.ExceptionInfo e
+                  (refusal id e)))))
+          observations resolved)))
 
 (defn link!
   "Links two entries: `supersedes`, `see-also` or `contradicts`."
