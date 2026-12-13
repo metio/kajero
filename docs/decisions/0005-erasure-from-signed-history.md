@@ -1,7 +1,7 @@
 ---
 type: decision
-status: proposed
-date: 2026-12-03
+status: accepted
+date: 2026-12-06
 title: Each record is a signed envelope committing to a salted payload stored apart; erasure deletes the payload and appends a signed erasure record that verification, checkpoints and sync accept
 supersedes: null
 ---

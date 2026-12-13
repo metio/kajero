@@ -1,7 +1,7 @@
 ---
 type: decision
-status: proposed
-date: 2026-12-06
+status: accepted
+date: 2026-12-13
 title: An answer cites entry@revision, and a citation list is verified later by a read-only check that answers metadata only
 supersedes: null
 ---
