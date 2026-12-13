@@ -1,7 +1,7 @@
 ---
 type: decision
-status: proposed
-date: 2026-12-06
+status: accepted
+date: 2026-12-13
 title: An entry names an operator allow-listed re-check by id and parameters; a scheduler signed as its own actor runs it without a shell and records held or failed, and nothing for a run that could not finish
 supersedes: null
 ---
