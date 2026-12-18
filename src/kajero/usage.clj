@@ -37,11 +37,13 @@
             [clojure.string :as str]
             [kajero.log :as log])
   (:import (java.io File)
+           (java.nio.channels FileChannel FileLock)
+           (java.nio.file OpenOption StandardOpenOption)
            (java.security SecureRandom)
            (java.sql Connection PreparedStatement ResultSet)
            (java.time Duration Instant LocalDate ZoneOffset)
            (java.util HexFormat)
-           (java.util.concurrent Executors ScheduledExecutorService ScheduledFuture ThreadFactory TimeUnit)))
+           (java.util.concurrent ConcurrentHashMap Executors ScheduledExecutorService ScheduledFuture ThreadFactory TimeUnit)))
 
 (def retention-days
   "Daily rows older than this many days fold into one total per entry."
@@ -260,20 +262,41 @@
           (update :days #(into {} (remove (comp empty? val)) %))
           (update :folded-through #(if (and % (pos? (compare % before))) % before))))))
 
+(def ^:private file-monitors (ConcurrentHashMap.))
+
+(defn- with-file-lock
+  "Calls `f` holding the lock of the usage file `file`: a monitor per file
+   in this process, and an exclusive OS lock on `<file>.lock` between
+   processes. Every `kajero mcp`, `kajero serve` and CLI command on a
+   flat-file notebook writes the same usage file, and each write reads the
+   whole file and replaces it, so without the lock two of them lose each
+   other's counts. The JVM refuses a second OS lock on one file from the
+   same process, hence the monitor around it."
+  [^File file f]
+  (let [monitor (.computeIfAbsent ^ConcurrentHashMap file-monitors (.getCanonicalPath file)
+                                  (reify java.util.function.Function (apply [_ _] (Object.))))]
+    (locking monitor
+      (.mkdirs (.getParentFile (.getAbsoluteFile file)))
+      (with-open [ch (FileChannel/open (.toPath (io/file (str (.getAbsolutePath file) ".lock")))
+                                       ^"[Ljava.nio.file.OpenOption;"
+                                       (into-array OpenOption [StandardOpenOption/CREATE StandardOpenOption/WRITE]))
+                  ^FileLock _ (.lock ch)]
+        (f)))))
+
 (defrecord FileLog [^File file ops]
   Log
-  (add! [this d counts]
-    (locking this
-      (write-counts! ops file (add-counts (read-counts file) d counts))))
-  (fold! [this before]
-    (locking this
-      (when (.exists file)
-        (let [c (read-counts file)
-              folded (fold-counts c before)]
-          (when-not (identical? c folded)
-            (write-counts! ops file folded))))))
-  (snapshot [this]
-    (locking this (read-counts file))))
+  (add! [_ d counts]
+    (with-file-lock file
+      #(write-counts! ops file (add-counts (read-counts file) d counts))))
+  (fold! [_ before]
+    (with-file-lock file
+      #(when (.exists file)
+         (let [c (read-counts file)
+               folded (fold-counts c before)]
+           (when-not (identical? c folded)
+             (write-counts! ops file folded))))))
+  ;; a write replaces the file in one rename, so a read needs no lock
+  (snapshot [_] (read-counts file)))
 
 (defn file-log
   "The counts in the EDN file `path`, made by the first count. Option
@@ -406,9 +429,10 @@
   [rec & [interval-ms]]
   (let [ms (long (or interval-ms flush-interval-ms))
         task (fn []
-               ;; an exception would end the schedule, and flush! logs its own failures
+               ;; any Throwable would end the schedule, and flush! logs its own failures
                (try (flush! rec)
-                    (catch Exception e (log! "kajero: usage flush failed -" (ex-message e)))))]
+                    #_{:splint/disable [lint/catch-throwable]}
+                    (catch Throwable e (log! "kajero: usage flush failed -" (or (ex-message e) (.getName (class e)))))))]
     (some-> ^ScheduledFuture (deref (:flusher rec)) (.cancel false))
     (reset! (:flusher rec)
             (.scheduleWithFixedDelay ^ScheduledExecutorService @scheduler ^Runnable task ms ms TimeUnit/MILLISECONDS))
