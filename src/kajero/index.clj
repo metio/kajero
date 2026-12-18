@@ -380,3 +380,10 @@
   "The store behind `s`, or `s` itself when it has no index."
   [s]
   (if (instance? Indexed s) (:inner s) s))
+
+(defn catch-up!
+  "Refreshes `s` now when it is an index, waiting for a refresh another
+   thread is running; does nothing for a store without one, which always
+   answers from its records."
+  [s]
+  (when (instance? Indexed s) (refresh! s)))
