@@ -76,6 +76,13 @@
   (let [segs (str/split field #"\.")]
     (into [] (mapcat (fn [[ctx node]] (walk node ctx segs value))) (roots data))))
 
+(defn- at
+  "The element of `data` at context `ctx`. A context steps into lists by
+   index, and EDN data may hold lists, which get-in does not index, so a
+   sequential node is stepped into with nth."
+  [data ctx]
+  (reduce (fn [node k] (if (sequential? node) (nth node k nil) (get node k))) data ctx))
+
 (defn- prefix? [p c]
   (and (<= (count p) (count c)) (= p (subvec c 0 (count p)))))
 
@@ -89,4 +96,4 @@
         candidates (distinct (apply concat per-term))
         together (filterv (fn [c] (every? (fn [cs] (some #(prefix? % c) cs)) per-term)) candidates)
         deepest (remove (fn [c] (some #(and (not= % c) (prefix? c %)) together)) together)]
-    (mapv #(if (empty? %) data (get-in data %)) deepest)))
+    (mapv #(at data %) deepest)))
