@@ -1,7 +1,7 @@
 ---
 type: decision
-status: proposed
-date: 2026-12-06
+status: accepted
+date: 2026-12-13
 title: Evidence is checked by one small resolver per kind; Git commits against configured clones, digest-pinned URLs only when fetching is turned on, GitHub pull requests and issues through the API with a token file, all advisory and never on the read path
 supersedes: null
 ---

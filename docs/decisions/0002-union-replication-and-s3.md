@@ -133,7 +133,7 @@ decision left open:
   receiving side's actors file, unsigned records refused unless allowed.
   One failure refuses the whole sync.
 - **ADR 0005.** Revision files are named by the hash of the record a
-  signature covers. Under the proposed envelope and payload split that
+  signature covers. Under its envelope and payload split that
   record is the envelope, so `entries/<entry>/revisions/<hash>.edn` keeps
   its meaning, payloads would go to `payloads/<hash>.edn` beside it as a
   layout 3, `put!` would gain a delete for payload keys only, and the
