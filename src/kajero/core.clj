@@ -515,6 +515,10 @@
       (locking ck
         (let [reg (registry nb)
               st (:store nb)
+              ;; writers count without this lock; read before the tree, so
+              ;; every write counted here is in it and a write that lands
+              ;; while the checkpoint is signed stays counted
+              w0 (long (:writes @ck))
               t0 (index/tree st)
               t (if (= (:digest reg) (tree-actors t0 (:digest reg))) t0 (index/rebuild-tree! st))
               d (tree-actors t (:digest reg))]
@@ -524,9 +528,9 @@
                   h (:header latest)
                   root (merkle/root merkle/format-version d (merkle/digest (:merkle t)))]
               (if (and latest (= root (:root h)) (= (merkle/digest (merkle/build gone)) (:missing-tree h)))
-                (do (swap! ck assoc :writes 0) latest)
+                (do (swap! ck update :writes - w0) latest)
                 (let [c (checkpoint/sign! config {:tree (:merkle t) :actors d :missing-leaves gone :at (now)})]
-                  (swap! ck assoc :latest c :candidates gone :writes 0)
+                  (swap! ck #(-> % (assoc :latest c :candidates gone) (update :writes - w0)))
                   c)))))))))
 
 (defn- daemon-factory
@@ -537,7 +541,9 @@
 (defn- sign-quietly!
   [nb when-text]
   (try (sign-checkpoint! nb)
-       (catch Exception e
+       ;; any Throwable would end the schedule of keep-checkpointing!
+       #_{:splint/disable [lint/catch-throwable]}
+       (catch Throwable e
          (log! (str "signing a checkpoint " when-text " failed -") (or (ex-message e) (.getName (class e)))))))
 
 (defn keep-checkpointing!
@@ -550,7 +556,7 @@
     (when-let [{:keys [interval-ms]} (when (get-in @ck [:config :key]) (:config @ck))]
       (let [^ScheduledExecutorService exec (Executors/newSingleThreadScheduledExecutor (daemon-factory "kajero-checkpoint"))
             queued (atom false)
-            ;; an exception would end the schedule, and sign-quietly! logs its own
+            ;; a Throwable would end the schedule, and sign-quietly! logs its own
             task (fn [] (reset! queued false) (sign-quietly! nb "on schedule"))
             hook (Thread. ^Runnable (fn [] (sign-quietly! nb "at shutdown")) "kajero-checkpoint-shutdown")]
         (swap! ck assoc

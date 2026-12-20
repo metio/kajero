@@ -318,6 +318,17 @@
           (is (true? (deref done 5000 false)))
           (finally (stop)))))))
 
+(deftest a-tick-that-throws-an-error-does-not-stop-the-schedule
+  (let [calls (atom 0)
+        done (promise)]
+    (with-redefs [scheduler/tick! (fn [_] (when (= 2 (swap! calls inc)) (deliver done true))
+                                    (throw (AssertionError. "x")))
+                  log/write-line! (fn [_])]
+      (let [stop (scheduler/start! {:cfg {:tick-ms 10}})]
+        (try
+          (is (true? (deref done 5000 false)))
+          (finally (stop)))))))
+
 (deftest recheck-evidence-passes-the-secret-check
   ;; the observation's evidence is digests and counts, never output
   (is (= ["recheck:equals@sha256:00" "output:sha256:11" "exit 0 after 1 ms; stdout 0 characters, stderr 0 characters"]

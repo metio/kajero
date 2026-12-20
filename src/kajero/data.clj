@@ -10,7 +10,8 @@
    schema's current revision when it is written.
 
    Schemas are data and never code: malli's evaluator is disabled, so a
-   schema whose :fn names a function is refused instead of evaluated."
+   schema whose :fn names a function is refused instead of evaluated, and
+   an :re pattern may read only max-regex-steps characters per check."
   (:require [briko.edn :as bedn]
             [malli.core :as m]
             [malli.error :as me]))
@@ -31,7 +32,51 @@
        (catch Exception e
          (throw (ex-info (str "the data is not EDN: " (ex-message e)) {:reason :kajero/bad-edn})))))
 
-(def ^:private options {::m/disable-sci true})
+(def max-regex-steps
+  "How many characters the :re schemas of one check may read, summed over
+   every string the data holds. A linear pattern reads each character a few
+   times, so this admits several passes over the largest data a client may
+   send; a backtracking pattern that would run for hours reaches it within
+   about a second instead."
+  100000000)
+
+(defn- out-of-steps []
+  (ex-info (str "a regex of the schema read more than " max-regex-steps
+                " characters of the data; a pattern that backtracks this much cannot be checked")
+           {:reason :kajero/bad-schema}))
+
+(deftype ^:private CountedChars [^CharSequence s ^longs steps]
+  CharSequence
+  (length [_] (.length s))
+  (charAt [_ i]
+    (let [left (dec (aget steps 0))]
+      (when (neg? left) (throw (out-of-steps)))
+      (aset steps 0 left)
+      (.charAt s i)))
+  (subSequence [_ start end] (CountedChars. (.subSequence s start end) steps))
+  (toString [_] (str s)))
+
+(def ^:private ^:dynamic *steps*
+  "The characters the :re schemas of the running check may still read."
+  nil)
+
+(def ^:private bounded-re
+  "malli's :re, matching through CountedChars so that a writer's pattern
+   cannot backtrack without bound. java.util.regex ignores interruption, so
+   only a pattern that stops reading can be stopped."
+  (m/-simple-schema
+   {:type :re
+    :min 1
+    :max 1
+    :compile (fn [_ [child] _]
+               (let [re (re-pattern child)]
+                 {:pred (fn [x]
+                          (and (instance? CharSequence x)
+                               (.find (re-matcher re (CountedChars. x (or *steps* (long-array [max-regex-steps])))))))}))}))
+
+(def ^:private options
+  {::m/disable-sci true
+   :registry (assoc (m/default-schemas) :re bounded-re)})
 
 (defn schema
   "The malli schema of `form`, or ex-info {:reason :kajero/bad-schema}."
@@ -43,9 +88,13 @@
                       {:reason :kajero/bad-schema})))))
 
 (defn explain
-  "nil when `data` fits the schema, else its errors in plain words."
+  "nil when `data` fits the schema, else its errors in plain words. A
+   check whose :re patterns read more than max-regex-steps characters is
+   ex-info {:reason :kajero/bad-schema}."
   [schema-form data]
-  (some-> (m/explain (schema schema-form) data) me/humanize))
+  (let [s (schema schema-form)]
+    (binding [*steps* (long-array [max-regex-steps])]
+      (some-> (m/explain s data) me/humanize))))
 
 (def coverage-schema
   "The data of an entry labelled kind=coverage: the record that a question

@@ -307,6 +307,24 @@
       (is (= 405 (:status (request port "DELETE" "/healthz"))))
       (finally (.stop server 0)))))
 
+(deftest a-head-request-is-answered-without-a-body-and-counted
+  (let [port (free-port)
+        reg (metrics/registry (constantly {}))
+        lines (atom [])
+        server (web/start-ops! {:bind "127.0.0.1" :port port} [["notebook" (constantly true)]]
+                               {:metrics reg :metrics-token nil} nil)]
+    (try
+      (with-redefs [log/write-line! #(swap! lines conj %)]
+        (let [r (request port "HEAD" "/healthz")]
+          (is (= 200 (:status r)))
+          (is (= "" (:body r)))))
+      (is (not-any? #(str/includes? % "internal error") @lines) "no internal error is logged")
+      (is (= 1.0 (some (fn [[n l v]] (when (and (= "kajero_http_requests_total" n)
+                                                (= "{route=\"healthz\",status=\"200\"}" l))
+                                       v))
+                       (mt/parse (metrics/text reg)))))
+      (finally (.stop server 0)))))
+
 (deftest the-operator-listener-without-a-metrics-token-answers-404-on-metrics
   (let [port (free-port)
         reg (metrics/registry (constantly {}))

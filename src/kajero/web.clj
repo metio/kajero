@@ -927,9 +927,12 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
    {:csp "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' https: data:; form-action 'self'; frame-ancestors 'none'"}))
 
 (defn- send!
-  "Sends the response map to `ex`."
+  "Sends the response map to `ex`. The answer to HEAD carries the headers
+   alone: the JDK closes the body stream of a HEAD exchange, so writing to
+   it throws."
   [^HttpExchange ex {:keys [status headers body]}]
-  (let [bytes (.getBytes (str body) StandardCharsets/UTF_8)
+  (let [head? (= "HEAD" (.getRequestMethod ex))
+        bytes (.getBytes (str body) StandardCharsets/UTF_8)
         hs (.getResponseHeaders ex)]
     (.set hs "Content-Type" (get headers "Content-Type" "text/html; charset=utf-8"))
     (doseq [[k v] page-headers] (.set hs k v))
@@ -938,8 +941,17 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
       (if (sequential? v)
         (do (.remove hs k) (doseq [x v] (.add hs k (str x))))
         (.set hs k v)))
-    (.sendResponseHeaders ex status (if (empty? bytes) -1 (alength bytes)))
-    (with-open [out (.getResponseBody ex)] (.write out bytes))))
+    (.sendResponseHeaders ex status (if (or head? (empty? bytes)) -1 (alength bytes)))
+    (with-open [out (.getResponseBody ex)]
+      (when-not head? (.write out bytes)))))
+
+(defn- send-error!
+  "Answers 500 with `body` on `ex`, when its headers are not sent yet: a
+   failure after they were cannot be answered, and the request is still
+   counted and logged."
+  [^HttpExchange ex body]
+  (try (send! ex {:status 500 :body body})
+       (catch java.io.IOException _ nil)))
 
 (defn surfaces
   "What a server offers: the names in `given` (comma-separated http and
@@ -1148,7 +1160,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                                        #_{:splint/disable [lint/catch-throwable]}
                                        (catch Throwable t
                                          (log-error! ex t)
-                                         (send! ex {:status 500 :body "internal error"})
+                                         (send-error! ex "internal error")
                                          500)
                                        (finally (.close ex)))
                               route-name (ops/route (.getRawPath (.getRequestURI ex)))]
@@ -1195,7 +1207,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                                        #_{:splint/disable [lint/catch-throwable]}
                                        (catch Throwable t
                                          (log-error! ex t)
-                                         (send! ex {:status 500 :body (str "internal error: " (ex-message t))})
+                                         (send-error! ex (str "internal error: " (ex-message t)))
                                          500)
                                        (finally (.close ex)))
                               {actor :kajero/actor r :kajero/registry route-path :kajero/route-path} @meta
