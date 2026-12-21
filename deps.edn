@@ -26,6 +26,15 @@
         org.commonmark/commonmark {:mvn/version "0.24.0"}
         org.commonmark/commonmark-ext-gfm-tables {:mvn/version "0.24.0"}
         org.commonmark/commonmark-ext-task-list-items {:mvn/version "0.24.0"}}
+ ;; Google's mirror of Maven Central, under a name of its own so that
+ ;; tools.deps asks it after central and clojars. clj-watson looks up the
+ ;; latest version of every dependency with an advisory by reading
+ ;; maven-metadata.xml from these repositories, and it puts its own
+ ;; central and clojars over any of the same name. Central answers the
+ ;; shared CI runners with HTTP 429 at times, and without a second source
+ ;; of central's metadata the lookup finds no version and the scan fails
+ ;; with a NullPointerException instead of a verdict.
+ :mvn/repos {"central-mirror" {:url "https://maven-central.storage-download.googleapis.com/maven2/"}}
  :aliases
  {;; graal-build-time initialises the Clojure namespaces at image build
   ;; time, which native-image needs for AOT-compiled Clojure
