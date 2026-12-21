@@ -802,6 +802,7 @@ Every variable kajero reads, and where it is described:
 | `KAJERO_EVIDENCE` | | [Git commits and digest-pinned URLs as evidence](#git-commits-and-digest-pinned-urls-as-evidence) |
 | `KAJERO_RECHECKS` | | [Re-checks](#re-checks) |
 | `KAJERO_CHECKPOINT_KEY`, `KAJERO_CHECKPOINT_PUBKEY`, `KAJERO_CHECKPOINT_DIR`, `KAJERO_CHECKPOINT_INTERVAL`, `KAJERO_CHECKPOINT_WRITES`, `KAJERO_CHECKPOINT_KEEP` | | [Signed checkpoints](#signed-checkpoints) |
+| `KAJERO_ANCHOR_DIR`, `KAJERO_ANCHOR_WITNESSES` | | [Retained anchors](#retained-anchors) |
 
 ### Upgrades
 
@@ -1378,6 +1379,49 @@ ssh-keygen -t ed25519 -N '' -C kajero-checkpoint -f ~/.config/kajero/checkpoint_
 export KAJERO_CHECKPOINT_KEY=~/.config/kajero/checkpoint_ed25519
 export KAJERO_CHECKPOINT_PUBKEY=~/.config/kajero/checkpoint_ed25519.pub
 ```
+
+
+## Retained anchors
+
+Checkpoints are a cache: the newest few are kept, under an ed25519 key that
+a quantum computer breaks. A retained anchor is the notebook's long-lived
+root. It holds one checkpoint's header and leaves, so every record hash and
+verdict of that moment, and is never pruned. tik's witness keys sign it
+with the RFC 10073 composite `id-MLDSA87-ECDSA-P384-SHA512` under the
+context string `kajero-anchor`, so the signature counts only while both
+ML-DSA-87 and ECDSA P-384 hold, and never passes for a signature over a tik
+anchor or any other object. Each anchor names the digest of the one before
+it, so the chain proves the oldest anchor as long as the newest one holds.
+A reader pins an anchor by its digest, which involves no signature.
+
+```sh
+# where the notebook is, with the checkpoint key pinned
+KAJERO_DIR=~/notes KAJERO_CHECKPOINT_PUBKEY=~/.config/kajero/checkpoint_ed25519.pub \
+  kajero anchor make
+# where the offline witness key is
+kajero anchor sign ~/notes.anchors/20261221T101500000Z-1a2b3c4d5e6f7a8b.anchor --key witness.pem
+# anywhere the anchors are
+KAJERO_DIR=~/notes KAJERO_ANCHOR_WITNESSES=~/.config/kajero/anchor-witnesses kajero anchor verify
+```
+
+`anchor make` copies the latest checkpoint valid under
+`KAJERO_CHECKPOINT_PUBKEY` into `<time>-<root>.anchor`, and refuses when the
+newest anchor already holds the same root. `anchor sign` opens no notebook
+and writes `<anchor>.csig.<fingerprint>` beside the anchor, where the
+fingerprint is the hex SHA-256 of the composite public key. `anchor verify`
+lists every anchor with its digest and exits 1 unless at least one anchor
+exists and each one is valid, names its predecessor and carries a verifying
+signature from every pinned witness.
+
+| Variable | Meaning |
+| --- | --- |
+| `KAJERO_ANCHOR_DIR` | where anchors live, by default `<KAJERO_DIR>.anchors` or `<KAJERO_DB>.anchors` |
+| `KAJERO_ANCHOR_WITNESSES` | the witnesses file: one `<name> mldsa87-p384 <base64>` line per witness key |
+
+A witness key that the actors file also names for a record signer pins
+nothing, and neither does a key named on two lines. Anchors sit beside the
+store, like checkpoints, so neither a sync nor a backup carries them; keep
+them, and publish each digest the day it is made.
 
 ## Selectors
 

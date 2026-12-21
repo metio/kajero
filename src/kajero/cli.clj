@@ -23,6 +23,11 @@
                      the pinned checkpoint key and where checkpoints live -
                      see kajero.checkpoint/settings; the command line reads
                      checkpoints and never signs one
+     KAJERO_ANCHOR_DIR, KAJERO_ANCHOR_WITNESSES
+                     where retained anchors live and the witnesses file
+                     that pins the witness keys - see kajero.anchor;
+                     `anchor make` copies the latest checkpoint valid
+                     under KAJERO_CHECKPOINT_PUBKEY into a new anchor
      KAJERO_RECHECKS the EDN file configuring the re-checks entries may name
                      (see kajero.recheck.config); `recheck run` runs the
                      due ones as its actor, and writes come back with a
@@ -41,6 +46,7 @@
    `store migrate` and `sync` open the notebooks they name as stores, with
    no index, checkpoint or usage counting, and never create one."
   (:require [briko.cli :as cli]
+            [kajero.anchor :as anchor]
             [briko.fs :as bfs]
             [briko.json :as bj]
             [clojure.java.io :as io]
@@ -127,6 +133,15 @@
                " revision exists and is current, its signature and standing; exits 1 unless every one is intact")}
    {:path ["checkpoint"] :max-args 0 :options []
     :desc "the latest signed checkpoint: its root, age, the records it covers and those now missing"}
+   {:path ["anchor" "make"] :max-args 0 :options []
+    :desc (str "a retained anchor of the latest checkpoint valid under KAJERO_CHECKPOINT_PUBKEY, unsigned,"
+               " naming the newest anchor as its predecessor; prints its file and digest, which readers pin")}
+   {:path ["anchor" "sign"] :args "FILE" :max-args 1 :options [:key]
+    :desc (str "sign the anchor FILE with the composite witness key --key under the context kajero-anchor;"
+               " opens no notebook, so it runs where the offline key is")}
+   {:path ["anchor" "verify"] :max-args 0 :options []
+    :desc (str "every anchor, its digest and whether every witness of KAJERO_ANCHOR_WITNESSES signed it and"
+               " it names its predecessor; exits 1 unless there is an anchor and every one holds")}
    {:path ["store" "migrate"] :max-args 0 :options [:apply]
     :desc (str "move the notebook to content-addressed revisions (layout 2); without --apply only report what"
                " would change. Stop every kajero process on the notebook and back it up first")}
@@ -429,6 +444,42 @@
                              (zero? (long (get-in checked [:signatures :bad-signature] 0)))
                              (empty? failures)))))
 
+(defn- run-anchor
+  "The result of the parsed anchor command. `getenv` reads the
+   environment. `make` and `verify` read files beside the notebook
+   KAJERO_DIR or KAJERO_DB names and never open it; `sign` reads only
+   the anchor file and the key."
+  [getenv [command pos flags]]
+  (let [store {:dir (getenv "KAJERO_DIR") :path (or (getenv "KAJERO_DB") "notes.db")}
+        {:keys [dir witnesses-file]} (anchor/settings getenv store)]
+    (case (second (:path command))
+      "make" (let [cfg (checkpoint/prepare (checkpoint/settings #(when-not (= "KAJERO_CHECKPOINT_KEY" %) (getenv %)) store)
+                                           (some-> (getenv "KAJERO_ACTORS") slurp))
+                   c (or (:config cfg)
+                         (throw (ex-info (str "KAJERO_CHECKPOINT_PUBKEY must pin the checkpoint key an anchor is made under"
+                                              (when (seq (:warnings cfg)) (str ": " (str/join "; " (:warnings cfg)))))
+                                         {:reason :anchor/no-checkpoint-key})))
+                   latest (or (:latest (checkpoint/latest c))
+                              (throw (ex-info "no checkpoint is valid under the pinned key" {:reason :anchor/no-checkpoint})))]
+               (anchor/make! dir latest (java.time.Instant/now)))
+      "sign" (let [f (or (first pos) (throw (ex-info "kajero anchor sign needs FILE" {:reason :kajero/usage})))
+                   k (or (one flags :key) (throw (ex-info "kajero anchor sign needs --key" {:reason :kajero/usage})))]
+               (anchor/sign! f k))
+      "verify" (let [{:keys [witnesses warnings]}
+                     (if witnesses-file
+                       (anchor/prepare (slurp witnesses-file) (some-> (getenv "KAJERO_ACTORS") slurp))
+                       {:witnesses [] :warnings ["KAJERO_ANCHOR_WITNESSES names no witnesses file"]})
+                     anchors (anchor/verify-dir dir witnesses)]
+                 (exit-unless {:dir dir :witnesses (mapv #(select-keys % [:name :fingerprint]) witnesses)
+                               :warnings warnings :anchors anchors}
+                              (and (seq anchors) (every? (comp empty? :problems) anchors)))))))
+
+(defn anchor-command
+  "The result of the anchor command args (the words after `anchor`), see
+   `run-anchor`."
+  [getenv args]
+  (run-anchor getenv (parse (cons "anchor" args))))
+
 (defn- run-store
   "The result of `kajero store migrate`, on the notebook the environment
    names, opened as a bare store."
@@ -592,6 +643,14 @@
         ;; a skill command reads no notebook, so it opens none
         "skill"
         (let [result (run-skill env skills/served parsed)]
+          (print (kp/pretty result))
+          (flush)
+          (shutdown-agents)
+          (when (= 1 (:kajero/exit (meta result)))
+            (System/exit 1)))
+        ;; nor does an anchor command: anchors live beside the notebook
+        "anchor"
+        (let [result (run-anchor env parsed)]
           (print (kp/pretty result))
           (flush)
           (shutdown-agents)

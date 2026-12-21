@@ -91,7 +91,7 @@
   "`s` URL-decoded, the inverse of `enc`."
   [s] (URLDecoder/decode (str s) StandardCharsets/UTF_8))
 
-(defn- leaf-line
+(defn leaf-line
   "The line of a leaf in a checkpoint file: `tag` (L or M), its hash,
    signature, verdict, kind and URL-encoded entries, `-` for none."
   [tag {:keys [hash sig verdict kind entries]}]
@@ -207,7 +207,7 @@
   [pubkey]
   (str principal " namespaces=\"" signature-namespace "\" " pubkey "\n"))
 
-(defn- check-header
+(defn check-header
   "nil when the header's own fields are consistent, else the reason."
   [{:keys [format root actors tree leaves missing missing-tree at]}]
   (cond
@@ -218,7 +218,7 @@
     (not (string? at)) "malformed time"
     (not= root (merkle/root format actors tree)) "the root does not match format, actors and tree"))
 
-(defn- parse-body
+(defn parse-body
   "[leaves missing-leaves] of the lines after the header, or nil when a
    line is malformed."
   [lines]

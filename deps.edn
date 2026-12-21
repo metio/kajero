@@ -5,8 +5,8 @@
         ;; briko signs and verifies records, checkpoints and skill
         ;; manifests, answers the MCP protocol, reads untrusted EDN and
         ;; reads and writes JSON
-        io.github.metio/briko {:git/tag "2026.11.30212521"
-                               :git/sha "d18ed142c408e63036a571324c2c99c3631bf455"}
+        io.github.metio/briko {:git/tag "2026.12.5170227"
+                               :git/sha "ed3b173c9a1619930452d459de17d8e88142c155"}
         ;; kajero.tik derives and verifies cited tickets in process through
         ;; tik.api; kajero.tik-store-test builds its tik stores with tik.cli
         io.github.metio/tik {:git/sha "063a0711706576c4f1619bda1f6d54612f8a65f3"}
@@ -15,12 +15,26 @@
         ;; kajero runs briko on what briko tested
         cheshire/cheshire {:mvn/version "6.2.1"}
         com.fasterxml.jackson.core/jackson-core {:mvn/version "2.23.0"}
+        ;; briko.composite.bc signs and verifies the ML-DSA-87 half of the
+        ;; RFC 10073 composite on retained anchors with BouncyCastle, as
+        ;; the JDK's ML-DSA takes no FIPS 204 context string; briko leaves
+        ;; declaring it to its consumers
+        org.bouncycastle/bcprov-jdk18on {:mvn/version "1.87"}
         org.xerial/sqlite-jdbc {:mvn/version "3.54.1.0"}
         metosin/malli {:mvn/version "0.20.3"}
         hiccup/hiccup {:mvn/version "2.0.0-RC1"}
         org.commonmark/commonmark {:mvn/version "0.24.0"}
         org.commonmark/commonmark-ext-gfm-tables {:mvn/version "0.24.0"}
         org.commonmark/commonmark-ext-task-list-items {:mvn/version "0.24.0"}}
+ ;; Google's mirror of Maven Central, under a name of its own so that
+ ;; tools.deps asks it after central and clojars. clj-watson looks up the
+ ;; latest version of every dependency with an advisory by reading
+ ;; maven-metadata.xml from these repositories, and it puts its own
+ ;; central and clojars over any of the same name. Central answers the
+ ;; shared CI runners with HTTP 429 at times, and without a second source
+ ;; of central's metadata the lookup finds no version and the scan fails
+ ;; with a NullPointerException instead of a verdict.
+ :mvn/repos {"central-mirror" {:url "https://maven-central.storage-download.googleapis.com/maven2/"}}
  :aliases
  {;; graal-build-time initialises the Clojure namespaces at image build
   ;; time, which native-image needs for AOT-compiled Clojure
@@ -30,8 +44,8 @@
   ;; alias carries briko at the pin above
   :build {:extra-paths ["."]
           :deps {io.github.clojure/tools.build {:mvn/version "0.10.6"}
-                 io.github.metio/briko {:git/tag "2026.11.30212521"
-                                        :git/sha "d18ed142c408e63036a571324c2c99c3631bf455"}}
+                 io.github.metio/briko {:git/tag "2026.12.5170227"
+                                        :git/sha "ed3b173c9a1619930452d459de17d8e88142c155"}}
           :ns-default build}
   :test {:extra-paths ["test"]
          :jvm-opts ["--enable-native-access=ALL-UNNAMED"]
