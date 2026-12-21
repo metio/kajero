@@ -479,6 +479,15 @@ each `old_text` occurring exactly once, and `body_append` adds text at the
 end. A partial change still needs the current base, and a change that does
 not apply is refused as `bad-patch` or `bad-edit` and writes nothing. Whole
 `data_edn` or `body` cannot come with the partial form of the same field.
+Leaving out `data_edn`, `body` and their partial forms keeps both as they
+are, so a change of labels or evidence alone sends neither.
+
+```json
+{"entry": "7f62b46a", "base": "<current revision>",
+ "data_patch_edn": "[[:assoc [:hosts 0 :cpus] 16] [:append [:hosts] {:name \"w-2\"}]]",
+ "body_edits": [{"old_text": "three workers", "new_text": "four workers"}],
+ "body_append": "\n\nw-2 joined on 2026-12-21."}
+```
 
 An entry is **forked** when copies of the notebook were revised apart and
 then synced: two or more revisions build on the same base, and `kajero_get`
