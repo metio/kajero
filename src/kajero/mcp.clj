@@ -133,13 +133,21 @@
                                      labels-arg evidence-arg data-arg)
                   :required ["title" "labels"]}}
    {:name "kajero_revise"
-    :description "Write a new revision of an entry. base must be its current revision; a stale base is refused with the current one, so re-read and retry. What is left out stays as it was. A forked entry (kajero_get shows forked? and its heads: revisions written on the same base by writers who had not seen each other) takes a revision only with bases naming every head; read each head with kajero_history, write the content that reconciles them, and pass any head as base. A revision is refused as secret when what it changes carries a credential."
+    :description "Write a new revision of an entry. base must be its current revision; a stale base is refused with the current one, so re-read and retry. What is left out stays as it was. A forked entry (kajero_get shows forked? and its heads: revisions written on the same base by writers who had not seen each other) takes a revision only with bases naming every head; read each head with kajero_history, write the content that reconciles them, and pass any head as base. A revision is refused as secret when what it changes carries a credential. An entry too large to resend takes a partial change: data_patch_edn changes the current data in place, and body_edits and body_append change the current body; whole data_edn or body may not come with them."
     :inputSchema {:type "object"
                   :properties (merge entry-arg
                                      {:base {:type "string"}
                                       :bases {:type "array" :items {:type "string"}
                                               :description "for a forked entry: every head it has, from kajero_get"}
-                                      :title {:type "string"} :body {:type "string"}}
+                                      :title {:type "string"} :body {:type "string"}
+                                      :data_patch_edn {:type "string"
+                                                       :description "Operations on the current data as an EDN vector, applied in order: [:assoc path value] sets, [:dissoc path] removes a map key or vector element, [:append path value] adds to the vector at path. A path is a vector of keys and indexes, as get-in reads it, for example [[:assoc [:hosts 0 :cpus] 16] [:append [:hosts] {:name \"w-2\"}]]."}
+                                      :body_edits {:type "array"
+                                                   :description "Exact-string replacements in the current body, applied in order; each old_text must occur exactly once."
+                                                   :items {:type "object"
+                                                           :properties {:old_text {:type "string"} :new_text {:type "string"}}
+                                                           :required ["old_text" "new_text"]}}
+                                      :body_append {:type "string" :description "Text added at the end of the current body, after body_edits."}}
                                      labels-arg evidence-arg data-arg)
                   :required ["entry" "base"]}}
    {:name "kajero_observe"
@@ -372,7 +380,7 @@
 
 (defn- call-checked
   "The result of `tool` on the notebook, its ids resolved."
-  [nb writer session tool {:strs [selector entry title body labels evidence base bases outcome revision corrects source type target data_edn migration dry_run reason observations citations limit cursor]}]
+  [nb writer session tool {:strs [selector entry title body labels evidence base bases outcome revision corrects source type target data_edn migration dry_run reason observations citations limit cursor data_patch_edn body_edits body_append]}]
   (case tool
     "kajero_search" (search-page nb session selector limit cursor)
     "kajero_get" (get-answer (or (k/open! nb session entry) (throw (ex-info (str "no entry " entry) {:reason :kajero/no-entry}))))
@@ -385,7 +393,11 @@
                                                      (when data_edn {:data (data/read-edn data_edn)}))))
     "kajero_revise" (k/revise! nb entry (merge writer {:base base :bases bases :title title :body body
                                                        :labels (not-empty labels) :evidence evidence}
-                                               (when data_edn {:data (data/read-edn data_edn)})))
+                                               (when data_edn {:data (data/read-edn data_edn)})
+                                               (when data_patch_edn {:data-patch (data/read-edn data_patch_edn)})
+                                               (when (seq body_edits)
+                                                 {:body-edits (mapv (fn [e] {:old (get e "old_text") :new (get e "new_text")}) body_edits)})
+                                               (when body_append {:body-append body_append})))
     "kajero_observe" (k/observe! nb entry (merge writer {:outcome outcome :revision revision :evidence evidence
                                                          :corrects corrects :selector selector}))
     "kajero_observe_many" (observe-many nb writer observations)

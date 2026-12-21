@@ -1372,19 +1372,92 @@
      :warnings warnings
      :similar similar}))
 
+(defn- patch-path!
+  [path]
+  (when-not (and (vector? path) (seq path))
+    (refuse! :kajero/bad-patch (str "a data patch path is a non-empty vector, not " (pr-str path)) {:path path}))
+  path)
+
+(defn- apply-op
+  "Data `d` after one patch operation: [:assoc path value], [:dissoc path]
+   or [:append path value], the path a vector of keys and indexes as
+   get-in reads them. :append adds to the vector at path, starting one
+   where nothing is."
+  [d op]
+  (when-not (and (vector? op) (keyword? (first op)))
+    (refuse! :kajero/bad-patch (str "a data patch operation is a vector starting with :assoc, :dissoc or :append, not " (pr-str op)) {:op op}))
+  (let [[kind path value] op
+        path (patch-path! path)
+        parent (butlast path)
+        container (if parent (get-in d parent) d)]
+    (when (and (sequential? container) (not (and (int? (last path)) (< -1 (last path) (inc (count container))))))
+      (refuse! :kajero/bad-patch (str "index " (pr-str (last path)) " is outside the vector at " (pr-str (vec parent))) {:op op}))
+    (when-not (or (nil? container) (map? container) (vector? container))
+      (refuse! :kajero/bad-patch (str "nothing to change inside " (pr-str (vec parent)) ": it is neither a map nor a vector") {:op op}))
+    (case kind
+      :assoc (do (when-not (= 3 (count op)) (refuse! :kajero/bad-patch ":assoc takes a path and a value" {:op op}))
+                 (if (vector? container)
+                   (if parent (assoc-in d parent (assoc container (last path) value)) (assoc container (last path) value))
+                   (assoc-in d path value)))
+      :dissoc (let [k (last path)
+                    removed (cond (map? container) (dissoc container k)
+                                  (and (vector? container) (< k (count container))) (into (subvec container 0 k) (subvec container (inc k)))
+                                  :else (refuse! :kajero/bad-patch (str "nothing at " (pr-str path) " to remove") {:op op}))]
+                (if parent (assoc-in d parent removed) removed))
+      :append (let [xs (get-in d path)]
+                (when-not (or (nil? xs) (vector? xs))
+                  (refuse! :kajero/bad-patch (str "the data at " (pr-str path) " is not a vector to append to") {:op op}))
+                (when-not (= 3 (count op)) (refuse! :kajero/bad-patch ":append takes a path and a value" {:op op}))
+                (assoc-in d path (conj (or xs []) value)))
+      (refuse! :kajero/bad-patch (str "unknown data patch operation " (pr-str kind) "; use :assoc, :dissoc or :append") {:op op}))))
+
+(defn patch-data
+  "Data `d` after the operations of `patch`, a vector of them, in order."
+  [d patch]
+  (when-not (vector? patch)
+    (refuse! :kajero/bad-patch "a data patch is a vector of operations" {}))
+  (reduce apply-op d patch))
+
+(defn edit-body
+  "Body `b` after `edits`, each {:old text :new text} replacing the one
+   place `old` occurs, in order, and then `append` added at the end."
+  [b edits append]
+  (str (reduce (fn [b {:keys [old new]}]
+                 (let [i (when (seq old) (str/index-of b old))]
+                   (cond
+                     (nil? i) (refuse! :kajero/bad-edit "a body edit's old text does not occur in the body" {:old old})
+                     (str/index-of b old (inc i)) (refuse! :kajero/bad-edit "a body edit's old text occurs more than once; include more of the text around it" {:old old})
+                     :else (str (subs b 0 i) new (subs b (+ i (count old)))))))
+               (or b "") edits)
+       append))
+
 (defn revise!
   "Writes a new revision of an entry on top of `base`, which must be its
    current revision, so two writers can not overwrite each other unseen.
    A forked entry takes a revision only with `bases` naming every one of
    its heads, which makes that revision its single head again; what the
-   revision leaves out is taken from the head `current` shows."
-  [nb id {:keys [base bases title body labels evidence actor key] for-actor :for :as opts}]
+   revision leaves out is taken from the head `current` shows.
+
+   Instead of whole :data and :body a revision may carry a change to the
+   current ones: :data-patch, operations for patch-data, and :body-edits
+   and :body-append for edit-body. Each refuses its whole counterpart, so
+   one revision says one thing about each field."
+  [nb id {:keys [base bases title body labels evidence actor key data-patch body-edits body-append] for-actor :for :as opts}]
   (check-actor! actor)
+  (when (and (contains? opts :data) (some? data-patch))
+    (refuse! :kajero/bad-patch "a revision takes either whole data or a data patch, not both" {:entry id}))
+  (when (and (some? body) (or (seq body-edits) (some? body-append)))
+    (refuse! :kajero/bad-edit "a revision takes either a whole body or body edits, not both" {:entry id}))
   (check-evidence! nb (evidence-list evidence))
   (let [{cur :cur cur-hash :base next-seq :seq joined :bases} (builds-on! nb id base bases)
-        data (if (contains? opts :data) (:data opts) (:data cur))
+        data (cond (contains? opts :data) (:data opts)
+                   (some? data-patch) (patch-data (:data cur) data-patch)
+                   :else (:data cur))
+        body (if (or (seq body-edits) (some? body-append))
+               (edit-body (:body cur) body-edits body-append)
+               (or body (:body cur)))
         base-rec (cond-> (attributed {:entry id :seq next-seq :base cur-hash
-                                      :title (or title (:title cur)) :body (or body (:body cur))
+                                      :title (or title (:title cur)) :body body
                                       :labels (or labels (:labels cur))
                                       :evidence (evidence-list evidence) :actor actor :at (str (now))}
                                      for-actor)
