@@ -470,6 +470,16 @@ refused with the current revision: read the entry again, fold your change
 into what is there now, and retry with the new base. Never overwrite another
 writer's revision from an older copy.
 
+An entry whose data or body is too large to resend in one call takes a
+partial change. `data_patch_edn` is an EDN vector of operations on the
+current data, applied in order: `[:assoc path value]`, `[:dissoc path]` and
+`[:append path value]`, a path being a vector of keys and indexes such as
+`[:hosts 0 :cpus]`. `body_edits` replaces exact strings in the current body,
+each `old_text` occurring exactly once, and `body_append` adds text at the
+end. A partial change still needs the current base, and a change that does
+not apply is refused as `bad-patch` or `bad-edit` and writes nothing. Whole
+`data_edn` or `body` cannot come with the partial form of the same field.
+
 An entry is **forked** when copies of the notebook were revised apart and
 then synced: two or more revisions build on the same base, and `kajero_get`
 shows `forked?` true, its `heads` and `standing.forked?`. A write to it is

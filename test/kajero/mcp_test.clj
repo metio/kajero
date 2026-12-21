@@ -685,3 +685,32 @@
         (is (= 200 status))
         (is (= 1 (:id answer)))
         (is (contains? answer :result) "no request is refused as a duplicate of another client's")))))
+
+(deftest a-revision-carries-a-partial-change
+  (let [nb (notebook)
+        {{:strs [entry revision]} :value} (call nb "kajero_write" {:title "Hub" :labels {"kind" "fact"}
+                                                                   :body "intro\n\nold line\n"
+                                                                   :data_edn "{:hosts [{:name \"w-1\" :cpus 8}] :note \"x\"}"})
+        revise (fn [args] (call nb "kajero_revise" (merge {:entry entry} args)))
+        current #(get-in (call nb "kajero_get" {:entry entry}) [:value "revision"])
+        r1 (revise {:base revision
+                    :data_patch_edn "[[:assoc [:hosts 0 :cpus] 16] [:append [:hosts] {:name \"w-2\"}] [:dissoc [:note]]]"
+                    :body_edits [{:old_text "old line" :new_text "new line"}]
+                    :body_append "appended\n"})]
+    (is (false? (:error? r1)))
+    (let [got (:value (call nb "kajero_get" {:entry entry}))]
+      (is (= "{:hosts [{:name \"w-1\", :cpus 16} {:name \"w-2\"}]}" (get got "data_edn")))
+      (is (= "intro\n\nnew line\nappended\n" (get got "body"))))
+    (testing "a stale base is still refused"
+      (is (= "stale-base" (get-in (revise {:base revision :body_append "y"}) [:value "refused"]))))
+    (testing "an edit whose old text does not occur once changes nothing"
+      (let [before (current)]
+        (is (= "bad-edit" (get-in (revise {:base before :body_edits [{:old_text "absent" :new_text "z"}]}) [:value "refused"])))
+        (is (= "bad-edit" (get-in (revise {:base before :body_edits [{:old_text "n" :new_text "z"}]}) [:value "refused"])))
+        (is (= before (current)))))
+    (testing "a patch and whole data together are refused"
+      (is (= "bad-patch" (get-in (revise {:base (current) :data_edn "{}" :data_patch_edn "[]"}) [:value "refused"]))))
+    (testing "a patch outside the data is refused"
+      (is (= "bad-patch" (get-in (revise {:base (current) :data_patch_edn "[[:dissoc [:hosts 9]]]"}) [:value "refused"])))
+      (is (= "bad-patch" (get-in (revise {:base (current) :data_patch_edn "[[:append [:hosts 0] 1]]"}) [:value "refused"])))
+      (is (= "bad-patch" (get-in (revise {:base (current) :data_patch_edn "[[:frob [:a] 1]]"}) [:value "refused"]))))))
