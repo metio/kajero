@@ -66,7 +66,7 @@
    :actors actors
    :tickets ticket-ids
    :paths (derived/cited-paths nil (:revision v) v)
-   :haystack (derived/haystack nil (:revision v) v)
+   :text (derived/search-text nil (:revision v) v)
    :disputed? (:disputed? standing)
    :stale? (:stale? standing)
    :missed? (boolean (seq missed))
@@ -112,7 +112,7 @@
 ;; ---------------------------------------------- a generated notebook
 
 (def ^:private words
-  ["calico" "coredns" "gateway" "İstanbul" "istanbul" "straße" "STRASSE" "ß" "Flux" "velero" "ﬁle"])
+  ["calico" "coredns" "gateway" "İstanbul" "istanbul" "straße" "STRASSE" "ß" "Flux" "velero" "ﬁle" "ΟΔΟΣ" "ẞ"])
 
 (def ^:private tickets
   ["5084203b-b89a-479e-9075-02fdf34806d9" "6afff677-67e5-45a0-aadb-551ef2348cdd"])
@@ -213,7 +213,7 @@
     ["" "label:kind" "label:kind=fact" "label:component=calico" "label:nope" "coverage"
      "data:hosts" "data:hosts.domain=a.example" "data:n=3" "data:tags=Flux"
      "data:hosts.domain=a.example data:hosts.flavor=gw"
-     "~calico" "calico" "~İstanbul" "~istanbul" "~i̇stanbul" "~straße" "~STRASSE" "~strasse" "~ß" "~ﬁle" "~file"
+     "~calico" "calico" "~İstanbul" "~istanbul" "~i̇stanbul" "~straße" "~STRASSE" "~strasse" "~ß" "~ﬁle" "~file" "~ΟΔΟΣ" "~σ" "ẞ"
      "path=templates/a.tpl" "path=a.tpl" "path=src/b.clj"
      "actor=seb" "actor=claude" (str "ticket=" (first tickets)) (str "ticket=" (second tickets))
      (str "link=" (subs id 0 8)) (str "link:see-also=" id) (str "link:supersedes=" (subs id 0 6))
@@ -246,6 +246,12 @@
           (binding [k/*now* now]
             (doseq [s selectors]
               (is (= (outcome #(reference-search nb s)) (outcome #(k/search nb s))) s))
+            (testing "every hit of a plain text term carries one match for it, above 0"
+              (doseq [t ["~calico" "calico" "~İstanbul" "~istanbul" "~i̇stanbul" "~straße" "~STRASSE" "~strasse" "~ß"
+                         "~ﬁle" "~file" "~ΟΔΟΣ" "~σ" "ẞ"]
+                      hit (k/search nb t)]
+                (is (pos? (:score hit)) t)
+                (is (= [(str/replace t #"^~" "")] (map :term (:matches hit))) t)))
             (testing "every term picks something somewhere, so the comparison is not empty"
               (is (< 10 (count (filter #(seq (outcome (fn [] (k/search nb %)))) pool)))))
             (testing "recent is the head of the empty search"

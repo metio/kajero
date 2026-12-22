@@ -727,7 +727,7 @@
    :actors #(deref (:actors %))
    :tickets #(deref (:ticket-ids %))
    :paths (fn [{:keys [nb rev hash]}] (derived/cited-paths (:derived nb) @hash rev))
-   :haystack (fn [{:keys [nb rev hash]}] (derived/haystack (:derived nb) @hash rev))
+   :text (fn [{:keys [nb rev hash]}] (derived/search-text (:derived nb) @hash rev))
    :disputed? #(:disputed? @(:standing %))
    :stale? #(:stale? @(:standing %))
    :missed? #(boolean (seq @(:missed %)))

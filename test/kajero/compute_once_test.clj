@@ -114,3 +114,22 @@
           "tickets in the order the revisions, then the observations, cite them"))
     (testing "entries reads what entry reads, without the tickets"
       (is (= [(dissoc (k/entry nb entry) :tickets)] (k/entries nb [entry "missing"]))))))
+
+(deftest text-terms-match-letter-by-letter-in-search
+  (doseq [[term title expected] [["İstanbul" "istanbul" true] ["istanbul" "İstanbul" true] ["σ" "ΟΔΟΣ" true]
+                                 ["i\u0307stanbul" "İstanbul" false] ["ß" "ẞ" false] ["STRASSE" "Straße" false]]]
+    (let [nb (k/notebook {:dir (str (temp/temp-dir) "/notes")})
+          {:keys [entry]} (k/write! nb {:title title :labels {"kind" "fact"} :actor "claude"})
+          hits (k/search nb (str "~" term))]
+      (if expected
+        (let [[hit] hits]
+          (is (= entry (:entry hit)) term)
+          (is (= 12 (:score hit)) term)
+          (is (= [{:term term :field "title"}] (map #(select-keys % [:term :field]) (:matches hit))) term))
+        (is (empty? hits) term)))))
+
+(deftest the-caches-hold-paths-and-text-only
+  (let [nb (k/notebook {:dir (str (temp/temp-dir) "/notes")})]
+    (k/write! nb {:title "cached" :body "x" :labels {"kind" "fact"} :actor "claude"})
+    (k/search nb "~cached")
+    (is (= #{:paths :text} (set (keys @(:by-revision (:derived nb))))))))

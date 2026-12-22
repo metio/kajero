@@ -195,6 +195,8 @@ With text terms, the best match comes first, and each result carries
 `data`) and a `snippet` of the text around it. Judge relevance from the
 snippets and `get` only the entries worth reading. A term is a substring,
 so a short one matches inside longer words; prefer a distinctive word.
+Case is ignored letter by letter (`~istanbul` finds İstanbul), but `ß`
+and `ss` are different letters.
 
 To ask about a field of the data, use `data:field=value` (or `data:field`
 for presence). A dotted field walks maps and steps into lists:

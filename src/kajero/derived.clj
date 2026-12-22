@@ -59,17 +59,10 @@
   [c revision {:keys [title body evidence]}]
   (of-revision c :paths revision #(into (paths/cited title) (mapcat paths/cited) (cons body evidence))))
 
-(defn haystack
-  "The lower-case text a ~text selector term looks in: title, body, data
-   and labels of the revision `rev`, whose hash is `revision`."
-  [c revision {:keys [title body data labels]}]
-  (of-revision c :haystack revision
-               #(str/lower-case (str/join " " (concat [title body (some-> data pr-str)]
-                                                      (map (fn [l] (str/join "=" l)) labels))))))
-
 (defn search-text
   "The searched text of the revision `rev`, whose hash is `revision`, by
-   field, as kajero.rank reads it."
+   field, as kajero.rank scores it and as the ~text term of a selector
+   looks in it."
   [c revision {:keys [title body data labels]}]
   (of-revision c :text revision
                #(hash-map :title (or title "")
@@ -83,6 +76,5 @@
   [c rev]
   (let [h (hash-of c rev)]
     (cited-paths c h rev)
-    (haystack c h rev)
     (search-text c h rev)
     h))
