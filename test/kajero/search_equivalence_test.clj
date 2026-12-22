@@ -48,7 +48,9 @@
      :standing (standing/derive-standing rev of-current k/*now*)
      :missed (filterv #(= "missed" (:outcome %)) of-current)
      :links (mapv #(select-keys % [:source :type :target]) links)
-     :superseded? (boolean (some #(and (= "supersedes" (:type %)) (= entry (:target %))) links))
+     :superseded? (boolean (some #(and (= "supersedes" (:type %)) (= entry (:target %))
+                                       (nil? (:retired (k/current nb (:source %)))))
+                                 links))
      :retired (:retired rev)
      :outdated-schema? (boolean (when-let [{schema-entry :entry pinned :revision} (:schema rev)]
                                   (not= pinned (some->> (k/current nb schema-entry) (derived/hash-of nil)))))
@@ -250,6 +252,23 @@
               (is (< 10 (count (filter #(seq (outcome (fn [] (k/search nb %)))) pool)))))
             (testing "recent is the head of the empty search"
               (is (= (take 12 (reference-search nb "")) (k/recent nb 12))))))))))
+
+(deftest a-retired-superseder-agrees-with-the-reference
+  (doseq [[backend where] [["files" {:dir (str (temp/temp-dir) "/notes")}]
+                           ["sqlite" {:path (str (temp/temp-dir) "/notes.db")}]]]
+    (testing backend
+      (binding [k/*now* now]
+        (let [nb (k/notebook where)
+              w #(:entry (k/write! nb {:title %1 :body %2 :labels {"kind" "fact"} :actor "claude"}))
+              cited (w "calico gateway" "")
+              old (w "coredns notes" (str "see [[" (subs cited 0 8) "]]"))
+              new (w "coredns notes again" "")]
+          (k/link! nb {:source new :type "supersedes" :target old :actor "claude"})
+          (k/retire! nb new {:base (:revision (k/entry nb new)) :reason "a test" :actor "claude"})
+          (doseq [s ["superseded" "not superseded" "calico" "retired superseded" (str "link:supersedes=" old)]]
+            (is (= (reference-search nb s) (k/search nb s)) s))
+          (is (= [old] (map :entry (k/search nb "coredns not superseded"))))
+          (is (= 1 (:citations (first (k/search nb "calico"))))))))))
 
 (deftest the-first-line-is-split-lines-first
   (doseq [b [nil "" "a" "a\nb" "a\r\nb" "\nb" "\n" "\n\n" "\r\n" "\r\n\r\n" "\r" "a\r" "\r\r\n" "\n\r\n x"
