@@ -161,6 +161,29 @@
             {:keys [witnesses warnings]} (anchor/prepare (:line w) (str "claude namespaces=\"kajero\" mldsa87-p384 " b64 "\n"))]
         (is (empty? witnesses))
         (is (= 1 (count warnings)))))
+    (testing "a key whose base64 is not its canonical text pins nothing"
+      (let [line (str/replace (:line w) #"=+$" "")
+            b64 (last (str/split line #" "))]
+        (is (not= line (:line w)))
+        (is (= 2689 (alength (.decode (java.util.Base64/getDecoder) ^String b64))))
+        (let [{:keys [witnesses warnings]} (anchor/parse-witnesses line)]
+          (is (empty? witnesses))
+          (is (= 1 (count warnings))))))
+    (testing "a name may hold a plus sign"
+      (is (= ["w+1"] (map :name (:witnesses (anchor/parse-witnesses (str/replace (:line w) #"^w " "w+1 ")))))))
+    (testing "a fourth field pins nothing"
+      (let [{:keys [witnesses warnings]} (anchor/parse-witnesses (str (:line w) " comment"))]
+        (is (empty? witnesses))
+        (is (= 1 (count warnings)))))
+    (testing "an actors line of other namespaces or separated by tabs still names the key"
+      (let [b64 (last (str/split (:line w) #" "))]
+        (is (empty? (:witnesses (anchor/prepare (:line w) (str "claude namespaces=\"tik\" mldsa87-p384 " b64 "\n")))))
+        (is (empty? (:witnesses (anchor/prepare (:line w) (str "claude\tnamespaces=\"kajero\"\tmldsa87-p384\t" b64 "\n")))))))
+    (testing "a commented actors line names no key"
+      (let [b64 (last (str/split (:line w) #" "))
+            {:keys [witnesses warnings]} (anchor/prepare (:line w) (str "# claude namespaces=\"kajero\" mldsa87-p384 " b64 "\n"))]
+        (is (= ["w"] (map :name witnesses)))
+        (is (empty? warnings))))
     (testing "no witness pinned, no anchor holds"
       (when-let [s (setup)]
         (try
