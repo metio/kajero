@@ -190,3 +190,16 @@
     (testing "an entry with only see-also links, or none, retires without warnings"
       (is (not (contains? (retire-entry! nb e) :warnings)))
       (is (not (contains? (retire-entry! nb d) :warnings))))))
+
+(deftest a-target-another-live-entry-supersedes-is-not-named-as-lifted
+  (let [nb (notebook)
+        [a b c] (mapv #(:entry (k/write! nb (assoc keeper :title (str "entry " %)))) ["a" "b" "c"])]
+    (k/link! nb {:source b :type "supersedes" :target a :actor "claude"})
+    (k/link! nb {:source c :type "supersedes" :target a :actor "claude"})
+    (let [[w] (:warnings (retire-entry! nb b))]
+      (is (str/includes? w (str "supersedes links to " a)))
+      (is (not (str/includes? w "no longer superseded")) "c still supersedes a")
+      (is (:superseded? (k/entry nb a))))
+    (let [[w] (:warnings (retire-entry! nb c))]
+      (is (str/includes? w (str "no longer superseded: " a)))
+      (is (false? (:superseded? (k/entry nb a)))))))
