@@ -3,10 +3,11 @@
 {:paths ["src"]
  :deps {org.clojure/clojure {:mvn/version "1.12.6"}
         ;; briko signs and verifies records, checkpoints and skill
-        ;; manifests, answers the MCP protocol, reads untrusted EDN and
-        ;; reads and writes JSON
-        io.github.metio/briko {:git/tag "2026.12.5170227"
-                               :git/sha "ed3b173c9a1619930452d459de17d8e88142c155"}
+        ;; manifests, answers the MCP protocol, reads untrusted EDN,
+        ;; reads and writes JSON and parses composite witness and actors
+        ;; lines
+        io.github.metio/briko {:git/tag "2026.12.21130537"
+                               :git/sha "a2dd85d3bac7bee1d9b36d53ea2554a3519395c8"}
         ;; kajero.tik derives and verifies cited tickets in process through
         ;; tik.api; kajero.tik-store-test builds its tik stores with tik.cli
         io.github.metio/tik {:git/sha "063a0711706576c4f1619bda1f6d54612f8a65f3"}
@@ -44,8 +45,8 @@
   ;; alias carries briko at the pin above
   :build {:extra-paths ["."]
           :deps {io.github.clojure/tools.build {:mvn/version "0.10.6"}
-                 io.github.metio/briko {:git/tag "2026.12.5170227"
-                                        :git/sha "ed3b173c9a1619930452d459de17d8e88142c155"}}
+                 io.github.metio/briko {:git/tag "2026.12.21130537"
+                                        :git/sha "a2dd85d3bac7bee1d9b36d53ea2554a3519395c8"}}
           :ns-default build}
   :test {:extra-paths ["test"]
          :jvm-opts ["--enable-native-access=ALL-UNNAMED"]

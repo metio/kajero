@@ -1416,7 +1416,7 @@ signature from every pinned witness.
 | Variable | Meaning |
 | --- | --- |
 | `KAJERO_ANCHOR_DIR` | where anchors live, by default `<KAJERO_DIR>.anchors` or `<KAJERO_DB>.anchors` |
-| `KAJERO_ANCHOR_WITNESSES` | the witnesses file: one `<name> mldsa87-p384 <base64>` line per witness key |
+| `KAJERO_ANCHOR_WITNESSES` | the witnesses file: one `<name> mldsa87-p384 <base64>` line per witness key, the canonical base64 of the 2689-byte key, the name letters, digits and `._@+-` |
 
 A witness key that the actors file also names for a record signer pins
 nothing, and neither does a key named on two lines. Anchors sit beside the

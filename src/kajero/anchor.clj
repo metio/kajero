@@ -37,13 +37,14 @@
 
      <name> mldsa87-p384 <base64 of the 2689-byte public key>
 
-   and an anchor counts only when every pinned witness signed it. A
+   where the base64 is the canonical text of the key, and an anchor counts only when every pinned witness signed it. A
    witness key the actors file grants to a record signer pins nothing,
    so a writer's key can never vouch for verdicts."
   (:require [briko.composite :as composite]
             ;; a native image cannot load a namespace at run time, and
             ;; briko.composite reaches its backend through requiring-resolve
             [briko.composite.bc]
+            [briko.composite.signers :as signers]
             [briko.edn :as bedn]
             [briko.fs :as bfs]
             [clojure.java.io :as io]
@@ -56,7 +57,7 @@
            (java.nio.file Files)
            (java.time Instant ZoneOffset)
            (java.time.format DateTimeFormatter)
-           (java.util Arrays Base64)))
+           (java.util Arrays)))
 
 (set! *warn-on-reflection* true)
 
@@ -71,7 +72,7 @@
 (def key-type
   "The key type that names `scheme` on a line of the witnesses file, as
    tik's actors file names it."
-  "mldsa87-p384")
+  signers/key-type)
 
 (def format-version
   "The version of the anchor's own format, inside the signed bytes."
@@ -82,17 +83,6 @@
 (def ^:private sidecar-infix ".csig.")
 
 ;; ------------------------------------------------------------- witnesses
-
-(defn- decode-public-key
-  "The composite public key in the base64 text `b64`, or nil unless it is
-   exactly one."
-  ^bytes [b64]
-  (when (and (string? b64) (re-matches #"[A-Za-z0-9+/]+={0,2}" b64))
-    (let [b (try (.decode (Base64/getDecoder) ^String b64)
-                 (catch IllegalArgumentException _ nil))]
-      (when (and b (= (alength ^bytes b) (long (:public-key-bytes scheme)))
-                 (= 4 (aget ^bytes b (int (get-in scheme [:mldsa :public-key-bytes])))))
-        b))))
 
 (defn parse-witnesses
   "The witnesses of the witnesses file text `text`: {:witnesses [{:name
@@ -105,10 +95,10 @@
                      :when (not (or (str/blank? l) (str/starts-with? l "#")))]
                  (let [[nm t b64 & more] (str/split l #"\s+")
                        pk (when (and (= t key-type) (empty? more)
-                                     (re-matches #"[A-Za-z0-9._@-]+" (str nm)))
-                            (decode-public-key b64))]
+                                     (signers/principal? nm))
+                            (signers/decode-public-key b64))]
                    (if pk
-                     {:name nm :public-key pk :fingerprint (composite/fingerprint scheme pk)}
+                     {:name nm :public-key pk :fingerprint (signers/fingerprint pk)}
                      {:warning (str "line " (inc (long i)) " of the witnesses file is not <name> "
                                     key-type " <base64>, so it pins nothing")})))
         ws (remove :warning parsed)
@@ -118,25 +108,17 @@
                             (for [f (sort twice)]
                               (str "the witness key " f " is named more than once, so it pins nothing"))))}))
 
-(defn- actors-fingerprints
-  "The composite fingerprints of every composite key a line of the actors
-   file text `actors-text` names, whatever the line grants."
-  [actors-text]
-  (set (for [line (str/split-lines (str actors-text))
-             :let [fields (str/split (str/trim line) #"\s+")
-                   i (.indexOf ^java.util.List fields key-type)
-                   pk (when (and (<= 0 i) (< (inc i) (count fields)))
-                        (decode-public-key (nth fields (inc i))))]
-             :when pk]
-         (composite/fingerprint scheme pk))))
-
 (defn prepare
   "The witnesses of `text` checked against the actors file text
    `actors-text`: as `parse-witnesses`, without any witness whose key the
-   actors file names, and warned about."
+   actors file names, and warned about. A key counts as named when
+   `briko.composite.signers/named-keys` finds it, on a line of any
+   principal and namespaces. A commented line, a bare public key line or
+   one led by an OpenSSH key names none, because no reader grants a key
+   on such a line, so it is no writer's key."
   [text actors-text]
   (let [{:keys [witnesses warnings]} (parse-witnesses text)
-        granted (actors-fingerprints actors-text)]
+        granted (set (keys (signers/named-keys actors-text)))]
     {:witnesses (vec (remove #(granted (:fingerprint %)) witnesses))
      :warnings (into warnings
                      (for [w witnesses :when (granted (:fingerprint w))]
