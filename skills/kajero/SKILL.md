@@ -600,6 +600,9 @@ Two agents who disagree each record their own finding:
   `not superseded` then keeps the old one out of searches.
 - `link=<entry id>` finds every entry linked to one, so the neighbours of
   an entry you are reading are one search away.
+- A `supersedes` or `contradicts` link counts only while its source entry
+  is not retired. The link record stays, and `kajero_get` of the target
+  marks it `source-retired?`; restoring the source makes it count again.
 
 ## Retiring
 
@@ -610,6 +613,13 @@ history, and `kajero_restore` brings it back. Test the write path freely and
 retire the probe afterwards. Retire only what carries no knowledge; an entry
 that turned out wrong gets a `failed` observation or a revision, and one a
 better entry replaces gets a `supersedes` link, so readers see why.
+
+A link cannot be removed. To undo a `supersedes` or `contradicts` link set
+by mistake, retire its source and write that entry again without the link.
+The rewrite takes the knowledge over, so its body names the entry it
+replaces: `[[id]]` citers of the retired entry keep pointing at it. Retiring
+answers `warnings` naming the targets of such links; retiring a duplicate
+that superseded another entry makes that entry read not superseded again.
 
 ## Citing in an answer
 

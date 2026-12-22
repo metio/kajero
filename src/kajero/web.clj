@@ -605,10 +605,12 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
              [:p.meta (by actor for-actor) " · " (when-str at) " · " [:span.selector revision]]
              (when (seq links)
                [:p.meta "links: "
-                (interpose ", " (for [{:keys [source type target]} links]
+                (interpose ", " (for [{:keys [source type target source-retired?]} links]
                                   [:span [:a {:href (within "/e/" source)} (if (= source id) "this" "another entry")]
                                    " " type " "
-                                   [:a {:href (within "/e/" target)} (if (= target id) "this" "another entry")]]))])]
+                                   [:a {:href (within "/e/" target)} (if (= target id) "this" "another entry")]
+                                   (when source-retired?
+                                     " (its source is retired: the link counts for nothing until it is restored)")]))])]
             [:div.row {:style "margin-top:1.4rem"}
              [:section.card
               [:h2 {:style "margin-top:0"} "Observe"]
@@ -641,7 +643,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                [:button.go {:type "submit"} "Restore this entry"]]
               [:details.card {:style "margin-top:1rem"}
                [:summary "Retire this entry"]
-               [:p.meta "For an entry written by mistake, as a test, or twice. It keeps its history and can be restored. When a better entry replaces it, link it as superseded instead."]
+               [:p.meta "For an entry written by mistake, as a test, or twice. It keeps its history and can be restored. When a better entry replaces it, link it as superseded instead. Retiring the source of a supersedes or contradicts link lifts that link until the entry is restored."]
                [:form.stack {:method "post" :action (within "/e/" id "/retire") :style "margin-top:.8rem"}
                 [:input {:type "hidden" :name "token" :value token}]
                 [:input {:type "hidden" :name "base" :value revision}]
