@@ -125,8 +125,8 @@
     (let [a (issue! s "agent-a" (:ka s))
           b (issue! s "agent-b" (:kb s))
           auth (authenticator s)]
-      (is (= {:writer {:actor "agent-a" :key (:key a)} :id (:id a)} (auth (bearer (:token a)))))
-      (is (= {:writer {:actor "agent-b" :key (:key b)} :id (:id b)} (auth (bearer (:token b)))))
+      (is (= {:writer {:actor "agent-a" :key (:key a)} :id (:id a) :auth :token} (auth (bearer (:token a)))))
+      (is (= {:writer {:actor "agent-b" :key (:key b)} :id (:id b) :auth :token} (auth (bearer (:token b)))))
       (is (= "agent-a" (get-in (auth (str "bearer  " (:token a))) [:writer :actor])) "the scheme ignores case"))))
 
 (deftest unknown-malformed-and-revoked-tokens-are-refused
@@ -162,7 +162,7 @@
           legacy-token (str/join (repeat 40 "q"))
           auth (authenticator s {:token legacy-token :writer {:actor "claude" :key nil}})]
       (is (= "agent-a" (get-in (auth (bearer (:token a))) [:writer :actor])))
-      (is (= {:writer {:actor "claude" :key nil} :id :legacy} (auth (bearer legacy-token)))
+      (is (= {:writer {:actor "claude" :key nil} :id :legacy :auth :legacy} (auth (bearer legacy-token)))
           "the single token of KAJERO_MCP_TOKEN_FILE keeps working beside the store")
       (set-mode! (:store s) "rw-rw-rw-")
       (let [r (auth (bearer (:token a)))]
@@ -288,7 +288,7 @@
       (let [cfg (web/mcp-config nb {"KAJERO_MCP_TOKENS" (:store s) "KAJERO_ACTOR" "seb"})]
         (is (= "seb" (get-in cfg [:sign-as :actor])) "else as the pages' actor")
         (is (= {:refused :unknown} ((:authenticate cfg) (bearer legacy))) "no token file, no legacy token"))
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"KAJERO_MCP_TOKENS or KAJERO_MCP_TOKEN_FILE"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"KAJERO_MCP_TOKENS, KAJERO_MCP_TOKEN_FILE or KAJERO_SPIFFE_BUNDLE"
                             (web/mcp-config nb {})))
       (is (= #{"http" "mcp"} (web/surfaces nil true))))))
 

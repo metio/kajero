@@ -35,6 +35,9 @@
      KAJERO_MCP_TOKENS
                      the token store `token issue|list|revoke` change (see
                      kajero.tokens); they open no notebook
+     KAJERO_SPIFFE_BUNDLE
+                     the SPIFFE bundle `spiffe pin` replaces (see
+                     kajero.spiffe); it opens no notebook
 
      KAJERO_S3_ENDPOINT, KAJERO_S3_REGION, KAJERO_S3_PATH_STYLE,
      KAJERO_S3_SSE, KAJERO_S3_SSE_KMS_KEY_ID, KAJERO_S3_PARALLELISM,
@@ -68,6 +71,7 @@
             [kajero.s3 :as s3]
             [kajero.skills :as skills]
             [kajero.store :as store]
+            [kajero.spiffe :as spiffe]
             [kajero.tokens :as tokens]
             [kajero.verify :as verify])
   (:gen-class))
@@ -97,6 +101,7 @@
    :verify {:name :verify :coerce :boolean}
    :apply {:name :apply :coerce :boolean}
    :dry-run {:name :dry-run :coerce :boolean}
+   :rollback {:name :rollback :coerce :boolean}
    :allow-unsigned {:name :allow-unsigned :coerce :boolean}
    :entry {:name :entry :ref "ID" :repeat? true}})
 
@@ -173,6 +178,10 @@
    {:path ["recheck" "run"] :max-args 0 :options [:entry]
     :desc (str "run the re-checks due now (or only those of --entry), signed as the actor and key of KAJERO_RECHECKS,"
                " within the KAJERO_RATE_MCP_WRITES budget of this process; prints what each found")}
+   {:path ["spiffe" "pin"] :args "FILE" :max-args 1 :options [:rollback]
+    :desc (str "replace the SPIFFE bundle KAJERO_SPIFFE_BUNDLE names with the bundle in FILE (- reads stdin), as"
+               " `spire-server bundle show -format spiffe` prints it: a higher spiffe_sequence replaces it, the same"
+               " one with the same keys changes nothing, a lower one is refused unless --rollback; opens no notebook")}
    {:path ["token" "list"] :max-args 0 :options [] :desc "every token of KAJERO_MCP_TOKENS, without its digest"}
    {:path ["token" "revoke"] :args "ID" :max-args 1 :options [:reason]
     :desc "revoke one token; its record stays, marked revoked, and no other token changes"}])
@@ -474,6 +483,22 @@
                                :warnings warnings :anchors anchors}
                               (and (seq anchors) (every? (comp empty? :problems) anchors)))))))
 
+(defn- run-spiffe
+  "The result of `kajero spiffe pin`. `getenv` reads the environment;
+   FILE - reads the bundle from stdin."
+  [getenv [_ pos flags]]
+  (let [f (or (first pos) (throw (ex-info "kajero spiffe pin needs FILE" {:reason :kajero/usage})))
+        bs (if (= "-" f)
+             (.getBytes ^String (slurp *in*) "UTF-8")
+             (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String f))))]
+    (spiffe/pin! (getenv "KAJERO_SPIFFE_BUNDLE") bs {:rollback? (boolean (:rollback flags))})))
+
+(defn spiffe-command
+  "The result of the spiffe command args (the words after `spiffe`), see
+   `run-spiffe`."
+  [getenv args]
+  (run-spiffe getenv (parse (cons "spiffe" args))))
+
 (defn anchor-command
   "The result of the anchor command args (the words after `anchor`), see
    `run-anchor`."
@@ -656,6 +681,11 @@
           (shutdown-agents)
           (when (= 1 (:kajero/exit (meta result)))
             (System/exit 1)))
+        ;; nor does pinning a SPIFFE bundle: it lives outside it
+        "spiffe"
+        (do (print (kp/pretty (run-spiffe env parsed)))
+            (flush)
+            (shutdown-agents))
         ;; nor does a token command: the token store lives outside it
         "token"
         (do (print (kp/pretty (run-token env parsed)))

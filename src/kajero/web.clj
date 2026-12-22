@@ -39,6 +39,7 @@
             [kajero.recheck.config :as recheck-config]
             [kajero.recheck.scheduler :as scheduler]
             [kajero.skills :as skills]
+            [kajero.spiffe :as spiffe]
             [kajero.tls :as tls]
             [kajero.tokens :as tokens]
             [kajero.users :as users])
@@ -955,15 +956,16 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
 
 (defn surfaces
   "What a server offers: the names in `given` (comma-separated http and
-   mcp), else http, plus mcp when MCP has a token file or a token store."
-  [given token?]
+   mcp), else http, plus mcp when MCP has a credential to admit: a token
+   file, a token store or a SPIFFE bundle."
+  [given mcp?]
   (let [s (if (str/blank? given)
-            (cond-> #{"http"} token? (conj "mcp"))
+            (cond-> #{"http"} mcp? (conj "mcp"))
             (set (map str/trim (str/split given #","))))]
     (when-let [unknown (seq (remove #{"http" "mcp"} s))]
       (throw (ex-info (str "KAJERO_SURFACES knows http and mcp, not " (str/join "," unknown)) {})))
-    (when (and (s "mcp") (not token?))
-      (throw (ex-info "KAJERO_SURFACES=mcp needs KAJERO_MCP_TOKENS or KAJERO_MCP_TOKEN_FILE" {})))
+    (when (and (s "mcp") (not mcp?))
+      (throw (ex-info "KAJERO_SURFACES=mcp needs KAJERO_MCP_TOKENS, KAJERO_MCP_TOKEN_FILE or KAJERO_SPIFFE_BUNDLE" {})))
     s))
 
 (defn request-event
@@ -1004,30 +1006,40 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
      which refuses a file its group or others can reach and a token
      shorter than 32 characters; it writes as KAJERO_MCP_ACTOR, signed
      with KAJERO_MCP_KEY.
-   Either or both may be set; a token of the store writes as its own
-   actor. The skill manifest is signed as KAJERO_MCP_ACTOR when it is
-   set, else as the pages' KAJERO_ACTOR."
-  [nb env]
-  (let [store-path (env "KAJERO_MCP_TOKENS")
-        token-file (env "KAJERO_MCP_TOKEN_FILE")
-        legacy (when token-file
-                 {:token (loopback/read-token-file token-file)
-                  :writer {:actor (env "KAJERO_MCP_ACTOR") :key (env "KAJERO_MCP_KEY")}})
-        store (when store-path
-                (tokens/read-store store-path)
-                (tokens/source store-path))]
-    (when-not (or store legacy)
-      (throw (ex-info "MCP needs KAJERO_MCP_TOKENS or KAJERO_MCP_TOKEN_FILE" {})))
-    {:authenticate (tokens/authenticator {:store store :legacy legacy :verifier (:verifier nb)})
-     ;; ready while the token store reads, as a request would read it
-     :checks (cond-> [["skills" #(do @skills/served true)]]
-               store (conj ["tokens" #(do (tokens/records store) true)]))
-     :writer (:writer legacy)
-     :sign-as (if (env "KAJERO_MCP_ACTOR")
-                {:actor (env "KAJERO_MCP_ACTOR") :key (env "KAJERO_MCP_KEY")}
-                {:actor (env "KAJERO_ACTOR") :key (env "KAJERO_KEY")})
-     :store? (some? store)
-     :legacy? (some? legacy)}))
+   - KAJERO_SPIFFE_BUNDLE, KAJERO_SPIFFE_PRINCIPALS and
+     KAJERO_SPIFFE_AUDIENCE, which admit JWT-SVIDs (see kajero.spiffe);
+     `nb-name` is the notebook's name on a server of several, nil on a
+     server of one, and decides the path the audience must end in.
+   Any of them may be set; a token of the store and an SVID write as
+   their own actor. The skill manifest is signed as KAJERO_MCP_ACTOR when
+   it is set, else as the pages' KAJERO_ACTOR."
+  ([nb env] (mcp-config nb env nil))
+  ([nb env nb-name]
+   (let [store-path (env "KAJERO_MCP_TOKENS")
+         token-file (env "KAJERO_MCP_TOKEN_FILE")
+         legacy (when token-file
+                  {:token (loopback/read-token-file token-file)
+                   :writer {:actor (env "KAJERO_MCP_ACTOR") :key (env "KAJERO_MCP_KEY")}})
+         store (when store-path
+                 (tokens/read-store store-path)
+                 (tokens/source store-path))
+         svids (spiffe/settings env nb-name)]
+     (when-not (or store legacy svids)
+       (throw (ex-info "MCP needs KAJERO_MCP_TOKENS, KAJERO_MCP_TOKEN_FILE or KAJERO_SPIFFE_BUNDLE" {})))
+     {:authenticate (tokens/authenticator (merge {:store store :legacy legacy :verifier (:verifier nb)}
+                                                 (when svids (spiffe/authenticator-options svids (:verifier nb)))))
+      ;; ready while the token store and the SVID files read, as a
+      ;; request would read them
+      :checks (cond-> [["skills" #(do @skills/served true)]]
+                store (conj ["tokens" #(do (tokens/records store) true)])
+                svids (conj ["spiffe" #(spiffe/ready? svids)]))
+      :writer (:writer legacy)
+      :sign-as (if (env "KAJERO_MCP_ACTOR")
+                 {:actor (env "KAJERO_MCP_ACTOR") :key (env "KAJERO_MCP_KEY")}
+                 {:actor (env "KAJERO_ACTOR") :key (env "KAJERO_KEY")})
+      :store? (some? store)
+      :legacy? (some? legacy)
+      :svid? (some? svids)})))
 
 (defn- too-many-page-requests
   "The 429 answer of a page request over the pages' budget."
@@ -1574,10 +1586,11 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
         configured (notebooks/read-config path env)
         oidc? (some? (env "KAJERO_OIDC_ISSUER"))
         {:keys [network] :as served} (site env (if oidc? (map :env configured) []))
-        offered (surfaces (env "KAJERO_SURFACES") (boolean (some #((:env %) "KAJERO_MCP_TOKENS") configured)))
+        offered (surfaces (env "KAJERO_SURFACES") (boolean (some #(some (:env %) ["KAJERO_MCP_TOKENS" "KAJERO_SPIFFE_BUNDLE"]) configured)))
         notebooks (mapv (fn [{nb-name :name nb-env :env}]
                           (let [nb (open-notebook nb-env)
-                                mcp (when (and (offered "mcp") (nb-env "KAJERO_MCP_TOKENS")) (mcp-config nb nb-env))]
+                                mcp (when (and (offered "mcp") (some nb-env ["KAJERO_MCP_TOKENS" "KAJERO_SPIFFE_BUNDLE"]))
+                                      (mcp-config nb nb-env nb-name))]
                             {:name nb-name :nb nb :env nb-env
                              :writer {:actor (nb-env "KAJERO_ACTOR") :key (nb-env "KAJERO_KEY")}
                              :users (when (:auth served) (users/source (nb-env "KAJERO_OIDC_USERS")))
@@ -1605,7 +1618,9 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                                           (str (if mcp " and " " with ") (count (:checks rechecks))
                                                " re-checks as " (:actor rechecks))))))
                   ") under /n/<name>/"
-                  (when (offered "mcp") ", MCP on /n/<name>/mcp with per-agent tokens")
+                  (when (offered "mcp")
+                    (str ", MCP on /n/<name>/mcp with per-agent tokens"
+                         (when (some (comp :svid? :mcp) notebooks) " and SVIDs")))
                   "; rate limits per notebook "
                   (str/join ", " (for [[k b] (sort-by key (:budgets (:limiter server-ops)))]
                                    (str (name k) " " (limits/describe b))))
@@ -1640,7 +1655,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
   (let [port (Long/parseLong (or (env "KAJERO_PORT") "7270"))
         {:keys [network] :as served} (site env)
         nb (open-notebook env)
-        offered (surfaces (env "KAJERO_SURFACES") (some? (or (env "KAJERO_MCP_TOKENS") (env "KAJERO_MCP_TOKEN_FILE"))))
+        offered (surfaces (env "KAJERO_SURFACES") (some? (some env ["KAJERO_MCP_TOKENS" "KAJERO_MCP_TOKEN_FILE" "KAJERO_SPIFFE_BUNDLE"])))
         mcp (when (offered "mcp") (mcp-config nb env))
         ops (operations nb env)
         ops-listener (:ops network)]
@@ -1662,7 +1677,8 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                   (when mcp (str " MCP on /mcp ("
                                  (str/join " and " (cond-> []
                                                      (:store? mcp) (conj "per-agent tokens")
-                                                     (:legacy? mcp) (conj "the token of KAJERO_MCP_TOKEN_FILE")))
+                                                     (:legacy? mcp) (conj "the token of KAJERO_MCP_TOKEN_FILE")
+                                                     (:svid? mcp) (conj "SVIDs")))
                                  ")"))
                   "; rate limits "
                   (str/join ", " (for [[k b] (sort-by key (:budgets (:limiter ops)))]

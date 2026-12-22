@@ -206,7 +206,7 @@
   [path store]
   (bfs/atomic-write! (str path) (str (kp/pretty store)) {:private? true}))
 
-(defn- with-lock
+(defn with-lock
   "Calls f while holding an exclusive lock on `<path>.lock`, so two
    commands changing the store never lose each other's change."
   [path f]
@@ -258,7 +258,7 @@
                     (catch Exception _ nil))]
        (and sig (verify/check-signature reg challenge sig actor))))))
 
-(defn- key-checker
+(defn key-checker
   "key-granted?, remembered per actor, key file status and actors file
    digest, so a request costs a stat of each file and no signature until
    one of them changes."
@@ -346,52 +346,80 @@
         (reset! cache {:status status :tokens (:tokens store)})
         (:tokens store)))))
 
+(defn jws?
+  "Whether `credential` has the shape of a compact JWS: three non-empty
+   base64url parts joined by dots."
+  [credential]
+  (boolean (and (string? credential) (re-matches #"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+" credential))))
+
 (defn authenticator
   "A function from an Authorization header value to who it authenticates:
-   {:writer {:actor :key} :id <token id>} for a token of the store, or
-   {:writer <legacy writer> :id :legacy} for the single token of
-   KAJERO_MCP_TOKEN_FILE; otherwise {:refused <reason>}, with :id and
-   :actor when the token named a record. Reasons: :no-token, :unknown,
-   :revoked, :key-not-granted and :store-unreadable (with :message).
+   {:writer {:actor :key} :id <token id> :auth :token} for a token of the
+   store, {:writer <legacy writer> :id :legacy :auth :legacy} for the
+   single token of KAJERO_MCP_TOKEN_FILE, or what :svid answers for an
+   SVID; otherwise {:refused <reason>}, with :id and :actor when the token
+   named a record. Reasons: :no-token, :unknown, :revoked,
+   :key-not-granted, :store-unreadable (with :message), :svid-only and
+   those of :svid.
 
    `opts`: :store, a `source` or nil; :legacy {:token :writer} or nil;
    :verifier, the notebook's kajero.verify verifier, whose actors file
-   decides which keys are granted. Every presented token is compared
-   with the legacy token and with every live record, whichever matches."
-  [{:keys [store legacy verifier check] :or {check (key-checker)}}]
-  (fn [authorization]
-    (let [token (presented authorization)
-          legacy? (boolean (and legacy token
-                                (digest/constant-time= (digest/sha256 token) (digest/sha256 (:token legacy)))))
-          [recs failure] (if store
-                           (try [(records store) nil]
-                                (catch clojure.lang.ExceptionInfo e [nil (ex-message e)]))
-                           [nil nil])
-          rec (when token (match recs token))]
-      (cond
-        (nil? token) {:refused :no-token}
-        legacy? {:writer (:writer legacy) :id :legacy}
-        rec (if (check (verify/registry verifier) (:actor rec) (:key rec))
-              {:writer {:actor (:actor rec) :key (:key rec)} :id (:id rec)}
-              {:refused :key-not-granted :id (:id rec) :actor (:actor rec)})
-        failure {:refused :store-unreadable :message failure}
-        :else (if-let [revoked (when (str/starts-with? token prefix)
-                                 (scan recs (complement live?) (digest/sha256 token)))]
-                {:refused :revoked :id (:id revoked) :actor (:actor revoked)}
-                {:refused :unknown})))))
+   decides which keys are granted; :svid, a function from a credential of
+   JWS shape to its result (see kajero.spiffe/authenticator-options), or
+   nil, which makes every such credential :unknown; :svid-only?, a
+   function from an actor to whether its tokens are refused.
+
+   The digest of every presented credential is compared with the legacy
+   token's first, since a legacy token may have a JWS's shape. A
+   `kajero_` token goes to the store, any other credential of JWS shape
+   to :svid, before the store is read, so a broken store does not lock
+   SVIDs out."
+  [{:keys [store legacy verifier check svid svid-only?] :or {check (key-checker)}}]
+  (let [only? (or svid-only? (constantly false))
+        gate (fn [{:keys [writer id] :as who}]
+               (if (and writer (only? (:actor writer)))
+                 {:refused :svid-only :id id :actor (:actor writer)}
+                 who))]
+    (fn [authorization]
+      (let [token (presented authorization)
+            legacy? (boolean (and legacy token
+                                  (digest/constant-time= (digest/sha256 token) (digest/sha256 (:token legacy)))))]
+        (cond
+          (nil? token) {:refused :no-token}
+          legacy? (gate {:writer (:writer legacy) :id :legacy :auth :legacy})
+          (str/starts-with? token prefix)
+          (let [[recs failure] (if store
+                                 (try [(records store) nil]
+                                      (catch clojure.lang.ExceptionInfo e [nil (ex-message e)]))
+                                 [nil nil])
+                rec (match recs token)]
+            (cond
+              rec (if (check (verify/registry verifier) (:actor rec) (:key rec))
+                    (gate {:writer {:actor (:actor rec) :key (:key rec)} :id (:id rec) :auth :token})
+                    {:refused :key-not-granted :id (:id rec) :actor (:actor rec)})
+              failure {:refused :store-unreadable :message failure}
+              :else (if-let [revoked (scan recs (complement live?) (digest/sha256 token))]
+                      {:refused :revoked :id (:id revoked) :actor (:actor revoked)}
+                      {:refused :unknown})))
+          (and svid (jws? token)) (svid token)
+          :else {:refused :unknown})))))
 
 (defn refusal-line
   "The log line of a refused authentication: its reason and, when the
-   token named a record, that record's id and actor. Never the token."
-  [{:keys [refused id actor message]}]
+   token named a record, that record's id and actor, and the SPIFFE ID of
+   an SVID whose signature verified. Never the token."
+  [{:keys [refused id actor spiffe-id message]}]
   (str "mcp: refused a bearer token: " (name refused)
-       (when id (str " (token " id " of " actor ")"))
+       (cond (string? id) (str " (token " id " of " actor ")")
+             (= :legacy id) (str " (the token of KAJERO_MCP_TOKEN_FILE, of " actor ")")
+             actor (str " (of " actor ")"))
+       (when spiffe-id (str " (SVID of " spiffe-id ")"))
        (when message (str ": " message))))
 
 (defn refusal-event
   "The event of kajero.log for a refused authentication: `refusal-line`
-   as its text, and the reason, token id and actor as fields. Never the
-   token."
-  [{:keys [refused id actor] :as who}]
+   as its text, and the reason, token id, actor and verified SPIFFE ID as
+   fields. Never the token."
+  [{:keys [refused id actor spiffe-id] :as who}]
   {:event "mcp-auth-refused" :level "warning" :msg (refusal-line who)
-   :reason (name refused) :token-id (when (string? id) id) :actor actor})
+   :reason (name refused) :token-id (when (string? id) id) :actor actor :spiffe-id spiffe-id})

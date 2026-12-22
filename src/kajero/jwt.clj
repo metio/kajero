@@ -114,7 +114,7 @@
   "The DER of an Ed25519 SubjectPublicKeyInfo up to its 32 key bytes."
   (byte-array [0x30 0x2a 0x30 0x05 0x06 0x03 0x2b 0x65 0x70 0x03 0x21 0x00]))
 
-(defn- public-key
+(defn public-key
   "The PublicKey of JWK `jwk` (a map with string keys) of key type `kty`."
   ^PublicKey [{:strs [kty crv n e x y]}]
   (case kty

@@ -164,10 +164,10 @@ are data only; a migration can not run a function.
 
 ## MCP over HTTP
 
-With `KAJERO_MCP_TOKENS` or `KAJERO_MCP_TOKEN_FILE` set, the page server
-also speaks MCP on `/mcp`, so one long-running service serves every client.
-A request writes as the actor its bearer token maps to, and nothing else the
-client sends can change that.
+With `KAJERO_MCP_TOKENS`, `KAJERO_MCP_TOKEN_FILE` or `KAJERO_SPIFFE_BUNDLE`
+set, the page server also speaks MCP on `/mcp`, so one long-running service
+serves every client. A request writes as the actor its bearer token or SVID
+maps to, and nothing else the client sends can change that.
 
 ### Per-agent tokens
 
@@ -251,6 +251,97 @@ To move a server from the single token to per-agent tokens:
    from the environment, restart, and delete the old token file. To keep
    the manifest signed by the same actor, leave `KAJERO_MCP_ACTOR` and
    `KAJERO_MCP_KEY` set; without the token file they only sign it.
+
+### SVIDs
+
+A workload that holds a JWT-SVID from its SPIFFE agent presents it as its
+bearer token, and kajero admits it as the actor the principal map names for
+its SPIFFE ID, beside every token. Three variables configure it, and they
+come together: any one without the others fails the start.
+
+| Variable | What |
+|---|---|
+| `KAJERO_SPIFFE_BUNDLE` | the pinned SPIFFE bundle of the trust domain, owner-only, written by `kajero spiffe pin` |
+| `KAJERO_SPIFFE_PRINCIPALS` | the principal map, owner-only |
+| `KAJERO_SPIFFE_AUDIENCE` | the one `aud` an SVID must carry: this notebook's MCP URL |
+
+The principal map names, for each SPIFFE ID, the actor it writes as and
+that actor's signing key, which the actors file must grant to the actor,
+as it must for a token:
+
+```clojure
+{:kajero/principals 1
+ :trust-domain "metio.business"
+ :principals [{:spiffe-id "spiffe://metio.business/agent/mac-mini-claude-worker"
+               :actor "mac-mini-claude-worker"
+               :key "/var/db/kajero/keys/mac-mini-claude-worker"
+               :svid-only true}]}
+```
+
+The key stays on the server: an SVID proves who the workload is, and the
+server signs its writes with the principal's key. Each SPIFFE ID and each
+actor appears once. The audience is an `https://` URL (`http://` only on
+`127.0.0.1`, `localhost` or `[::1]`) written in its canonical form, lower-case
+host, no default port, no trailing slash, and ends in `/mcp`, or in
+`/n/<name>/mcp` for a notebook of a server of [several](#several-notebooks);
+serve names the canonical form when the value differs. Both files are read
+again whenever they change.
+
+An SVID is admitted only when:
+
+- it is a compact JWS of at most 8192 characters, signed with ES256 or
+  ES384 by a key of the bundle its `kid` names, with no `crit` and a `typ`
+  of `JWT` or `JOSE` when it has one;
+- its `aud` is the audience, as a string or an array of exactly one;
+- it carries `iat` and `exp`, `iat` is at most 60 s ahead, `exp` at most
+  60 s past, and `exp - iat` at most 900 s; an `nbf` is at most 60 s ahead;
+- its `iss`, when present, is `spiffe://<trust domain>`, and its `sub` a
+  SPIFFE ID of the map's trust domain that the map names.
+
+Every refusal answers the same 401 and is counted in
+`kajero_auth_refusals_total` by its reason (`svid-malformed`,
+`svid-refused`, `svid-unknown-key`, `svid-bad-signature`, `svid-audience`,
+`svid-time`, `svid-issuer`, `svid-subject`, `svid-unmapped`,
+`bundle-unreadable`, `key-not-granted`). The SPIFFE ID appears in the log
+event only once the signature has verified. A bundle that cannot be read
+admits no SVID and leaves tokens working; a token store that cannot be read
+leaves SVIDs working.
+
+`:svid-only true` refuses every token of that principal's actor, the
+token of `KAJERO_MCP_TOKEN_FILE` included, with the reason `svid-only`. An
+actor moves to SVIDs one at a time: add its principal, point its client at
+its SVID, wait until its tokens go quiet, set `:svid-only true`, then revoke
+its tokens with `kajero token revoke`. A counter starts again at 0 on every
+restart, so watch the rate:
+
+```
+sum by (actor) (rate(kajero_mcp_requests_total{auth!="svid"}[1h])) == 0
+```
+
+```sh
+spire-server bundle show -format spiffe | KAJERO_SPIFFE_BUNDLE=/var/db/kajero/spiffe-bundle.json kajero spiffe pin -
+```
+
+`kajero spiffe pin FILE` replaces the bundle `KAJERO_SPIFFE_BUNDLE` names
+with the bundle in `FILE` (`-` reads stdin), as
+`spire-server bundle show -format spiffe` prints it. Here, pinning means
+replacing the trust root, unlike `anchor make`, where it means trusting a
+digest. It opens no notebook and reaches no network, holds `<bundle>.lock`
+while it works, and writes the input's bytes unchanged and owner-only, so
+the bundle's digest is that of SPIRE's output. The bundle is replaced,
+never merged:
+
+- with no file yet, or a higher `spiffe_sequence`, it writes the file
+  (`:pinned`);
+- with the same sequence and the same keys it writes nothing
+  (`:unchanged`), so a job that pins every few hours is idempotent; with the
+  same sequence and other keys it is refused;
+- a lower sequence is refused unless `--rollback`, for a SPIRE server
+  restored from a backup (`:rolled-back`);
+- a current file that cannot be read is refused; remove it to pin afresh.
+
+The pinned bundle has no maximum age: if pinning stops, its keys stay
+trusted until somebody pins again, so watch the job that pins.
 
 ### Requests
 
@@ -478,10 +569,10 @@ scrape configuration names it as `authorization: {credentials_file: ...}`.
 |---|---|
 | `kajero_http_requests_total` | `route`, `status` |
 | `kajero_http_request_duration_seconds` (histogram) | `route` |
-| `kajero_mcp_requests_total` | `actor` |
+| `kajero_mcp_requests_total` | `actor`, `auth` (`token`, `legacy` for the token of `KAJERO_MCP_TOKEN_FILE`, `svid`) |
 | `kajero_mcp_tool_calls_total` | `tool`, `outcome` (`ok` or the refusal reason: `secret`, `stale-base`, `rate-limited`, `unknown-parameter`, ...) |
 | `kajero_mcp_tool_call_duration_seconds` (histogram) | `tool` |
-| `kajero_auth_refusals_total` | `reason` (`origin`, `no-token`, `unknown`, `revoked`, `key-not-granted`, `store-unreadable`) |
+| `kajero_auth_refusals_total` | `reason` (`origin`, `no-token`, `unknown`, `revoked`, `key-not-granted`, `store-unreadable`, `svid-only`, `bundle-unreadable` and the `svid-` reasons of [SVIDs](#svids)) |
 | `kajero_logins_total` | `outcome` (`ok` or the refusal reason: `unknown-state`, `unknown-subject`, `bad-nonce`, `expired`, ...) |
 | `kajero_rate_limited_total` | `limit`, `actor` (empty for page requests without a session) |
 | `kajero_metrics_refusals_total` | |
@@ -542,6 +633,7 @@ the same:
 | `:checkpoint-key`, `:checkpoint-pubkey`, `:checkpoint-dir`, `:checkpoint-interval`, `:checkpoint-writes`, `:checkpoint-keep` | `KAJERO_CHECKPOINT_*` |
 | `:actor`, `:key` | `KAJERO_ACTOR`, `KAJERO_KEY`, the pages' writer |
 | `:mcp-tokens` | `KAJERO_MCP_TOKENS` |
+| `:spiffe-bundle`, `:spiffe-principals`, `:spiffe-audience` | `KAJERO_SPIFFE_BUNDLE`, `KAJERO_SPIFFE_PRINCIPALS`, `KAJERO_SPIFFE_AUDIENCE`, see [SVIDs](#svids); notebooks of one trust domain may share a bundle, never a principal map |
 | `:mcp-actor`, `:mcp-key` | `KAJERO_MCP_ACTOR`, `KAJERO_MCP_KEY`, who signs the skill manifest |
 | `:oidc-users` | `KAJERO_OIDC_USERS`, who may read this notebook |
 | `:rechecks` | `KAJERO_RECHECKS`, the [re-checks](#re-checks) this notebook schedules |
@@ -791,9 +883,10 @@ Every variable kajero reads, and where it is described:
 | `KAJERO_PUBLIC_URL` | | [Logins and network access](#logins-and-network-access) |
 | `KAJERO_OIDC_ISSUER`, `KAJERO_OIDC_CLIENT_ID`, `KAJERO_OIDC_CLIENT_SECRET_FILE`, `KAJERO_OIDC_USERS`, `KAJERO_OIDC_ALGS` | | [Logins and network access](#logins-and-network-access) |
 | `KAJERO_SESSION_IDLE`, `KAJERO_SESSION_MAX` | `30m`, `12h` | [Logins and network access](#logins-and-network-access) |
-| `KAJERO_SURFACES` | `http`, plus `mcp` with tokens | [Requests](#requests) |
+| `KAJERO_SURFACES` | `http`, plus `mcp` with tokens or a SPIFFE bundle | [Requests](#requests) |
 | `KAJERO_MCP_TOKENS` | | [Per-agent tokens](#per-agent-tokens) |
 | `KAJERO_MCP_TOKEN_FILE`, `KAJERO_MCP_ACTOR`, `KAJERO_MCP_KEY` | | [The single token file](#the-single-token-file) |
+| `KAJERO_SPIFFE_BUNDLE`, `KAJERO_SPIFFE_PRINCIPALS`, `KAJERO_SPIFFE_AUDIENCE` | | [SVIDs](#svids) |
 | `KAJERO_RATE_MCP_REQUESTS`, `KAJERO_RATE_MCP_WRITES`, `KAJERO_RATE_PAGES` | `600/m,burst=120`, `60/m,burst=30`, `600/m,burst=120` | [Rate limits](#rate-limits) |
 | `KAJERO_OPS_BIND`, `KAJERO_OPS_PORT` | `127.0.0.1`, none | [Health](#health) |
 | `KAJERO_METRICS_TOKEN_FILE` | | [Metrics](#metrics) |
@@ -1747,7 +1840,7 @@ The first argument picks what runs, and every surface reads the same
 environment as `clojure -M:web`, `-M:mcp` and `-M:run`:
 
 ```sh
-kajero serve                  # the pages, and MCP on /mcp with KAJERO_MCP_TOKENS or KAJERO_MCP_TOKEN_FILE
+kajero serve                  # the pages, and MCP on /mcp with KAJERO_MCP_TOKENS, KAJERO_MCP_TOKEN_FILE or KAJERO_SPIFFE_BUNDLE
 kajero mcp                    # the MCP server over stdio
 kajero search 'label:kind=gotcha'   # any command of the command line
 java --enable-native-access=ALL-UNNAMED -jar kajero.jar serve
@@ -1782,6 +1875,15 @@ The toolchain comes from breto: `eval "$(breto env)"`, then `bb test` and
 `bb lint`.
 
 ## Upgrading
+
+### Unreleased
+
+`kajero_mcp_requests_total` gains the label `auth` on every server, so each
+of its series changes: `{actor="x"}` becomes `{actor="x",auth="token"}`
+(`legacy` for the token of `KAJERO_MCP_TOKEN_FILE`, `svid` for an SVID).
+Dashboards and alerts that match the whole label set need the new label or
+a sum over it. A server without `KAJERO_SPIFFE_BUNDLE` behaves as before
+otherwise.
 
 ### 2026.12.6
 

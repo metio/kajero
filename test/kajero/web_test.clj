@@ -299,7 +299,7 @@
     (set-mode! f "rw-------")
     (let [cfg (web/mcp-config nb env)]
       (is (= {:actor "claude" :key nil} (:writer cfg)))
-      (is (= {:writer {:actor "claude" :key nil} :id :legacy} ((:authenticate cfg) (str "Bearer " token))))
+      (is (= {:writer {:actor "claude" :key nil} :id :legacy :auth :legacy} ((:authenticate cfg) (str "Bearer " token))))
       (is (= {:refused :unknown} ((:authenticate cfg) (str "Bearer " (str/join (repeat 32 "b")))))))
     (spit f "short\n")
     (is (thrown? clojure.lang.ExceptionInfo (web/mcp-config nb env)) "a short token is refused")))

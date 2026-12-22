@@ -33,7 +33,7 @@
       b)))
 
 (defn key-pair
-  "A fresh key pair of `kind` (:rsa, :rsa-1024, :ec or :ed25519) with its
+  "A fresh key pair of `kind` (:rsa, :rsa-1024, :ec, :ec384 or :ed25519) with its
    public JWK under `kid`: {:kid :alg :private :jwk}."
   [kind kid]
   (case kind
@@ -45,14 +45,15 @@
        :jwk {"kty" "RSA" "kid" kid "use" "sig"
              "n" (jwt/b64url-encode (unsigned-bytes (.getModulus pub) nil))
              "e" (jwt/b64url-encode (unsigned-bytes (.getPublicExponent pub) nil))}})
-    :ec
-    (let [g (doto (KeyPairGenerator/getInstance "EC") (.initialize (ECGenParameterSpec. "secp256r1")))
+    (:ec :ec384)
+    (let [[curve alg crv size] (if (= kind :ec) ["secp256r1" "ES256" "P-256" 32] ["secp384r1" "ES384" "P-384" 48])
+          g (doto (KeyPairGenerator/getInstance "EC") (.initialize (ECGenParameterSpec. ^String curve)))
           kp (.generateKeyPair g)
           ^ECPublicKey pub (.getPublic kp)]
-      {:kid kid :alg "ES256" :private (.getPrivate kp) :public pub
-       :jwk {"kty" "EC" "crv" "P-256" "kid" kid
-             "x" (jwt/b64url-encode (unsigned-bytes (.getAffineX (.getW pub)) 32))
-             "y" (jwt/b64url-encode (unsigned-bytes (.getAffineY (.getW pub)) 32))}})
+      {:kid kid :alg alg :private (.getPrivate kp) :public pub
+       :jwk {"kty" "EC" "crv" crv "kid" kid
+             "x" (jwt/b64url-encode (unsigned-bytes (.getAffineX (.getW pub)) size))
+             "y" (jwt/b64url-encode (unsigned-bytes (.getAffineY (.getW pub)) size))}})
     :ed25519
     (let [kp (.generateKeyPair (KeyPairGenerator/getInstance "Ed25519"))
           enc (.getEncoded (.getPublic kp))]

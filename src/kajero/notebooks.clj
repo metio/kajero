@@ -74,6 +74,9 @@
    :mcp-tokens "KAJERO_MCP_TOKENS"
    :mcp-actor "KAJERO_MCP_ACTOR"
    :mcp-key "KAJERO_MCP_KEY"
+   :spiffe-bundle "KAJERO_SPIFFE_BUNDLE"
+   :spiffe-principals "KAJERO_SPIFFE_PRINCIPALS"
+   :spiffe-audience "KAJERO_SPIFFE_AUDIENCE"
    :oidc-users "KAJERO_OIDC_USERS"
    :rechecks "KAJERO_RECHECKS"})
 
@@ -114,6 +117,9 @@
    [:mcp-tokens {:optional true} path-string]
    [:mcp-actor {:optional true} [:re #"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"]]
    [:mcp-key {:optional true} path-string]
+   [:spiffe-bundle {:optional true} path-string]
+   [:spiffe-principals {:optional true} path-string]
+   [:spiffe-audience {:optional true} [:string {:min 1 :max 2048}]]
    [:oidc-users {:optional true} path-string]
    [:rechecks {:optional true} path-string]])
 
@@ -196,8 +202,11 @@
 (defn owned-paths
   "The files and directories that belong to the notebook of `spec`, whose
    environment is `env`, as [what path]: its store, its usage counts
-   beside a flat-file store, its checkpoints, its actors file and its
-   token store."
+   beside a flat-file store, its checkpoints, its actors file, its
+   token store and its principal map. A SPIFFE bundle is left out: it
+   holds the public keys of a trust domain, which notebooks may share,
+   while what an SVID may do is decided by each notebook's own audience
+   and principal map."
   [spec env]
   (let [store {:dir (env "KAJERO_DIR") :path (env "KAJERO_DB")}
         ck (checkpoint/settings env store)]
@@ -206,7 +215,8 @@
       (:db spec) (conj ["store" (:db spec)])
       (:dir ck) (conj ["checkpoints" (:dir ck)])
       (:actors spec) (conj ["actors file" (:actors spec)])
-      (:mcp-tokens spec) (conj ["token store" (:mcp-tokens spec)]))))
+      (:mcp-tokens spec) (conj ["token store" (:mcp-tokens spec)])
+      (:spiffe-principals spec) (conj ["principal map" (:spiffe-principals spec)]))))
 
 (defn check-apart!
   "Refuses `notebooks`, as [{:name :paths [[what path] ...]}], when a path

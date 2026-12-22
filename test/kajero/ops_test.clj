@@ -36,8 +36,8 @@
   "Two agents, each with its own token."
   [authorization]
   (condp = authorization
-    (str "Bearer " token-a) {:writer {:actor "agent-a"}}
-    (str "Bearer " token-b) {:writer {:actor "agent-b"}}
+    (str "Bearer " token-a) {:writer {:actor "agent-a"} :auth :token}
+    (str "Bearer " token-b) {:writer {:actor "agent-b"} :auth :token}
     (if authorization {:refused :unknown} {:refused :no-token})))
 
 (defn- endpoint
@@ -167,7 +167,7 @@
       (is (= 1.0 (value "kajero_auth_refusals_total" "{reason=\"unknown\"}")) "an F02 token refusal")
       (is (= 1.0 (value "kajero_auth_refusals_total" "{reason=\"no-token\"}")))
       (is (= 1.0 (value "kajero_auth_refusals_total" "{reason=\"origin\"}")))
-      (is (= 8.0 (value "kajero_mcp_requests_total" "{actor=\"agent-a\"}")))
+      (is (= 8.0 (value "kajero_mcp_requests_total" "{actor=\"agent-a\",auth=\"token\"}")))
       (is (= 4.0 (value "kajero_mcp_tool_call_duration_seconds_count" "{tool=\"kajero_write\"}")))
       (doseq [planted [title secret token-a token-b unknown (subs secret 4)]]
         (is (not (str/includes? text planted)) "metrics never hold a title, a secret or a token")))))

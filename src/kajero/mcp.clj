@@ -716,7 +716,7 @@
              refused)
          (let [who (authenticate (get-in request [:headers "authorization"]))]
            (if-let [{:keys [actor] :as w} (:writer who)]
-             (do (metrics/inc! metrics "kajero_mcp_requests_total" {:actor actor})
+             (do (metrics/inc! metrics "kajero_mcp_requests_total" {:actor actor :auth (:auth who)})
                  (assoc (if-let [denied (limits/take! limiter :mcp-requests actor)]
                           (do (metrics/inc! metrics "kajero_rate_limited_total" {:limit :mcp-requests :actor actor})
                               (too-many-requests denied))

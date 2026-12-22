@@ -5,13 +5,17 @@
    1300 entries. The bounds are generous, ten times what the index takes
    on a laptop, so they fail on a return to reading the store per entry
    and not on a slow machine."
-  (:require [clojure.math :as math]
+  (:require [briko.json :as json]
+            [clojure.math :as math]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [kajero.core :as k]
             [kajero.record :as record]
+            [kajero.spiffe :as spiffe]
             [kajero.store :as store]
-            [kajero.test-temp :as temp]))
+            [kajero.test-oidc :as oidc]
+            [kajero.test-temp :as temp]
+            [kajero.tokens :as tokens]))
 
 (use-fixtures :each temp/each)
 
@@ -69,3 +73,31 @@
           (is (< (:label times) 3000) (pr-str times))
           (is (< (:labels times) 500) (pr-str times))
           (is (< (:entry times) 500) (pr-str times)))))))
+
+(defn- median-micros
+  "The median of `n` timings of `f`, in microseconds."
+  [n f]
+  (let [ts (sort (repeatedly n #(let [t (System/nanoTime)] (f) (/ (- (System/nanoTime) t) 1000.0))))]
+    (nth ts (quot n 2))))
+
+(deftest an-svid-refusal-costs-about-what-an-unknown-token-does
+  ;; Recorded, not asserted: a well-formed SVID with a fresh iat forces
+  ;; one ECDSA verification outside the in-flight bound, which should
+  ;; stay within an order of magnitude of an unknown token's digest and
+  ;; scan.
+  (let [signer (oidc/key-pair :ec "k1")
+        forger (assoc (oidc/key-pair :ec "k1") :kid "k1")
+        now (quot (System/currentTimeMillis) 1000)
+        aud "https://kajero.example/mcp"
+        bundle (spiffe/parse-bundle (.getBytes ^String (json/write-string {"spiffe_sequence" 1 "keys" [(assoc (:jwk signer) "use" "jwt-svid")]}) "UTF-8"))
+        principals (spiffe/parse-principals "p" (pr-str {:kajero/principals 1 :trust-domain "t.example" :principals []}))
+        forged (oidc/sign forger {"aud" aud "sub" "spiffe://t.example/a" "iat" now "exp" (+ now 300)})
+        recs (mapv (fn [_] {:digest (tokens/digest-of (:token (tokens/mint))) :actor "a" :key "k" :id "0"}) (range 50))
+        unknown (:token (tokens/mint))
+        svid-us (median-micros 2001 #(spiffe/check-svid forged {:bundle bundle :principals principals :audience aud
+                                                                :now (constantly now)}))
+        token-us (median-micros 2001 #(tokens/match recs unknown))]
+    (is (= {:refused :svid-bad-signature}
+           (spiffe/check-svid forged {:bundle bundle :principals principals :audience aud :now (constantly now)})))
+    (println "kajero.perf-test median microseconds: bad-signature SVID" (math/round svid-us)
+             "unknown token over 50 records" (math/round token-us))))

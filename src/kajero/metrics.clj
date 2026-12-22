@@ -37,8 +37,8 @@
    {:type :histogram :labels [:route] :buckets duration-buckets
     :help "Time from receiving an HTTP request to answering it, by route."}
    "kajero_mcp_requests_total"
-   {:type :counter :labels [:actor]
-    :help "Authenticated requests on /mcp, by the actor the bearer token maps to, rate limited ones included."}
+   {:type :counter :labels [:actor :auth]
+    :help "Authenticated requests on /mcp, by the actor the credential maps to and how it authenticated (token, legacy or svid), rate limited ones included."}
    "kajero_mcp_tool_calls_total"
    {:type :counter :labels [:tool :outcome]
     :help "Tool calls, by tool and outcome: ok, or the reason of the refusal (secret, stale-base, rate-limited, unknown-parameter and so on)."}
@@ -47,7 +47,7 @@
     :help "Time a tool call took, by tool."}
    "kajero_auth_refusals_total"
    {:type :counter :labels [:reason]
-    :help "Requests on /mcp refused before reaching MCP, by reason: origin, no-token, unknown, revoked, key-not-granted, store-unreadable."}
+    :help "Requests on /mcp refused before reaching MCP, by reason: origin, no-token, unknown, revoked, key-not-granted, store-unreadable, svid-only, bundle-unreadable and the svid- reasons of an SVID (svid-malformed, svid-refused, svid-unknown-key, svid-bad-signature, svid-audience, svid-time, svid-issuer, svid-subject, svid-unmapped)."}
    "kajero_logins_total"
    {:type :counter :labels [:outcome]
     :help "Logins to the pages through OIDC, by outcome: ok, or the reason of the refusal (unknown-state, unknown-subject, bad-nonce, expired and so on)."}
