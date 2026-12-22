@@ -1511,7 +1511,8 @@
 (defn- link-warnings
   "What retiring the entry `id` lifts: one warning per type of the
    supersedes and contradicts links it is the source of, naming their
-   targets."
+   targets, and which supersedes targets no longer read superseded because
+   no other entry that is not retired supersedes them."
   [nb id]
   (let [by-type (->> (links-of nb id)
                      (filter #(and (= id (:source %)) (not= id (:target %))
@@ -1520,9 +1521,12 @@
     (vec (for [t ["supersedes" "contradicts"]
                :let [targets (sort (distinct (map :target (get by-type t))))]
                :when (seq targets)]
-           (str "entry " id " is the source of " t " links to " (str/join ", " targets)
-                "; while it is retired they count for nothing"
-                (when (= t "supersedes") " and those entries no longer read superseded"))))))
+           (let [lifted (when (= t "supersedes")
+                          (filter #(empty? (superseders nb % (links-of nb %))) targets))]
+             (str "entry " id " is the source of " t " links to " (str/join ", " targets)
+                  "; while it is retired they count for nothing"
+                  (when (seq lifted)
+                    (str "; no longer superseded: " (str/join ", " lifted)))))))))
 
 (defn retire!
   "Retires an entry: a new revision on top of `base`, its content

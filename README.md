@@ -1574,13 +1574,17 @@ lifts the retirement. An entry that a better one replaces is linked as
 `supersedes` instead, so the reader finds the replacement.
 
 A `supersedes` or `contradicts` link counts only while its source entry is not
-retired: retiring the source lifts the link everywhere it is read (the
-`superseded` term, `kajero_get`, citations, `kajero_verify_citations` and
+retired: retiring the source lifts what the link derives (the `superseded`
+term, `superseded?` in `kajero_get`, citations, `kajero_verify_citations` and
 schema deprecation), and restoring it makes the link count again. The link
-record stays; `kajero_get` of the target marks it `:source-retired? true`.
+record stays: `link=` and `link:<type>=` still match through it and the
+history lists it, and `kajero_get` marks every link from a retired entry into
+the one read, whatever its type, `:source-retired? true`. A target stays
+superseded while another entry that is not retired supersedes it.
 Links cannot be removed, so a link set by mistake is undone by retiring its
 source and writing that entry again without the link. Retiring an entry that
-is the source of such links answers `:warnings` naming their targets.
+is the source of such links answers `:warnings` naming their targets and
+which of them no longer read superseded.
 
 ## Answer provenance
 

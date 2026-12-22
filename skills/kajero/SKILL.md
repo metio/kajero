@@ -618,8 +618,9 @@ A link cannot be removed. To undo a `supersedes` or `contradicts` link set
 by mistake, retire its source and write that entry again without the link.
 The rewrite takes the knowledge over, so its body names the entry it
 replaces: `[[id]]` citers of the retired entry keep pointing at it. Retiring
-answers `warnings` naming the targets of such links; retiring a duplicate
-that superseded another entry makes that entry read not superseded again.
+answers `warnings` naming the targets of such links and which of them no
+longer read superseded: a target stays superseded while another entry that
+is not retired supersedes it too.
 
 ## Citing in an answer
 
