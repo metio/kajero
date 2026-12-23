@@ -261,19 +261,25 @@
 
 (def ^:private checkpoint-name #"[0-9A-Za-z]+-[0-9a-f]+\.checkpoint")
 
+(def ^:private signature-suffixes
+  "The signatures a checkpoint may carry: Ed25519 (.sig) and composite
+   (.csig), see kajero.checkpoint."
+  [".sig" ".csig"])
+
 (defn newest-checkpoint
   "The name of the newest checkpoint the kajero.blob/Blobs `from` holds
-   with its .sig - a <time>-<root>.checkpoint, see kajero.checkpoint - or
-   nil."
+   with a .sig or a .csig - a <time>-<root>.checkpoint, see
+   kajero.checkpoint - or nil."
   [from]
   (let [ks (set (blob/keys-under from ""))]
-    (last (sort (filter #(and (re-matches checkpoint-name %) (ks (str % ".sig"))) ks)))))
+    (last (sort (filter #(and (re-matches checkpoint-name %) (some (fn [s] (ks (str % s))) signature-suffixes)) ks)))))
 
 (defn sync-checkpoint!
   "Copies the checkpoint `newest` of the kajero.blob/Blobs `from` - see
    newest-checkpoint - to the Blobs `to` unless it holds that checkpoint
-   already: the signature first, then the checkpoint only if absent, so
-   `to` never holds a checkpoint without its signature. Nothing is
+   already: every signature `from` holds of it first, then the
+   checkpoint only if absent, so `to` never holds a checkpoint without a
+   signature. Nothing is
    checked here; a reader trusts a checkpoint only under its pinned key.
    Choose `newest` before the records are listed for the sync and copy
    it after they are synced: records are never removed, so a checkpoint
@@ -288,10 +294,11 @@
     (nil? newest) {:checkpoint nil :copied false}
     (blob/present? to newest) {:checkpoint newest :copied false}
     dry-run? {:checkpoint newest :copied false :would-copy true}
-    :else (let [sig (blob/fetch from (str newest ".sig"))
+    :else (let [sigs (into {} (keep (fn [s] (when-let [b (blob/fetch from (str newest s))] [s b])))
+                           signature-suffixes)
                 body (blob/fetch from newest)]
-            (when-not (and sig body)
+            (when-not (and (seq sigs) body)
               (throw (ex-info (str "the checkpoint " newest " vanished while it was copied") {:reason :kajero/checkpoint-gone})))
-            (blob/put-blob! to (str newest ".sig") sig false)
+            (doseq [[s b] sigs] (blob/put-blob! to (str newest s) b false))
             (blob/put-blob! to newest body true)
             {:checkpoint newest :copied true})))

@@ -2,7 +2,9 @@
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 (ns kajero.test-keys
   "Signing keys and actors files for the tests."
-  (:require [briko.ssh-sign :as ssh-sign]
+  (:require [briko.composite :as composite]
+            [briko.composite.signers :as signers]
+            [briko.ssh-sign :as ssh-sign]
             [clojure.string :as str]
             [kajero.test-temp :as temp]))
 
@@ -30,3 +32,19 @@
   [actor]
   (when-let [k (key-file)]
     {:key k :actors (write-actors! (str (temp/temp-dir) "/actors") [[actor k]])}))
+
+(defn composite-key-file
+  "A fresh mldsa87-p384 composite private key file: {:key :pubkey
+   :fingerprint}, its path, public key line and fingerprint."
+  []
+  (let [scheme composite/mldsa87-ecdsa-p384-sha512
+        {sk :private-key pk :public-key} (composite/generate-key scheme)
+        path (str (temp/temp-dir) "/composite.pem")]
+    (composite/write-private-key! scheme path sk)
+    {:key path :pubkey (signers/public-key-line pk) :fingerprint (signers/fingerprint pk)}))
+
+(defn composite-actors-line
+  "The actors file line that gives the composite public key line `pubkey`
+   to `actor` for kajero."
+  [actor pubkey]
+  (str actor " namespaces=\"kajero\" " pubkey))
