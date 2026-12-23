@@ -89,6 +89,19 @@
     (p/shell {:out :string :err :string} "ssh-keygen" "-q" "-t" "ed25519" "-N" "" "-C" actor "-f" key)
     {:actor actor :key key :public (str/trim (slurp (str key ".pub")))}))
 
+(defn- checkpoint-key!
+  "A fresh composite checkpoint key in `dir`, made by `kajero key generate`
+   run with `command`: its private key file and public key line."
+  [command dir]
+  (let [key (str (fs/path dir "checkpoint.pem"))
+        {:keys [exit out err]} (apply p/shell {:out :string :err :string :continue true}
+                                      (concat command ["key" "generate" key]))
+        made (when (zero? exit) (edn/read-string out))]
+    (check! (and (= key (:file made)) (str/starts-with? (str (:public-key made)) "mldsa87-p384 ")
+                 (= "rw-------" (fs/posix->str (fs/posix-file-permissions key))))
+            "kajero key generate wrote an owner-only composite checkpoint key" err)
+    {:key key :public (:public-key made)}))
+
 (defn- wait-for
   "Whether `url` answers 200 within `deadline-ms`; fails at once when the
    process `proc` serving it has ended."
@@ -567,7 +580,7 @@
         human (keypair! tmp "human")
         agent (keypair! tmp "agent")
         courier (keypair! tmp "courier")
-        verifier (keypair! tmp "checkpoint")
+        verifier (checkpoint-key! command tmp)
         actors (str (fs/path tmp "allowed_signers"))
         token-file (str (fs/path tmp "mcp-token"))
         token-store (str (fs/path tmp "mcp-tokens.edn"))
@@ -700,7 +713,8 @@
                                          "checkpoint")
             latest (when (zero? exit) (:latest (edn/read-string out)))]
         (check! (= 2 (:leaves latest)) "serve ran its shutdown hooks on SIGTERM: its last checkpoint holds both entries"
-                (pr-str latest) err))
+                (pr-str latest) err)
+        (check! (= "mldsa87-p384" (:key-type (edn/read-string out))) "kajero checkpoint reports the composite key type" out))
         ;; the stdio MCP server
       (let [requests (concat [{:jsonrpc "2.0" :id 1 :method "initialize" :params {:protocolVersion "2025-06-18"}}
                               {:jsonrpc "2.0" :id 101 :method "skills/list" :params {}}]

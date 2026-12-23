@@ -1,10 +1,12 @@
 ;; SPDX-FileCopyrightText: The kajero Authors
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 (ns kajero.cli-test
-  (:require [cheshire.core :as json]
+  (:require [briko.composite.signers :as signers]
+            [cheshire.core :as json]
             [clojure.java.shell :as sh]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
+            [kajero.checkpoint :as checkpoint]
             [kajero.cli :as cli]
             [kajero.core :as k]
             [kajero.skills :as skills]
@@ -190,3 +192,23 @@
     (is (= entry (:entry (#'cli/run-command nb ["get" entry]))))
     (is (= [true] (mapv #(get (nth (#'cli/parse %) 2) :verify) [["get" "--verify" "x"]])))
     (is (not (get (nth (#'cli/parse ["get" "x"]) 2) :verify)))))
+
+(deftest key-generate-writes-an-owner-only-composite-key
+  (let [d (temp/temp-dir)
+        f (str d "/checkpoint.pem")
+        {:keys [file public-key fingerprint] :as r} (#'cli/run-key (#'cli/parse ["key" "generate" f]))]
+    (is (= f file))
+    (is (= "rw-------" (java.nio.file.attribute.PosixFilePermissions/toString
+                        (java.nio.file.Files/getPosixFilePermissions (.toPath (java.io.File. f))
+                                                                     (make-array java.nio.file.LinkOption 0)))))
+    (is (str/ends-with? public-key " kajero-checkpoint"))
+    (is (= fingerprint (signers/fingerprint (signers/parse-public-key-line public-key))))
+    (is (= #{:file :public-key :fingerprint} (set (keys r))) "no notebook is opened")
+    (testing "the printed line pins the key that signs"
+      (is (= "mldsa87-p384" (:key-type (:config (checkpoint/prepare {:dir d :key f :pubkey public-key} ""))))))
+    (testing "an existing file and a symbolic link are refused"
+      (is (= :kajero/key-exists (:reason (ex-data (try (cli/key-generate! f) nil (catch clojure.lang.ExceptionInfo e e))))))
+      (let [link (str d "/link.pem")]
+        (java.nio.file.Files/createSymbolicLink (.toPath (java.io.File. link)) (.toPath (java.io.File. (str d "/nowhere")))
+                                                (make-array java.nio.file.attribute.FileAttribute 0))
+        (is (= :kajero/key-exists (:reason (ex-data (try (cli/key-generate! link) nil (catch clojure.lang.ExceptionInfo e e))))))))))

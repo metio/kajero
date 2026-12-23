@@ -19,13 +19,15 @@
   (try (zero? (:exit (sh/sh "bb" "--version"))) (catch Exception _ false)))
 
 (defn- stub!
-  "An executable shell script in `dir` with the body `body`. Smoke issues
-   a per-agent token before it starts serve, so `token issue` succeeds by
-   writing a token to the file its last argument names, and `body` runs
-   for every other command."
+  "An executable shell script in `dir` with the body `body`. Smoke makes
+   a checkpoint key and issues a per-agent token before it starts serve,
+   so `key generate` succeeds by writing an owner-only file and printing
+   its public key line, `token issue` by writing a token to the file its
+   last argument names, and `body` runs for every other command."
   [dir body]
   (let [f (io/file dir "kajero-stub")]
     (spit f (str "#!/bin/sh\n"
+                 "if [ \"$1\" = key ]; then (umask 077; : > \"$3\"); echo \"{:file \\\"$3\\\" :public-key \\\"mldsa87-p384 stub\\\"}\"; exit 0; fi\n"
                  "if [ \"$1\" = token ]; then for a; do last=$a; done; echo kajero_stub > \"$last\"; exit 0; fi\n"
                  body "\n"))
     (.setExecutable f true)

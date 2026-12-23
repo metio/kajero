@@ -32,18 +32,20 @@
      :line (str nm " " anchor/key-type " " (.encodeToString (Base64/getEncoder) ^bytes public-key))}))
 
 (defn- setup
-  "A flat-file notebook with one signed entry and a signed checkpoint;
-   nil without ssh-keygen. :env reads the environment the anchor commands
-   see."
-  []
-  (when-let [{:keys [key actors]} (keys/keypair "claude")]
-    (when-let [ck (keys/key-file)]
-      (let [notes (str (temp/temp-dir) "/notes")
-            pub (str/trim (slurp (str ck ".pub")))
-            cfg (merge checkpoint/defaults {:dir (str notes ".checkpoints") :key ck :pubkey pub})
-            nb (k/notebook {:dir notes :actors actors :checkpoint cfg})
-            vars (atom {"KAJERO_DIR" notes "KAJERO_ACTORS" actors "KAJERO_CHECKPOINT_PUBKEY" pub})]
-        {:nb nb :key key :actors actors :notes notes :vars vars :env #(get @vars %)}))))
+  "A flat-file notebook whose checkpoints are signed with a key of `kind`,
+   :ed25519 by default or :composite; nil without ssh-keygen. :env reads
+   the environment the anchor commands see, :pubkey is the pinned line."
+  ([] (setup :ed25519))
+  ([kind]
+   (when-let [{:keys [key actors]} (keys/keypair "claude")]
+     (when-let [[ck pub] (if (= :composite kind)
+                           ((juxt :key :pubkey) (keys/composite-key-file))
+                           (when-let [ck (keys/key-file)] [ck (str/trim (slurp (str ck ".pub")))]))]
+       (let [notes (str (temp/temp-dir) "/notes")
+             cfg (merge checkpoint/defaults {:dir (str notes ".checkpoints") :key ck :pubkey pub})
+             nb (k/notebook {:dir notes :actors actors :checkpoint cfg})
+             vars (atom {"KAJERO_DIR" notes "KAJERO_ACTORS" actors "KAJERO_CHECKPOINT_PUBKEY" pub})]
+         {:nb nb :key key :actors actors :notes notes :vars vars :env #(get @vars %) :pubkey pub})))))
 
 (defn- write-and-checkpoint!
   [{:keys [nb key]} title]
@@ -193,6 +195,35 @@
             (is (= 1 (exit r)))
             (is (some #(= "no witness is pinned" %) (-> r :anchors first :problems))))
           (finally (k/close! (:nb s))))))))
+
+(deftest an-anchor-of-a-composite-checkpoint-holds
+  (when-let [s (setup :composite)]
+    (try
+      (write-and-checkpoint! s "first")
+      (let [w (witness! "witness")
+            _ (witnesses-file! s w)
+            made (run s "make")
+            path (str (:notes s) ".anchors/" (:file made))]
+        (run s "sign" path "--key" (:key-file w))
+        (is (zero? (exit (run s "verify")))))
+      (finally (k/close! (:nb s))))))
+
+(deftest a-checkpoint-key-that-is-a-witness-is-refused
+  (when-let [s (setup :composite)]
+    (try
+      (write-and-checkpoint! s "first")
+      (let [w (witness! "witness")
+            ck {:line (str "server " (:pubkey s))}
+            _ (witnesses-file! s w)
+            made (run s "make")]
+        (run s "sign" (str (:notes s) ".anchors/" (:file made)) "--key" (:key-file w))
+        (witnesses-file! s w ck)
+        (doseq [command ["make" "verify"]]
+          (testing command
+            (let [e (try (run s command) nil (catch clojure.lang.ExceptionInfo e e))]
+              (is (= :anchor/checkpoint-key-is-witness (:reason (ex-data e))))
+              (is (str/includes? (ex-message e) (checkpoint/fingerprint (:pubkey s))))))))
+      (finally (k/close! (:nb s))))))
 
 (deftest make-needs-a-pinned-checkpoint-key
   (when-let [s (setup)]
