@@ -445,6 +445,37 @@ names, so one agent spending its budget leaves every other agent's alone.
   key a bucket on. At most 64 requests run on `/mcp` at once.
 - `/healthz`, `/readyz` and `/metrics` are never limited.
 
+### Scan budget
+
+A search, the labels in use, the label and similarity checks of a write, the
+users of a schema, a migration and the re-check scheduler's round each read
+every entry of the notebook and hold what they read on the heap until they
+answer. The process runs at most N such scans at once, from one fair budget
+that every notebook it serves shares, since they share one heap. A scan waits
+up to 2 seconds for a permit; one that gets none is refused as `busy` before it
+ran or wrote anything.
+
+N is computed when the server starts:
+
+    N = clamp(floor(max heap × 0.5 / 16 MiB), 1, 64)
+
+Half the heap is left to the notebook's standing data, which is not known
+before warm-up. 16 MiB is the estimate for one scan of a notebook of some 3000
+entries, with a margin over the 5-10 MiB measured; a larger notebook needs
+more per scan. The native binary is built with a fixed 512 MiB heap, so it gets
+16 permits; a JVM with `-Xmx128m` gets 4. The start line names N and where it
+came from.
+
+`KAJERO_SCAN_PERMITS` sets N, an integer from 1 to 1024, without a rebuild; any
+other value fails the start. Lower it when the server runs out of memory under
+concurrent searches, raise it when it refuses `busy` with heap to spare.
+
+- On MCP a refused call is a tool result with `isError`, `refused` `busy` and
+  `retry_after_seconds`.
+- The pages and their EDN answer 503 with `Retry-After` in seconds.
+- A round of the re-check scheduler that gets no permit runs nothing and logs
+  `recheck-busy`; the next round runs as planned.
+
 ### Health
 
 `GET /healthz` answers 200 while the server serves. `GET /readyz` answers 200
@@ -795,6 +826,7 @@ Every variable kajero reads, and where it is described:
 | `KAJERO_MCP_TOKENS` | | [Per-agent tokens](#per-agent-tokens) |
 | `KAJERO_MCP_TOKEN_FILE`, `KAJERO_MCP_ACTOR`, `KAJERO_MCP_KEY` | | [The single token file](#the-single-token-file) |
 | `KAJERO_RATE_MCP_REQUESTS`, `KAJERO_RATE_MCP_WRITES`, `KAJERO_RATE_PAGES` | `600/m,burst=120`, `60/m,burst=30`, `600/m,burst=120` | [Rate limits](#rate-limits) |
+| `KAJERO_SCAN_PERMITS` | from the heap | [Scan budget](#scan-budget) |
 | `KAJERO_OPS_BIND`, `KAJERO_OPS_PORT` | `127.0.0.1`, none | [Health](#health) |
 | `KAJERO_METRICS_TOKEN_FILE` | | [Metrics](#metrics) |
 | `KAJERO_LOG_FORMAT` | `text` | [Log](#log) |

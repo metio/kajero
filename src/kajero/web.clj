@@ -38,6 +38,7 @@
             [kajero.provenance :as provenance]
             [kajero.recheck.config :as recheck-config]
             [kajero.recheck.scheduler :as scheduler]
+            [kajero.scans :as scans]
             [kajero.skills :as skills]
             [kajero.tls :as tls]
             [kajero.tokens :as tokens]
@@ -491,8 +492,14 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
          [:p.meta (str "Checkpoint " (subs (:root latest) 0 19) "… signed " (when-str (:at latest))
                        ", covering " covered " of " records " records.")])])))
 
+(declare home*)
+
 (defn- home
   "The home page: the saved pages and the recently changed entries."
+  [nb]
+  (k/with-scan nb #(home* nb)))
+
+(defn- home*
   [nb]
   (layout {}
           [:h1 "Notebook"]
@@ -512,12 +519,12 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
 (defn- full-entries
   "The entries selector picks, whole, without counting a search."
   [nb selector]
-  (k/entries nb (map :entry (k/search nb selector))))
+  (k/with-scan nb #(k/entries nb (map :entry (k/search nb selector)))))
 
 (defn- view
   "The view of the selector in the query, counted as a search, grouped by its group-by label."
   [nb {:strs [selector group-by]} token]
-  (let [entries (k/entries nb (map :entry (k/search! nb nil selector)))]
+  (let [entries (k/with-scan nb #(k/entries nb (map :entry (k/search! nb nil selector))))]
     (layout {:title (if (str/blank? selector) "Every entry" selector) :selector selector}
             [:h1 (if (str/blank? selector) "Every entry" "View")]
             [:p.selector (or (not-empty selector) "(every entry)") " · " (count entries) " entries"]
@@ -759,10 +766,17 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
       :else nil)))
 
 (defn- refusal-status
-  "503 for a question the notebook can answer only once it has warmed up,
-   else 400."
+  "503 for a question the notebook can answer only once it has warmed up
+   or once a scan permit is free, else 400."
   [e]
-  (if (= :kajero/warming-up (:reason (ex-data e))) 503 400))
+  (if (#{:kajero/warming-up :kajero/busy} (:reason (ex-data e))) 503 400))
+
+(defn- with-retry-after
+  "response with the Retry-After the refusal `e` names, if any."
+  [response e]
+  (if-let [s (:retry-after-seconds (ex-data e))]
+    (assoc-in response [:headers "Retry-After"] (str s))
+    response))
 
 (defn- edn-response
   "value as an EDN response with status."
@@ -786,7 +800,8 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                  hid (let [h (k/history nb (decode hid))] (when (seq h) h)))
                (edn-response 200))
       (catch clojure.lang.ExceptionInfo e
-        (edn-response (refusal-status e) {:refused (some-> (:reason (ex-data e)) name) :message (ex-message e)})))))
+        (-> (edn-response (refusal-status e) {:refused (some-> (:reason (ex-data e)) name) :message (ex-message e)})
+            (with-retry-after e))))))
 
 (defn- respond*
   [nb writer token method path query form cross-site?]
@@ -809,9 +824,10 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                      page-name (saved-page nb page-name))
                    (hash-map :status 200 :body)))))
     (catch clojure.lang.ExceptionInfo e
-      (problem (refusal-status e) (str (ex-message e)
-                                       (when-let [c (:current (ex-data e))]
-                                         (str " - someone revised it meanwhile; the current revision is " c)))))))
+      (-> (problem (refusal-status e) (str (ex-message e)
+                                           (when-let [c (:current (ex-data e))]
+                                             (str " - someone revised it meanwhile; the current revision is " c))))
+          (with-retry-after e)))))
 
 (defn respond
   "The response to one request: {:status :headers :body}, or nil for 404.
@@ -1535,8 +1551,9 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
 
 (defn- open-notebook
   "The notebook of the environment `env`, which the server warms up in
-   the background while it answers."
-  [env]
+   the background while it answers, its scans taking permits of the
+   process's scan budget `scans`."
+  [env scans]
   (let [store {:dir (env "KAJERO_DIR") :path (or (env "KAJERO_DB") "notes.db")}
         rechecks (recheck-config/from-env env)]
     (k/notebook (assoc store
@@ -1546,6 +1563,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                        :evidence-config (env "KAJERO_EVIDENCE")
                        :rechecks rechecks
                        :rechecks-scheduled? (some? rechecks)
+                       :scans scans
                        :checkpoint (checkpoint/settings env store)
                        ;; the checkpoint is read and the tree built
                        ;; by verify-in-background!, while we answer
@@ -1574,9 +1592,12 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
         configured (notebooks/read-config path env)
         oidc? (some? (env "KAJERO_OIDC_ISSUER"))
         {:keys [network] :as served} (site env (if oidc? (map :env configured) []))
+        ;; read here, at start: a top-level def would read the heap of
+        ;; the JVM that built the native image
+        scan-budget (scans/budget (scans/from-env env (.maxMemory (Runtime/getRuntime))))
         offered (surfaces (env "KAJERO_SURFACES") (boolean (some #((:env %) "KAJERO_MCP_TOKENS") configured)))
         notebooks (mapv (fn [{nb-name :name nb-env :env}]
-                          (let [nb (open-notebook nb-env)
+                          (let [nb (open-notebook nb-env scan-budget)
                                 mcp (when (and (offered "mcp") (nb-env "KAJERO_MCP_TOKENS")) (mcp-config nb nb-env))]
                             {:name nb-name :nb nb :env nb-env
                              :writer {:actor (nb-env "KAJERO_ACTOR") :key (nb-env "KAJERO_KEY")}
@@ -1606,6 +1627,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                                                " re-checks as " (:actor rechecks))))))
                   ") under /n/<name>/"
                   (when (offered "mcp") ", MCP on /n/<name>/mcp with per-agent tokens")
+                  "; " (scans/describe scan-budget) " shared by the notebooks"
                   "; rate limits per notebook "
                   (str/join ", " (for [[k b] (sort-by key (:budgets (:limiter server-ops)))]
                                    (str (name k) " " (limits/describe b))))
@@ -1639,7 +1661,10 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
   [env]
   (let [port (Long/parseLong (or (env "KAJERO_PORT") "7270"))
         {:keys [network] :as served} (site env)
-        nb (open-notebook env)
+        ;; read here, at start: a top-level def would read the heap of
+        ;; the JVM that built the native image
+        scan-budget (scans/budget (scans/from-env env (.maxMemory (Runtime/getRuntime))))
+        nb (open-notebook env scan-budget)
         offered (surfaces (env "KAJERO_SURFACES") (some? (or (env "KAJERO_MCP_TOKENS") (env "KAJERO_MCP_TOKEN_FILE"))))
         mcp (when (offered "mcp") (mcp-config nb env))
         ops (operations nb env)
@@ -1664,6 +1689,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                                                      (:store? mcp) (conj "per-agent tokens")
                                                      (:legacy? mcp) (conj "the token of KAJERO_MCP_TOKEN_FILE")))
                                  ")"))
+                  "; " (scans/describe scan-budget)
                   "; rate limits "
                   (str/join ", " (for [[k b] (sort-by key (:budgets (:limiter ops)))]
                                    (str (name k) " " (limits/describe b))))

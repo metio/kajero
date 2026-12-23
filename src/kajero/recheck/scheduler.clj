@@ -38,6 +38,7 @@
             [kajero.log :as log]
             [kajero.metrics :as metrics]
             [kajero.recheck :as recheck]
+            [kajero.scans :as scans]
             [kajero.tokens :as tokens]
             [kajero.verify :as verify])
   (:import (java.nio.file Files)
@@ -173,32 +174,51 @@
   ([{:keys [cfg attempts now]} candidates]
    (recheck/due {:cfg cfg :now (now) :attempts @attempts} candidates)))
 
+(defn- busy-or-candidates
+  "The re-check candidates of `nb`, or nil when no scan permit is free;
+   a busy round is logged and the next tick runs as planned."
+  [nb cfg]
+  (try (k/recheck-candidates nb (:actor cfg))
+       (catch clojure.lang.ExceptionInfo e
+         (if (scans/busy? e)
+           (do (log/emit! {:event "recheck-busy" :level "info"
+                           :msg "recheck: no scan permit is free; the due re-checks wait for the next tick"})
+               nil)
+           (throw e)))))
+
+(declare tick-over!)
+
 (defn tick!
   "One round: runs what is due, at most :max-per-tick, and returns the
    result of each run. Ends early when the actor's :mcp-writes budget is
    spent; what is left stays due for the next tick. With `only`, a set
    of entry ids, runs only those."
   ([ctx] (tick! ctx nil))
-  ([{:keys [nb cfg limiter metrics attempts] :as ctx} only]
-   (let [candidates (k/recheck-candidates nb (:actor cfg))
-         named (into #{} (map (juxt :entry :revision)) candidates)
-         {:keys [due skipped]} (plan ctx candidates)
-         due (cond->> due only (filter #(contains? only (:entry %))))]
-     (report-skipped! ctx skipped)
+  ([{:keys [nb cfg] :as ctx} only]
+   (if-let [candidates (busy-or-candidates nb cfg)]
+     (tick-over! ctx only candidates)
+     [])))
+
+(defn- tick-over!
+  [{:keys [cfg limiter metrics attempts] :as ctx} only candidates]
+  (let [named (into #{} (map (juxt :entry :revision)) candidates)
+        {:keys [due skipped]} (plan ctx candidates)
+        due (cond->> due only (filter #(contains? only (:entry %))))]
+    (report-skipped! ctx skipped)
      ;; runs of revisions no entry names any more are forgotten, so the
      ;; memory stays bounded by what the notebook names
-     (swap! attempts select-keys named)
-     (loop [[item & more] (take (:max-per-tick cfg) due) done []]
-       (if (nil? item)
-         done
-         (if-let [denied (limits/take! limiter :mcp-writes (:actor cfg))]
-           (do (metrics/inc! metrics "kajero_rate_limited_total" {:limit :mcp-writes :actor (:actor cfg)})
-               (log/emit! {:event "recheck-rate-limited" :level "warning"
-                           :msg (str "recheck: the write budget of " (:actor cfg) " is spent; "
-                                     (inc (count more)) " re-checks wait for the next tick")
-                           :actor (:actor cfg) :retry-after-ms (:retry-after-ms denied)})
-               done)
-           (recur more (conj done (run-one! ctx item)))))))))
+    (swap! attempts select-keys named)
+    (loop [[item & more] (take (:max-per-tick cfg) due) done []]
+      (if (nil? item)
+        done
+        (if-let [denied (limits/take! limiter :mcp-writes (:actor cfg))]
+          (do (metrics/inc! metrics "kajero_rate_limited_total" {:limit :mcp-writes :actor (:actor cfg)})
+              (log/emit! {:event "recheck-rate-limited" :level "warning"
+                          :msg (str "recheck: the write budget of " (:actor cfg) " is spent; "
+                                    (inc (count more)) " re-checks wait for the next tick")
+                          :actor (:actor cfg) :retry-after-ms (:retry-after-ms denied)})
+              done)
+          (recur more (conj done (run-one! ctx item))))))))
 
 (defn- daemon-factory
   ^ThreadFactory []

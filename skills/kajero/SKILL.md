@@ -71,6 +71,12 @@ another agent's token to get around it. A limit you keep hitting means the
 work should batch its writes (`kajero_observe_many` takes up to 500
 observations as one write), or the operator should raise the budget.
 
+A read, or the checks of a write, may also be refused `busy` with
+`retry_after_seconds` when the server is already running as many
+whole-notebook scans as its heap allows; nothing was written. Wait the
+seconds it names and send the same call once more. A narrower selector
+scans the whole notebook just the same, so narrowing it does not help.
+
 An operator issues and revokes the tokens with `kajero token issue ACTOR
 --key FILE`, `kajero token list` and `kajero token revoke ID` (store in
 `KAJERO_MCP_TOKENS`, actors file in `KAJERO_ACTORS`). A new token is shown
