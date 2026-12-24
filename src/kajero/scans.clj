@@ -19,8 +19,8 @@
 
 (def scan-bytes
   "What one whole-notebook scan is estimated to hold on the heap: a text
-   scan of a notebook of some 3000 entries needs about 5-10 MiB, so 16 MiB
-   leaves a margin. A larger notebook needs KAJERO_SCAN_PERMITS."
+   scan of a notebook of some 3000 entries is estimated, not measured, at
+   5-10 MiB, so 16 MiB leaves a margin. A larger notebook needs KAJERO_SCAN_PERMITS."
   (* 16 1024 1024))
 
 (def heap-share

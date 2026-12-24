@@ -461,10 +461,10 @@ N is computed when the server starts:
 
 Half the heap is left to the notebook's standing data, which is not known
 before warm-up. 16 MiB is the estimate for one scan of a notebook of some 3000
-entries, with a margin over the 5-10 MiB measured; a larger notebook needs
-more per scan. The native binary is built with a fixed 512 MiB heap, so it gets
-16 permits; a JVM with `-Xmx128m` gets 4. The start line names N and where it
-came from.
+entries: a text scan of one is itself estimated at 5-10 MiB, and the rest is
+margin. A larger notebook needs more per scan. The native binary is built with
+a fixed 512 MiB heap, so it gets 16 permits; a JVM with `-Xmx128m` gets 4. The
+start line names N and where it came from.
 
 `KAJERO_SCAN_PERMITS` sets N, an integer from 1 to 1024, without a rebuild; any
 other value fails the start. Lower it when the server runs out of memory under

@@ -522,3 +522,19 @@
       (is (= "2" (get-in response [:headers "Retry-After"])) what))
     (.release ^Semaphore (:semaphore budget))
     (is (= before (count (k/search nb ""))) "the refused form wrote nothing")))
+
+(deftest a-page-of-entries-renders-under-its-scan-permit
+  (let [budget (scans/budget {:permits 1 :wait-ms 0})
+        nb (k/notebook {:path (str (temp/temp-dir) "/notes.db") :scans budget})
+        free #(.availablePermits ^Semaphore (:semaphore budget))
+        markdown web/markdown
+        rendered (atom [])]
+    (k/write! nb {:title "t" :body "text" :labels {"kind" "fact"} :actor "claude"})
+    (k/save-page! nb {:name "facts" :selector "label:kind=fact" :actor "seb"})
+    (doseq [[path query] [["/view" "selector="] ["/view" "selector=&group-by=kind"] ["/p/facts"]]]
+      (reset! rendered [])
+      (with-redefs [web/markdown (fn [& args] (swap! rendered conj (free)) (apply markdown args))]
+        (is (= 200 (:status (get-page nb path query))) path))
+      (is (seq @rendered) path)
+      (is (every? zero? @rendered) (str path " renders its entries while it holds the permit"))
+      (is (= 1 (free)) (str path " releases the permit")))))

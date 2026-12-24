@@ -492,66 +492,66 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
          [:p.meta (str "Checkpoint " (subs (:root latest) 0 19) "… signed " (when-str (:at latest))
                        ", covering " covered " of " records " records.")])])))
 
-(declare home*)
-
 (defn- home
   "The home page: the saved pages and the recently changed entries."
   [nb]
-  (k/with-scan nb #(home* nb)))
-
-(defn- home*
-  [nb]
-  (layout {}
-          [:h1 "Notebook"]
-          [:p.lead "Pages are saved selectors; every entry appears wherever a selector matches it."]
-          (checkpoint-notice nb)
-          [:h2 "Pages"]
-          (if-let [ps (seq (k/pages nb))]
-            [:div.grid (for [{:keys [name title selector intro]} ps]
-                         [:a.card {:href (within "/p/" name) :style "text-decoration:none;color:inherit"}
-                          [:strong title] [:div.selector selector]
-                          (when-not (str/blank? intro) [:p.meta (first (str/split-lines intro))])])]
-            [:p.empty "No pages yet. Search for a selector and save the view as a page."])
-          [:h2 "Recently changed"]
-          (let [recent (k/recent nb 12)]
-            (if (seq recent) (map #(sheet nb % false) recent) [:p.empty "The notebook is empty."]))))
+  (k/with-scan nb (fn []
+                    (layout {}
+                            [:h1 "Notebook"]
+                            [:p.lead "Pages are saved selectors; every entry appears wherever a selector matches it."]
+                            (checkpoint-notice nb)
+                            [:h2 "Pages"]
+                            (if-let [ps (seq (k/pages nb))]
+                              [:div.grid (for [{:keys [name title selector intro]} ps]
+                                           [:a.card {:href (within "/p/" name) :style "text-decoration:none;color:inherit"}
+                                            [:strong title] [:div.selector selector]
+                                            (when-not (str/blank? intro) [:p.meta (first (str/split-lines intro))])])]
+                              [:p.empty "No pages yet. Search for a selector and save the view as a page."])
+                            [:h2 "Recently changed"]
+                            (let [recent (k/recent nb 12)]
+                              (if (seq recent) (map #(sheet nb % false) recent) [:p.empty "The notebook is empty."]))))))
 
 (defn- full-entries
   "The entries selector picks, whole, without counting a search."
   [nb selector]
-  (k/with-scan nb #(k/entries nb (map :entry (k/search nb selector)))))
+  (k/entries nb (map :entry (k/search nb selector))))
 
 (defn- view
-  "The view of the selector in the query, counted as a search, grouped by its group-by label."
+  "The view of the selector in the query, counted as a search, grouped by its group-by label.
+   The page is rendered under the search's scan permit, since it holds
+   every entry until it is done."
   [nb {:strs [selector group-by]} token]
-  (let [entries (k/with-scan nb #(k/entries nb (map :entry (k/search! nb nil selector))))]
-    (layout {:title (if (str/blank? selector) "Every entry" selector) :selector selector}
-            [:h1 (if (str/blank? selector) "Every entry" "View")]
-            [:p.selector (or (not-empty selector) "(every entry)") " · " (count entries) " entries"]
-            (if (seq entries)
-              (grouped entries group-by #(sheet nb % true))
-              [:p.empty "Nothing matches."])
-            [:details {:style "margin-top:2rem"}
-             [:summary "Save this view as a page"]
-             [:form.stack {:method "post" :action (within "/pages") :style "margin-top:.8rem;max-width:520px"}
-              [:input {:type "hidden" :name "token" :value token}]
-              [:input {:type "hidden" :name "selector" :value (or selector "")}]
-              [:label.f "Name (lower-case, dashes)" [:input {:name "name" :required true :pattern "[a-z0-9][a-z0-9-]*"}]]
-              [:label.f "Title" [:input {:name "title"}]]
-              [:label.f "Group by label key" [:input {:name "group-by" :value (or group-by "") :placeholder "kind"}]]
-              [:label.f "Intro (Markdown)" [:textarea {:name "intro" :style "min-height:5rem"}]]
-              [:button.go {:type "submit"} "Save page"]]])))
+  (k/with-scan nb (fn []
+                    (let [entries (k/entries nb (map :entry (k/search! nb nil selector)))]
+                      (layout {:title (if (str/blank? selector) "Every entry" selector) :selector selector}
+                              [:h1 (if (str/blank? selector) "Every entry" "View")]
+                              [:p.selector (or (not-empty selector) "(every entry)") " · " (count entries) " entries"]
+                              (if (seq entries)
+                                (grouped entries group-by #(sheet nb % true))
+                                [:p.empty "Nothing matches."])
+                              [:details {:style "margin-top:2rem"}
+                               [:summary "Save this view as a page"]
+                               [:form.stack {:method "post" :action (within "/pages") :style "margin-top:.8rem;max-width:520px"}
+                                [:input {:type "hidden" :name "token" :value token}]
+                                [:input {:type "hidden" :name "selector" :value (or selector "")}]
+                                [:label.f "Name (lower-case, dashes)" [:input {:name "name" :required true :pattern "[a-z0-9][a-z0-9-]*"}]]
+                                [:label.f "Title" [:input {:name "title"}]]
+                                [:label.f "Group by label key" [:input {:name "group-by" :value (or group-by "") :placeholder "kind"}]]
+                                [:label.f "Intro (Markdown)" [:textarea {:name "intro" :style "min-height:5rem"}]]
+                                [:button.go {:type "submit"} "Save page"]]])))))
 
 (defn- saved-page
-  "The saved page name, or nil when there is none."
+  "The saved page name, rendered under one scan permit as `view` is, or
+   nil when there is none."
   [nb name]
   (when-let [{:keys [title intro selector group-by]} (k/page nb name)]
-    (let [entries (full-entries nb (str selector " not superseded"))]
-      (layout {:title title :selector selector}
-              [:h1 title]
-              (when-not (str/blank? intro) [:div.body.lead (markdown intro)])
-              [:p.selector [:a {:href (view-href selector group-by)} selector] " · " (count entries) " entries"]
-              (if (seq entries) (grouped entries group-by #(sheet nb % true)) [:p.empty "Nothing matches yet."])))))
+    (k/with-scan nb (fn []
+                      (let [entries (full-entries nb (str selector " not superseded"))]
+                        (layout {:title title :selector selector}
+                                [:h1 title]
+                                (when-not (str/blank? intro) [:div.body.lead (markdown intro)])
+                                [:p.selector [:a {:href (view-href selector group-by)} selector] " · " (count entries) " entries"]
+                                (if (seq entries) (grouped entries group-by #(sheet nb % true)) [:p.empty "Nothing matches yet."])))))))
 
 (defn- mark-restores
   "The history with each revision that lifted a retirement marked :restored?."
