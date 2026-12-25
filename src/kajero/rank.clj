@@ -5,7 +5,14 @@
    text around each match.
 
    An entry's text is four fields - title, labels, body and data - and a
-   term is matched case-insensitively as a substring, as the selector does.
+   term is a literal substring of one of them, taken as typed and compared
+   letter by letter ignoring case (CASE_INSENSITIVE with UNICODE_CASE):
+   ~istanbul finds İstanbul and ~σ finds ΟΔΟΣ. There is no full case
+   folding and no canonical equivalence, so ß never equals ss, a decomposed
+   i with a combining dot does not find a precomposed İ, and ~ß does not
+   find the capital ẞ. The rule does not depend on the default locale. The
+   ~text term of a selector holds by the same rule through found?, so every
+   entry it picks carries a match for it.
    A match in the title counts most and one in the data least, and repeats
    in one field add up to a cap, so a long body that repeats a word does
    not outrank a title that names it."
@@ -24,7 +31,9 @@
   "How many characters of text a snippet keeps on either side of a match."
   60)
 
-(defn- pattern ^Pattern [term]
+(defn term-pattern
+  "The pattern that finds `term` as a literal, ignoring case letter by letter."
+  ^Pattern [term]
   (Pattern/compile (Pattern/quote term) (bit-or Pattern/CASE_INSENSITIVE Pattern/UNICODE_CASE)))
 
 (defn- occurrences
@@ -56,7 +65,7 @@
   "The terms with their patterns, compiled once for every entry a search
    ranks: [[term pattern] ...]."
   [terms]
-  (mapv (juxt identity pattern) terms))
+  (mapv (juxt identity term-pattern) terms))
 
 (defn matches-compiled
   "matches over terms compiled by compile-terms."
@@ -89,3 +98,9 @@
    times its matches up to the cap."
   [text terms]
   (score-compiled text (compile-terms terms)))
+
+(defn found?
+  "Whether the pattern `p` of term-pattern occurs in any field of the
+   search-text map `text`."
+  [^Pattern p text]
+  (boolean (some (fn [[field _]] (.find (.matcher p ^String (get text field "")))) fields)))

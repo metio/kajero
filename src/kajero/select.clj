@@ -40,7 +40,8 @@
                                 them; returned-unopened=10 at least 10 times
      data:host                  the data has the field
      data:hosts.domain=w-1      the field, through maps and lists, has the value
-     ~text  (or a bare word)    title, body, labels or data contain it
+     ~text  (or a bare word)    title, body, labels or data contain it,
+                                ignoring case letter by letter - see kajero.rank
      a|b|c                      any of the terms holds: `calico|coredns`,
                                 `label:kind=gotcha|label:kind=fact`
 
@@ -56,7 +57,7 @@
    term holds nowhere.
 
    `compile` returns a predicate over a row
-     {:labels {\"kind\" \"gotcha\"} :actors #{\"seb\"} :links #{[\"see-also\" id]} :haystack \"...\" :data ...
+     {:labels {\"kind\" \"gotcha\"} :actors #{\"seb\"} :links #{[\"see-also\" id]} :text {:title .. :labels .. :body .. :data ..} :data ...
       :disputed? bool :stale? bool :missed? bool :unsigned? bool :bad-signature? bool
       :unverified? bool :superseded? bool :forked? bool :missing-records? bool}
    or throws ex-info {:reason :select/bad-term}. `reads` names the keys of
@@ -65,6 +66,7 @@
   (:require [clojure.string :as str]
             [kajero.data-query :as dq]
             [kajero.paths :as paths]
+            [kajero.rank :as rank]
             [kajero.usage :as usage])
   (:import (java.time LocalDate)
            (java.time.format DateTimeParseException)))
@@ -215,8 +217,8 @@
     (throw (ex-info (str "unknown selector term: " term) {:reason :select/bad-term :term term}))
 
     :else
-    (let [text (str/lower-case (str/replace term #"^~" ""))]
-      (reading #{:haystack} #(str/includes? (:haystack % "") text)))))
+    (let [p (rank/term-pattern (str/replace term #"^~" ""))]
+      (reading #{:text} #(rank/found? p (:text % {}))))))
 
 (defn- terms [selector]
   (remove #{"and" ""} (str/split (str/trim (or selector "")) #"\s+")))
@@ -259,11 +261,11 @@
       :else (recur more acc))))
 
 (defn text-terms
-  "The text the selector asks for, lower-cased and without `~`: its bare
+  "The text the selector asks for, as typed and without `~`: its bare
    words and ~terms, each text alternative of an alternation among them,
    leaving out the ones after `not`."
   [selector]
-  (letfn [(text [t] (str/lower-case (str/replace t #"^~" "")))]
+  (letfn [(text [t] (str/replace t #"^~" ""))]
     (loop [[t & more] (terms selector) acc []]
       (cond
         (nil? t) acc
