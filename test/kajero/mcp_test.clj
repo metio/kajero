@@ -14,8 +14,10 @@
             [kajero.skills :as skills]
             [kajero.test-keys :as tk]
             [kajero.test-mcp :as tm]
+            [kajero.scans :as scans]
             [kajero.test-temp :as temp])
-  (:import (java.net URLClassLoader)))
+  (:import (java.net URLClassLoader)
+           (java.util.concurrent Semaphore)))
 
 (use-fixtures :each temp/each)
 
@@ -714,3 +716,15 @@
       (is (= "bad-patch" (get-in (revise {:base (current) :data_patch_edn "[[:dissoc [:hosts 9]]]"}) [:value "refused"])))
       (is (= "bad-patch" (get-in (revise {:base (current) :data_patch_edn "[[:append [:hosts 0] 1]]"}) [:value "refused"])))
       (is (= "bad-patch" (get-in (revise {:base (current) :data_patch_edn "[[:frob [:a] 1]]"}) [:value "refused"]))))))
+
+(deftest a-busy-notebook-refuses-with-retry-after
+  (let [budget (scans/budget {:permits 1 :wait-ms 0})
+        nb (assoc (notebook) :scans budget)]
+    (.acquire ^Semaphore (:semaphore budget))
+    (let [{:keys [error? value]} (call nb "kajero_search" {:selector ""})]
+      (is (true? error?))
+      (is (= "busy" (get value "refused")))
+      (is (= 2 (get value "retry_after_seconds"))))
+    (is (= "busy" (get-in (call nb "kajero_write" {:title "t" :labels {"kind" "fact"}}) [:value "refused"])))
+    (.release ^Semaphore (:semaphore budget))
+    (is (= [] (get (:value (call nb "kajero_search" {:selector ""})) "entries")) "the refused write wrote nothing")))

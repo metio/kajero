@@ -12,8 +12,10 @@
             [kajero.store :as store]
             [kajero.test-keys :as keys]
             [kajero.test-mcp :as tm]
+            [kajero.scans :as scans]
             [kajero.test-temp :as temp]
-            [kajero.web :as web]))
+            [kajero.web :as web])
+  (:import (java.util.concurrent Semaphore)))
 
 (use-fixtures :each temp/each)
 
@@ -507,3 +509,32 @@
     (doseq [query ["selector=%zz" "selector=%FF" "selector=%ED%A0%80"]]
       (is (= 400 (:status (get-page nb "/view" query))) query))
     (is (= 200 (:status (get-page nb "/view" "selector=label%3Akind%3Dfact"))) "the positive control")))
+
+(deftest a-busy-notebook-answers-503-with-retry-after
+  (let [budget (scans/budget {:permits 1 :wait-ms 0})
+        nb (k/notebook {:path (str (temp/temp-dir) "/notes.db") :scans budget})
+        before (count (k/search nb ""))]
+    (.acquire ^Semaphore (:semaphore budget))
+    (doseq [[what response] [["/view" (get-page nb "/view" "selector=")]
+                             ["/labels.edn" (get-page nb "/labels.edn")]
+                             ["POST /new" (post nb "/new" {"token" "t0ken" "title" "t" "labels" "kind=fact"})]]]
+      (is (= 503 (:status response)) what)
+      (is (= "2" (get-in response [:headers "Retry-After"])) what))
+    (.release ^Semaphore (:semaphore budget))
+    (is (= before (count (k/search nb ""))) "the refused form wrote nothing")))
+
+(deftest a-page-of-entries-renders-under-its-scan-permit
+  (let [budget (scans/budget {:permits 1 :wait-ms 0})
+        nb (k/notebook {:path (str (temp/temp-dir) "/notes.db") :scans budget})
+        free #(.availablePermits ^Semaphore (:semaphore budget))
+        markdown web/markdown
+        rendered (atom [])]
+    (k/write! nb {:title "t" :body "text" :labels {"kind" "fact"} :actor "claude"})
+    (k/save-page! nb {:name "facts" :selector "label:kind=fact" :actor "seb"})
+    (doseq [[path query] [["/view" "selector="] ["/view" "selector=&group-by=kind"] ["/p/facts"]]]
+      (reset! rendered [])
+      (with-redefs [web/markdown (fn [& args] (swap! rendered conj (free)) (apply markdown args))]
+        (is (= 200 (:status (get-page nb path query))) path))
+      (is (seq @rendered) path)
+      (is (every? zero? @rendered) (str path " renders its entries while it holds the permit"))
+      (is (= 1 (free)) (str path " releases the permit")))))

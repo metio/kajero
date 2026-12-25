@@ -26,6 +26,7 @@
             [kajero.recheck :as recheck]
             [kajero.record :as record]
             [kajero.revisions :as revs]
+            [kajero.scans :as scans]
             [kajero.secrets :as secrets]
             [kajero.select :as select]
             [kajero.standing :as standing]
@@ -104,6 +105,19 @@
                           (assoc :latest latest :seeded seeded :ignored (vec (:warnings loaded)))
                           (update :warnings #(into (vec %) (remove (set %)) warnings)))))))
 
+(defmacro ^:private scanning
+  "body under a permit of the notebook's scan budget - see kajero.scans."
+  [nb & body]
+  `(scans/with-permit (:scans ~nb) (fn [] ~@body)))
+
+(defn with-scan
+  "(f) under one permit of the scan budget of `nb`, which every
+   whole-notebook scan f makes through this namespace shares, so a caller
+   holds one permit across several of them. Refuses as :kajero/busy when
+   none is free - see kajero.scans."
+  [nb f]
+  (scans/with-permit (:scans nb) f))
+
 (defn notebook
   "{:path \"notes.db\"} for SQLite or {:dir \"notes/\"} for flat files, with
    :signing :optional|:required, :actors \"allowed_signers\", and :tik-root, the
@@ -143,9 +157,13 @@
    kajero.recheck.config), makes a write whose labels name a re-check
    that would not run come back with a warning saying why.
    :rechecks-scheduled? says that the process runs the scheduler of those
-   re-checks, which kajero_rechecks reports."
+   re-checks, which kajero_rechecks reports.
+
+   :scans, a kajero.scans budget the process shares among its notebooks,
+   makes every whole-notebook scan take one of its permits, refusing as
+   :kajero/busy when none is free; without it a scan takes none."
   [{:keys [signing actors tik-root tik-status tik-verify dir refresh-ms index? check checkpoint warm-up
-           evidence-config resolvers rechecks rechecks-scheduled?]
+           evidence-config resolvers rechecks rechecks-scheduled? scans]
     :or {signing :optional index? true tik-verify :background} :as opts}]
   (let [resolvers (or resolvers (evidence-config/resolvers (evidence-config/config evidence-config)
                                                            {:verify tik-verify}))
@@ -175,7 +193,8 @@
             :tik-status (or tik-status (when tik-root (tik/cached (tik/store-lookup tik-root {:verify tik-verify}))))
             :resolvers (vec resolvers)
             :rechecks rechecks
-            :rechecks-scheduled? (boolean (and rechecks rechecks-scheduled?))}]
+            :rechecks-scheduled? (boolean (and rechecks rechecks-scheduled?))
+            :scans scans}]
     (when-not (= :background warm-up) (warm-up! nb))
     nb))
 
@@ -892,42 +911,43 @@
    Every match is ranked, since the order needs them all, but only the
    summaries of the page are built."
   [nb selector {:keys [limit after]}]
-  (let [retired? (select/names? selector "retired")
-        pred (select/compile selector)
-        fields (select-keys row-fields (cond-> (select/reads pred) (not retired?) (conj :retired?)))
-        missing (when (contains? fields :missing-records?)
-                  (or (some-> (missing-records nb) (->> (into #{} (mapcat :entries))))
-                      (refuse! :kajero/warming-up
-                               (str "missing-records is pending: the notebook is still comparing its records "
-                                    "with the latest checkpoint; ask again once kajero_checkpoint reports the warm-up ready")
-                               {})))
-        fields (cond-> fields missing (assoc :missing-records? (fn [{:keys [id]}] (contains? missing id))))
-        counts (when (select/reads-usage? selector) (usage/counts (:usage nb)))
-        terms (select/text-terms selector)
-        compiled (when (seq terms) (rank/compile-terms terms))
-        data-terms (not-empty (select/data-terms selector))
-        reg (registry nb)
-        at (now)
-        matched (into []
-                      (keep (fn [id]
-                              (let [f (facts nb reg at counts id (current nb id))
-                                    r (row fields f)]
-                                (when (and (or retired? (not (:retired? r))) (pred r))
-                                  f))))
-                      (entry-ids nb))
-        cited (when (seq terms) (citations nb))
-        scored (mapv (fn [{:keys [id rev hash] :as f}]
-                       (if (seq terms)
-                         (let [text (derived/search-text (:derived nb) @hash rev)
-                               score (rank/score-compiled text compiled)
-                               n (get cited id 0)]
-                           {:facts f :at (:at rev) :text text :score score :citations n
-                            :rank (+ score (cite/boost n))})
-                         {:facts f :at (:at rev)}))
-                     matched)
-        {:keys [page next]} (page-of order page-key (sort-by page-key order scored) {:limit limit :after after})]
-    {:entries (mapv #(summary (:facts %) terms compiled data-terms %) page)
-     :next next}))
+  (scanning nb
+            (let [retired? (select/names? selector "retired")
+                  pred (select/compile selector)
+                  fields (select-keys row-fields (cond-> (select/reads pred) (not retired?) (conj :retired?)))
+                  missing (when (contains? fields :missing-records?)
+                            (or (some-> (missing-records nb) (->> (into #{} (mapcat :entries))))
+                                (refuse! :kajero/warming-up
+                                         (str "missing-records is pending: the notebook is still comparing its records "
+                                              "with the latest checkpoint; ask again once kajero_checkpoint reports the warm-up ready")
+                                         {})))
+                  fields (cond-> fields missing (assoc :missing-records? (fn [{:keys [id]}] (contains? missing id))))
+                  counts (when (select/reads-usage? selector) (usage/counts (:usage nb)))
+                  terms (select/text-terms selector)
+                  compiled (when (seq terms) (rank/compile-terms terms))
+                  data-terms (not-empty (select/data-terms selector))
+                  reg (registry nb)
+                  at (now)
+                  matched (into []
+                                (keep (fn [id]
+                                        (let [f (facts nb reg at counts id (current nb id))
+                                              r (row fields f)]
+                                          (when (and (or retired? (not (:retired? r))) (pred r))
+                                            f))))
+                                (entry-ids nb))
+                  cited (when (seq terms) (citations nb))
+                  scored (mapv (fn [{:keys [id rev hash] :as f}]
+                                 (if (seq terms)
+                                   (let [text (derived/search-text (:derived nb) @hash rev)
+                                         score (rank/score-compiled text compiled)
+                                         n (get cited id 0)]
+                                     {:facts f :at (:at rev) :text text :score score :citations n
+                                      :rank (+ score (cite/boost n))})
+                                   {:facts f :at (:at rev)}))
+                               matched)
+                  {:keys [page next]} (page-of order page-key (sort-by page-key order scored) {:limit limit :after after})]
+              {:entries (mapv #(summary (:facts %) terms compiled data-terms %) page)
+               :next next})))
 
 (defn recent
   "The `n` most recently changed entries that are not retired, summarised
@@ -1024,23 +1044,24 @@
    verifies, nil for none. An unsigned observation naming `actor` counts
    for nothing, so nobody can hold a re-check off by forging one."
   [nb actor]
-  (let [reg (registry nb)]
-    (into []
-          (keep (fn [id]
-                  (let [rev (current nb id)]
-                    (when (and rev (nil? (:retired rev)) (recheck/named (:labels rev)))
-                      (let [h (derived/hash-of (:derived nb) rev)
-                            observed (->> (observations-of nb id)
-                                          (filter #(and (= h (:revision %)) (= actor (:actor %))))
-                                          (filter #(= :verified (:signature (signature nb reg % (derived/hash-of (:derived nb) %)))))
-                                          (keep #(instant-or-nil (:at %)))
-                                          (reduce (fn [^Instant a ^Instant b] (if (or (nil? a) (.isAfter b a)) b a)) nil))]
-                        {:entry id
-                         :revision h
-                         :labels (:labels rev)
-                         :signature (:signature (signature nb reg rev h))
-                         :observed observed})))))
-          (sort (entry-ids nb)))))
+  (scanning nb
+            (let [reg (registry nb)]
+              (into []
+                    (keep (fn [id]
+                            (let [rev (current nb id)]
+                              (when (and rev (nil? (:retired rev)) (recheck/named (:labels rev)))
+                                (let [h (derived/hash-of (:derived nb) rev)
+                                      observed (->> (observations-of nb id)
+                                                    (filter #(and (= h (:revision %)) (= actor (:actor %))))
+                                                    (filter #(= :verified (:signature (signature nb reg % (derived/hash-of (:derived nb) %)))))
+                                                    (keep #(instant-or-nil (:at %)))
+                                                    (reduce (fn [^Instant a ^Instant b] (if (or (nil? a) (.isAfter b a)) b a)) nil))]
+                                  {:entry id
+                                   :revision h
+                                   :labels (:labels rev)
+                                   :signature (:signature (signature nb reg rev h))
+                                   :observed observed})))))
+                    (sort (entry-ids nb))))))
 
 (defn history-page
   "One page of the records history gives for the entry `id`: at most
@@ -1165,10 +1186,11 @@
   "Every label of a current revision of an entry that is not retired, as
    {key {value count}}."
   [nb]
-  (reduce (fn [acc id]
-            (reduce-kv (fn [acc k v] (update-in acc [k v] (fnil inc 0))) acc (:labels (current nb id))))
-          (sorted-map)
-          (filter #(live? nb %) (entry-ids nb))))
+  (scanning nb
+            (reduce (fn [acc id]
+                      (reduce-kv (fn [acc k v] (update-in acc [k v] (fnil inc 0))) acc (:labels (current nb id))))
+                    (sorted-map)
+                    (filter #(live? nb %) (entry-ids nb)))))
 
 (defn labels-page
   "One page of labels: at most `limit` label pairs (all with a nil limit)
@@ -1365,8 +1387,8 @@
                    (some? (:data opts)) (assoc :data (:data opts)))
         {schema-ref :ref} (check-data! nb base-rec nil)
         rec (cond-> base-rec schema-ref (assoc :schema schema-ref))
-        warnings (label-warnings nb labels)
-        similar (similar nb rec)]
+        ;; one permit for both checks, taken before anything is written
+        [warnings similar] (scanning nb [(label-warnings nb labels) (similar nb rec)])]
     {:entry id
      :revision (insert-revision! nb rec key)
      :warnings warnings
@@ -1468,13 +1490,15 @@
         _ (secrets/check! (new-fields cur base-rec))
         _ (check-content! base-rec)
         {schema-ref :ref schema-warnings :warnings} (check-data! nb base-rec (get-in cur [:labels "schema"]))
-        rec (cond-> base-rec schema-ref (assoc :schema schema-ref))]
+        rec (cond-> base-rec schema-ref (assoc :schema schema-ref))
+        ;; before the insert, so a busy refusal writes nothing
+        label-news (when labels (scanning nb (label-warnings nb labels)))]
     {:entry id
      ;; another writer may land a revision on the same heads between the
      ;; check above and this append; the store refuses the second one
      :revision (try (insert-revision! nb rec key)
                     (catch clojure.lang.ExceptionInfo e (stale-on-landing! nb id e)))
-     :warnings (not-empty (concat schema-warnings (when labels (label-warnings nb labels))))}))
+     :warnings (not-empty (concat schema-warnings label-news))}))
 
 (defn- retirement!
   "Writes a revision of entry `id` on top of `base` with the current
@@ -1664,12 +1688,13 @@
    the schema revision it was checked against and whether that is the
    schema's current one."
   [nb id]
-  (let [now-rev (some-> (current nb id) record/hash-of)]
-    (vec (for [e (entry-ids nb)
-               :let [rev (current nb e)]
-               :when (= id (get-in rev [:labels "schema"]))]
-           {:entry e :title (:title rev) :schema-revision (get-in rev [:schema :revision])
-            :current? (= now-rev (get-in rev [:schema :revision]))}))))
+  (scanning nb
+            (let [now-rev (some-> (current nb id) record/hash-of)]
+              (vec (for [e (entry-ids nb)
+                         :let [rev (current nb e)]
+                         :when (= id (get-in rev [:labels "schema"]))]
+                     {:entry e :title (:title rev) :schema-revision (get-in rev [:schema :revision])
+                      :current? (= now-rev (get-in rev [:schema :revision]))})))))
 
 (def failures-named
   "The most entries a refused migration names in its message, with the
@@ -1718,48 +1743,50 @@
    (:failed) and, when more follow, the :next id to continue after."
   [nb migration-id {:keys [actor key dry-run? limit after]}]
   (check-actor! actor)
-  (let [mig (or (current nb migration-id)
-                (refuse! :kajero/no-entry (str "no entry " migration-id) {:entry migration-id}))
-        _ (when-not (= "migration" (get-in mig [:labels "kind"]))
-            (refuse! :kajero/no-migration (str migration-id " is not labelled kind=migration") {:entry migration-id}))
-        {:keys [from to] :as spec} (:data mig)
-        _ (when-let [why (deprecation nb to (schema-entry! nb to))]
-            (refuse! :kajero/deprecated-schema (str "the migration targets a deprecated schema: " why) {:schema to}))
-        evidence [(str "kajero:migration " migration-id "@" (record/hash-of mig))]
-        plan (for [e (sort (entry-ids nb))
-                   :let [rev (current nb e)]
-                   :when (= from (get-in rev [:labels "schema"]))]
-               (try
-                 (let [new-data (migrate/run spec (:data rev))
-                       labels (assoc (:labels rev) "schema" to)]
-                   (when (not= new-data (:data rev)) (secrets/check! {"data" new-data}))
-                   (check-data! nb {:labels labels :data new-data} from)
-                   {:entry e :base (record/hash-of rev) :data new-data :labels labels})
-                 (catch Exception ex
-                   {:entry e :error (ex-message ex)})))
-        failed (when-not dry-run? (filterv :error plan))]
-    (cond
-      dry-run? (let [{:keys [entries total failed more?]} (dry-run-page plan {:limit limit :after after})]
-                 (cond-> {:migration migration-id :entries (mapv #(dissoc % :labels :base) entries)
-                          :total total :failed failed}
-                   more? (assoc :next (:entry (peek entries)))))
+  ;; one permit for the plan and every revise! of the real run
+  (scanning nb
+            (let [mig (or (current nb migration-id)
+                          (refuse! :kajero/no-entry (str "no entry " migration-id) {:entry migration-id}))
+                  _ (when-not (= "migration" (get-in mig [:labels "kind"]))
+                      (refuse! :kajero/no-migration (str migration-id " is not labelled kind=migration") {:entry migration-id}))
+                  {:keys [from to] :as spec} (:data mig)
+                  _ (when-let [why (deprecation nb to (schema-entry! nb to))]
+                      (refuse! :kajero/deprecated-schema (str "the migration targets a deprecated schema: " why) {:schema to}))
+                  evidence [(str "kajero:migration " migration-id "@" (record/hash-of mig))]
+                  plan (for [e (sort (entry-ids nb))
+                             :let [rev (current nb e)]
+                             :when (= from (get-in rev [:labels "schema"]))]
+                         (try
+                           (let [new-data (migrate/run spec (:data rev))
+                                 labels (assoc (:labels rev) "schema" to)]
+                             (when (not= new-data (:data rev)) (secrets/check! {"data" new-data}))
+                             (check-data! nb {:labels labels :data new-data} from)
+                             {:entry e :base (record/hash-of rev) :data new-data :labels labels})
+                           (catch Exception ex
+                             {:entry e :error (ex-message ex)})))
+                  failed (when-not dry-run? (filterv :error plan))]
+              (cond
+                dry-run? (let [{:keys [entries total failed more?]} (dry-run-page plan {:limit limit :after after})]
+                           (cond-> {:migration migration-id :entries (mapv #(dissoc % :labels :base) entries)
+                                    :total total :failed failed}
+                             more? (assoc :next (:entry (peek entries)))))
 
-      (seq failed)
-      (refuse! :kajero/migration-failed
-               (str (count failed) " of " (count plan) " entries do not convert: "
-                    (pr-str (mapv #(select-keys % [:entry :error]) (take failures-named failed)))
-                    (when (< failures-named (count failed))
-                      (str " and " (- (count failed) failures-named) " more")))
-               {:failed failed})
+                (seq failed)
+                (refuse! :kajero/migration-failed
+                         (str (count failed) " of " (count plan) " entries do not convert: "
+                              (pr-str (mapv #(select-keys % [:entry :error]) (take failures-named failed)))
+                              (when (< failures-named (count failed))
+                                (str " and " (- (count failed) failures-named) " more")))
+                         {:failed failed})
 
-      :else
-      {:migration migration-id
-       :entries (mapv (fn [{:keys [entry base data labels]}]
-                        (try
-                          (let [{:keys [revision]} (revise! nb entry {:base base :data data :labels labels
-                                                                      :evidence evidence :actor actor :key key})]
-                            {:entry entry :status :migrated :revision revision})
-                          (catch Exception ex
-                            {:entry entry :status (if (= :kajero/stale-base (:reason (ex-data ex))) :stale :refused)
-                             :error (ex-message ex)})))
-                      plan)})))
+                :else
+                {:migration migration-id
+                 :entries (mapv (fn [{:keys [entry base data labels]}]
+                                  (try
+                                    (let [{:keys [revision]} (revise! nb entry {:base base :data data :labels labels
+                                                                                :evidence evidence :actor actor :key key})]
+                                      {:entry entry :status :migrated :revision revision})
+                                    (catch Exception ex
+                                      {:entry entry :status (if (= :kajero/stale-base (:reason (ex-data ex))) :stale :refused)
+                                       :error (ex-message ex)})))
+                                plan)}))))

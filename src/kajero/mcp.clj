@@ -52,6 +52,7 @@
             [kajero.print :as kp]
             [kajero.recheck :as recheck]
             [kajero.recheck.config :as recheck-config]
+            [kajero.scans :as scans]
             [kajero.skills :as skills]
             [kajero.tokens :as tokens])
   (:import (java.nio.charset StandardCharsets)
@@ -739,6 +740,9 @@
                               :evidence-config (env "KAJERO_EVIDENCE")
                               :rechecks (recheck-config/from-env env)
                               :checkpoint (checkpoint/settings env store)
+                              ;; read here, at start: a top-level def would read
+                              ;; the heap of the JVM that built the native image
+                              :scans (scans/budget (scans/from-env env (.maxMemory (Runtime/getRuntime))))
                               ;; the checkpoint is read and the tree built
                               ;; by verify-in-background!, while we answer
                               :warm-up :background))

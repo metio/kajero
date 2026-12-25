@@ -63,6 +63,16 @@
     (is (= ["new label key team; keys in use: kind, system"]
            (:warnings (k/write! nb (assoc gotcha :title "y" :labels {"kind" "gotcha" "team" "sre"})))))))
 
+(deftest a-revision-warns-of-a-new-label
+  (let [nb (notebook)
+        {:keys [entry revision]} (k/write! nb gotcha)
+        labels (assoc (:labels gotcha) "brandnew" "x")
+        second-rev (k/revise! nb entry {:base revision :labels labels :actor "claude"})]
+    (is (= ["new label key brandnew; keys in use: kind, system"] (:warnings second-rev))
+        "compared with the labels in use before the revision")
+    (is (nil? (:warnings (k/revise! nb entry {:base (:revision second-rev) :labels labels :actor "claude"})))
+        "a label in use is no news")))
+
 (deftest a-write-reports-entries-that-look-the-same
   (let [nb (notebook)
         {first-id :entry} (k/write! nb gotcha)]

@@ -536,7 +536,9 @@
             (> (System/currentTimeMillis) until) (fail! "serve's scheduler recorded nothing within 60 s")
             :else (do (Thread/sleep 500) (recur)))))
       (p/destroy server)
-      (deref server 10000 nil))
+      (let [out (str (:out (deref server 10000 nil)))]
+        (check! (re-find #"scan budget \d+ permits \(from heap \d+ MB\)" out)
+                "the start line names the scan budget the heap gives" out)))
     (let [scheduled (write "apart" "apart")
           notebooks (str (fs/path dir "notebooks.edn"))
           _ (fs/create-file notebooks {:posix-file-permissions "rw-------"})
