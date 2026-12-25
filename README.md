@@ -37,7 +37,8 @@ kajero's own append-only store, so writing needs no checkout, branch or merge.
   30 days), when it last held, whether it is disputed, and whether it went
   unconfirmed for longer than its `kind` allows (90 days for a `fact`).
 - **Links** say that one entry `supersedes`, `contradicts` or is `see-also`
-  another.
+  another. A `supersedes` or `contradicts` link counts only while its source
+  entry is not retired.
 
 Which verb a judgement about an entry calls for:
 
@@ -143,7 +144,8 @@ those checked against one revision, and a schema entry lists the entries
 using it.
 
 A schema labelled `deprecated` (with an optional reason as the value), or
-superseded by another entry through a `supersedes` link, takes no new
+superseded through a `supersedes` link by an entry that is not retired
+(the one with the smallest id names the successor), takes no new
 entries; revisions of existing entries still pass, with a warning, so they
 stay correctable until they move.
 
@@ -1440,7 +1442,7 @@ label:system=calico label:kind not disputed ~apiservices
 | `ticket=<id>` | whose records cite the tik ticket as evidence |
 | `schema-revision=<hash>` | whose data was checked against that schema revision |
 | `outdated-schema` | whose data was checked against an older schema revision |
-| `disputed`, `stale`, `superseded` | in that derived state |
+| `disputed`, `stale`, `superseded` | in that derived state (`superseded`: by an entry that is not retired) |
 | `forked` | with several heads: revisions on one base that copies wrote apart |
 | `unsigned` | whose current revision carries no signature |
 | `bad-signature` | whose current revision carries a signature that does not verify against the actors file |
@@ -1513,7 +1515,8 @@ a replaced or disputed entry and does not count; each citing entry counts
 once per target however many references and links it holds; an entry
 citing itself, in any revision, counts nothing; only the current revision
 of the citing entry counts, so a removed reference stops counting; and a
-retired or superseded entry cites nothing. `tik:<id>` evidence cites a
+retired entry, or one superseded by an entry that is not retired, cites
+nothing. `tik:<id>` evidence cites a
 ticket, not an entry, and does not count. The counts are derived from the
 revisions and links on each search and never stored. Equal ranks, and
 searches without text, go most recently changed first.
@@ -1570,6 +1573,19 @@ keeps it retired. `kajero restore <id> --base <rev>` (or `kajero_restore`)
 lifts the retirement. An entry that a better one replaces is linked as
 `supersedes` instead, so the reader finds the replacement.
 
+A `supersedes` or `contradicts` link counts only while its source entry is not
+retired: retiring the source lifts what the link derives (the `superseded`
+term, `superseded?` in `kajero_get`, citations, `kajero_verify_citations` and
+schema deprecation), and restoring it makes the link count again. The link
+record stays: `link=` and `link:<type>=` still match through it and the
+history lists it, and `kajero_get` marks every link from a retired entry into
+the one read, whatever its type, `:source-retired? true`. A target stays
+superseded while another entry that is not retired supersedes it.
+Links cannot be removed, so a link set by mistake is undone by retiring its
+source and writing that entry again without the link. Retiring an entry that
+is the source of such links answers `:warnings` naming their targets and
+which of them no longer read superseded.
+
 ## Answer provenance
 
 An answer that rests on the notebook cites each entry it used as
@@ -1594,8 +1610,8 @@ own, in the order given:
 
 A known revision also carries its `:signature` verdict, its `:standing`
 derived when asked from the observations of that revision, its `:actor` and
-`:at`, `:retired?` and `:superseded-by-entries`, the entries linked as
-superseding it. The answer names `:checked-at`, `:counts` per status, and
+`:at`, `:retired?` and `:superseded-by-entries`, the entries not retired
+linked as superseding it, sorted by id. The answer names `:checked-at`, `:counts` per status, and
 `:intact?`, which holds when every citation is current, verified,
 undisputed, not retired, not superseded by another entry and not forked
 (a head of a forked entry reads `current` with `:forked?` and `:heads`); the command

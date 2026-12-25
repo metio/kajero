@@ -181,3 +181,29 @@
     (is (= ["a second look"] (:evidence (k/entry nb e))))
     (is (= :kajero/bad-evidence (refusal #(k/write! nb {:title "t" :labels {"kind" "fact"} :evidence [1 2] :actor "claude"}))))
     (is (= :kajero/bad-evidence (refusal #(k/write! nb {:title "t" :labels {"kind" "fact"} :evidence {:a 1} :actor "claude"}))))))
+
+(deftest a-schema-superseded-only-by-a-retired-entry-is-not-deprecated
+  (let [nb (notebook)
+        {s1 :entry} (schema! nb "Nodes v1" v1)
+        {s2 :entry s2-rev :revision} (schema! nb "Nodes v2" v2)
+        {m :entry} (migration! nb s2 s1 [[:rename :host :name] [:rename :cores :cpus] [:drop :role]])]
+    (nodes! nb s2 "a" [{:host "a" :cores 1 :role "worker"}])
+    (k/link! nb {:source s2 :type "supersedes" :target s1 :actor "seb"})
+    (is (= :kajero/deprecated-schema (refusal #(nodes! nb s1 "prod" [{:name "p" :cpus 1}]))))
+    (is (= :kajero/deprecated-schema (refusal #(k/migrate! nb m {:actor "claude" :dry-run? true}))))
+    (k/retire! nb s2 {:base s2-rev :reason "a link set by mistake" :actor "seb"})
+    (let [{:keys [warnings]} (nodes! nb s1 "prod" [{:name "p" :cpus 1}])]
+      (is (not-any? #(re-find #"deprecated" %) warnings)))
+    (is (nil? (refusal #(k/migrate! nb m {:actor "claude" :dry-run? true}))))))
+
+(deftest a-schema-with-several-superseders-names-the-live-one-with-the-smallest-id
+  (let [nb (notebook)
+        {s1 :entry} (schema! nb "Nodes v1" v1)
+        [x y] (sort-by :entry [(schema! nb "Nodes v2" v2) (schema! nb "Nodes v2b" v2)])
+        successor #(:successor (try (nodes! nb s1 "prod" [{:name "p" :cpus 1}]) nil
+                                    (catch clojure.lang.ExceptionInfo e (ex-data e))))]
+    (k/link! nb {:source (:entry y) :type "supersedes" :target s1 :actor "seb"})
+    (k/link! nb {:source (:entry x) :type "supersedes" :target s1 :actor "seb"})
+    (is (= (:entry x) (successor)))
+    (k/retire! nb (:entry x) {:base (:revision x) :reason "a link set by mistake" :actor "seb"})
+    (is (= (:entry y) (successor)))))

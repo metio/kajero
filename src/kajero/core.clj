@@ -312,6 +312,18 @@
 (defn- observations-of [nb entry] (store/observations (:store nb) entry))
 (defn- links-of [nb entry] (store/links (:store nb) entry))
 
+(declare live?)
+
+(defn- superseders
+  "The entries whose supersedes links among `links` target `id` and whose
+   current revision is not retired, distinct and sorted by id. A retired
+   entry withdraws what it said, its links included, so its supersedes
+   link replaces nothing until the entry is restored."
+  [nb id links]
+  (into [] (comp (filter #(and (= "supersedes" (:type %)) (= id (:target %))))
+                 (map :source) (distinct) (filter #(live? nb %)))
+        (sort-by :source links)))
+
 (defn current
   "The entry's current revision, or nil: its one head, or of the heads of
    a forked entry the one every copy shows first - see kajero.revisions."
@@ -640,7 +652,7 @@
      :standing (delay (cond-> (standing/derive-standing rev @of-current at)
                         (revs/forked? @hs) (assoc :forked? true)))
      :missed (delay (missed @of-current))
-     :superseded? (delay (boolean (some #(and (= "supersedes" (:type %)) (= id (:target %))) @links)))
+     :superseded? (delay (boolean (seq (superseders nb id @links))))
      :outdated-schema? (delay (boolean (when-let [{schema-entry :entry pinned :revision} (:schema rev)]
                                          (not= pinned (some->> (current nb schema-entry) (derived/hash-of dc))))))
      :actors (delay (into (:actors @authorship) (map :actor) @all-observations))
@@ -668,7 +680,9 @@
      :signature state
      :standing @(:standing f)
      :missed @(:missed f)
-     :links (mapv #(select-keys % [:source :type :target]) links)
+     :links (mapv #(cond-> (select-keys % [:source :type :target])
+                     (and (not= id (:source %)) (not (live? nb (:source %)))) (assoc :source-retired? true))
+                  links)
      :superseded? @(:superseded? f)
      :forked? @(:forked? f)
      :heads (revs/head-hashes @(:heads f))
@@ -785,7 +799,7 @@
   (let [rev (current nb id)
         links (links-of nb id)]
     {:entry id :body (:body rev) :links links :retired (:retired rev)
-     :superseded? (boolean (some #(and (= "supersedes" (:type %)) (= id (:target %))) links))}))
+     :superseded? (boolean (seq (superseders nb id links)))}))
 
 (defn- citations
   "How many entries cite each entry - see kajero.cite - computed once per
@@ -1117,9 +1131,7 @@
                 entry-facts {:entry id
                              :current-revision cur-hash
                              :retired? (boolean (:retired cur))
-                             :superseded-by-entries (into [] (comp (filter #(and (= "supersedes" (:type %)) (= id (:target %))))
-                                                                   (map :source) (distinct))
-                                                          (links-of nb id))}
+                             :superseded-by-entries (superseders nb id (links-of nb id))}
                 rec (some #(when (= revision (derived/hash-of (:derived nb) %)) %) revs)]
             (if-not rec
               (merge asked entry-facts {:status :unknown-revision
@@ -1225,9 +1237,10 @@
        vec))
 
 (defn- successor
-  "The entry that supersedes `id`, or nil."
+  "The entry not retired that supersedes `id`, the one with the smallest id
+   when there are several, or nil."
   [nb id]
-  (some #(when (and (= "supersedes" (:type %)) (= id (:target %))) (:source %)) (links-of nb id)))
+  (first (superseders nb id (links-of nb id))))
 
 (defn- deprecation
   "Why the schema entry should no longer be used, or nil: a deprecated label
@@ -1495,17 +1508,41 @@
      :revision (try (insert-revision! nb rec key)
                     (catch clojure.lang.ExceptionInfo e (stale-on-landing! nb id e)))}))
 
+(defn- link-warnings
+  "What retiring the entry `id` lifts: one warning per type of the
+   supersedes and contradicts links it is the source of, naming their
+   targets, and which supersedes targets no longer read superseded because
+   no other entry that is not retired supersedes them."
+  [nb id]
+  (let [by-type (->> (links-of nb id)
+                     (filter #(and (= id (:source %)) (not= id (:target %))
+                                   (#{"supersedes" "contradicts"} (:type %))))
+                     (group-by :type))]
+    (vec (for [t ["supersedes" "contradicts"]
+               :let [targets (sort (distinct (map :target (get by-type t))))]
+               :when (seq targets)]
+           (let [lifted (when (= t "supersedes")
+                          (filter #(empty? (superseders nb % (links-of nb %))) targets))]
+             (str "entry " id " is the source of " t " links to " (str/join ", " targets)
+                  "; while it is retired they count for nothing"
+                  (when (seq lifted)
+                    (str "; no longer superseded: " (str/join ", " lifted)))))))))
+
 (defn retire!
   "Retires an entry: a new revision on top of `base`, its content
    unchanged, carrying the reason. Search, labels and the similar-entry
    check leave a retired entry out until it is restored; reading it by id
-   and its history still work, and nothing is deleted."
+   and its history still work, and nothing is deleted. The supersedes and
+   contradicts links the entry is the source of count for nothing while it
+   is retired; the result names their targets under :warnings."
   [nb id {:keys [reason] :as opts}]
   (when (str/blank? reason)
     (refuse! :kajero/no-reason "retiring an entry needs a reason" {:entry id}))
   (when (some-> (current nb id) :retired)
     (refuse! :kajero/retired (str "entry " id " is already retired") {:entry id}))
-  (retirement! nb id opts {:reason reason}))
+  (let [result (retirement! nb id opts {:reason reason})
+        warnings (link-warnings nb id)]
+    (cond-> result (seq warnings) (assoc :warnings warnings))))
 
 (defn restore!
   "Restores a retired entry: a new revision on top of `base`, its content

@@ -507,3 +507,13 @@
     (doseq [query ["selector=%zz" "selector=%FF" "selector=%ED%A0%80"]]
       (is (= 400 (:status (get-page nb "/view" query))) query))
     (is (= 200 (:status (get-page nb "/view" "selector=label%3Akind%3Dfact"))) "the positive control")))
+
+(deftest the-entry-page-marks-a-link-whose-source-is-retired
+  (let [nb (notebook)
+        {old :entry} (k/write! nb {:title "old" :labels {"kind" "fact"} :actor "claude"})
+        {new :entry new-rev :revision} (k/write! nb {:title "new" :labels {"kind" "fact"} :actor "claude"})
+        page #(:body (get-page nb (str "/e/" old)))]
+    (k/link! nb {:source new :type "supersedes" :target old :actor "claude"})
+    (is (not (str/includes? (page) "its source is retired")))
+    (k/retire! nb new {:base new-rev :reason "a link set by mistake" :actor "claude"})
+    (is (str/includes? (page) "its source is retired"))))

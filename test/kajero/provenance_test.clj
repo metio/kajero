@@ -340,3 +340,18 @@
       (is (zero? (:kajero/exit (meta ok))))
       (is (= [:current :superseded] (map :status (:citations stale))))
       (is (= 1 (:kajero/exit (meta stale)))))))
+
+(deftest a-retired-superseder-no-longer-breaks-a-citation
+  (let [nb (notebook)
+        {:keys [entry revision]} (k/write! nb fact)
+        {better :entry better-rev :revision} (k/write! nb (assoc fact :title "CoreDNS caches for 60s"))
+        verified #(assoc (one nb (cite entry revision)) :signature :verified)]
+    (k/link! nb {:source better :type "supersedes" :target entry :actor "seb"})
+    (is (= [better] (:superseded-by-entries (verified))))
+    (is (false? (provenance/intact? (verified))))
+    (let [{retired :revision} (k/retire! nb better {:base better-rev :reason "a link set by mistake" :actor "seb"})]
+      (is (= [] (:superseded-by-entries (verified))))
+      (is (true? (provenance/intact? (verified))))
+      (k/restore! nb better {:base retired :actor "seb"}))
+    (is (= [better] (:superseded-by-entries (verified))))
+    (is (false? (provenance/intact? (verified))))))
