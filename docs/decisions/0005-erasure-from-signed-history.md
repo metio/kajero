@@ -124,7 +124,7 @@ whom and why, and no longer holds the content.
 9. **What indexes and caches drop.** On erasure, and when an erasure
    arrives by sync, the server drops the payload from the in-memory index
    (`kajero.index`), evicts the values derived from the revision's hash
-   (`kajero.derived`: the search haystack and the cited paths), recounts
+   (`kajero.derived`: the search text and the cited paths), recounts
    citations (`kajero.cite`, through the store generation), and evicts
    cached tik verdicts of tickets only the erased evidence cited
    (`kajero.tik`). The SQLite store deletes the payload row with

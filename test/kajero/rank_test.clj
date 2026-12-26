@@ -22,7 +22,7 @@
 (deftest text-terms-are-the-positive-words
   (is (= ["ingress" "nginx"] (select/text-terms "ingress ~nginx")))
   (is (= ["nginx"] (select/text-terms "label:system=dns not ~legacy nginx not disputed")))
-  (is (= ["jumphost"] (select/text-terms "~JumpHost")) "lower-cased")
+  (is (= ["JumpHost"] (select/text-terms "~JumpHost")) "as typed")
   (is (= [] (select/text-terms "label:kind actor=seb ticket=x disputed stale unsigned superseded retired outdated-schema")))
   (is (= [] (select/text-terms "")))
   (is (= [] (select/text-terms nil))))
@@ -106,3 +106,28 @@
         [r] (k/search nb "nginx not legacy")]
     (is (= ["nginx"] (map :term (:matches r))))
     (is (= 12 (:score r)))))
+
+(deftest found-looks-in-every-field
+  (let [p (rank/term-pattern "DNS")]
+    (doseq [field [:title :labels :body :data]]
+      (is (rank/found? p (assoc {:title "" :labels "" :body "" :data ""} field "coredns")) (name field)))
+    (is (not (rank/found? p {:title "x" :labels "" :body "" :data ""})))
+    (is (not (rank/found? p {})))))
+
+(def ^:private letter-case
+  "[term title found?]: a term matches as typed, ignoring case letter by
+   letter, with neither full case folding nor canonical equivalence."
+  [["İstanbul" "İstanbul" true] ["İstanbul" "istanbul" true] ["İstanbul" "ISTANBUL" true]
+   ["istanbul" "İstanbul" true] ["ISTANBUL" "İstanbul" true]
+   ["i\u0307stanbul" "İstanbul" false] ["i\u0307stanbul" "i\u0307stanbul" true]
+   ["σ" "ΟΔΟΣ" true] ["ς" "ΟΔΟΣ" true] ["Σ" "οδος" true] ["ΟΔΟΣ" "οδοσ" true]
+   ["ß" "Straße" true] ["STRASSE" "Straße" false] ["strasse" "STRASSE" true]
+   ["ẞ" "ß" true] ["ß" "ẞ" false] ["ﬁle" "file" false] ["file" "ﬁle" false]
+   ["K" "k" true] ["ı" "I" true] ["i" "ı" true]])
+
+(deftest text-terms-match-letter-by-letter-ignoring-case
+  (doseq [[term title expected] letter-case]
+    (is (= expected (rank/found? (rank/term-pattern term) {:title title :labels "" :body "" :data ""}))
+        (str term " in " title))
+    (is (= (if expected 12 0) (rank/score {:title title :labels "" :body "" :data ""} [term]))
+        (str term " in " title))))
