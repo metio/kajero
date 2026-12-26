@@ -91,23 +91,16 @@ jobs:
   aarch64:
     needs: changes
     if: needs.changes.outputs.aarch64 == 'true'
-    # The native binaries for arm64 the release publishes, Linux with glibc
-    # and macOS on Apple silicon, each built on a runner of its platform
-    # because native-image cannot cross-compile, and smoke-tested there with
-    # the uberjar. The Linux one also goes into the linux/arm64 image, which
-    # is built and smoke-tested natively on its runner.
-    name: Native (${{ matrix.asset }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04-arm
-            asset: kajero-linux-aarch64-glibc
-          - runner: macos-15
-            asset: kajero-darwin-aarch64
-    runs-on: ${{ matrix.runner }}
+    # The native binary for arm64 Linux with glibc the release publishes,
+    # built on an arm64 runner because native-image cannot cross-compile, and
+    # smoke-tested there with the uberjar. It also goes into the linux/arm64
+    # image, which is built and smoke-tested natively on the runner. The
+    # aarch64-macos job runs the same steps, so a step for one system
+    # carries a runner.os condition.
+    name: Native (kajero-linux-aarch64-glibc)
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
-    steps:
+    steps: &aarch64-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -142,8 +135,21 @@ jobs:
       - name: Smoke-test the linux/arm64 container image
         if: runner.os == 'Linux'
         run: sh dev/image-smoke.sh kajero:verify
+  aarch64-macos:
+    needs: changes
+    if: needs.changes.outputs.aarch64 == 'true'
+    # The native binary for macOS on Apple silicon the release publishes,
+    # built and smoke-tested with the steps of the aarch64 job. Verify does
+    # not need this job: GitHub cancels a macOS job no hosted runner takes,
+    # which must not hold a merge. Its result shows on the pull request, and
+    # the release builds on macOS again before it publishes.
+    name: Native (kajero-darwin-aarch64)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps: *aarch64-steps
   verify:
-    # The single required check: new jobs only need to be listed here.
+    # The single required check. It needs every job that may stop a merge; a
+    # new one only has to be listed here. The aarch64-macos job stays out of it.
     name: Verify
     needs: [changes, clojure, native, aarch64]
     if: always()
