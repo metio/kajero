@@ -1,7 +1,8 @@
 ;; SPDX-FileCopyrightText: The kajero Authors
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 (ns kajero.retire-test
-  (:require [clojure.test :refer [deftest is testing use-fixtures]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [kajero.core :as k]
             [kajero.mcp :as mcp]
             [kajero.test-temp :as temp]))
@@ -143,3 +144,62 @@
     (is (= #{p} (ids (:entries (mcp/call-tool nb writer "kajero_search" {"selector" ""})))))
     (is (some #{"kajero_retire"} (map :name mcp/tools)))
     (is (some #{"kajero_restore"} (map :name mcp/tools)))))
+
+(defn- retire-entry! [nb id]
+  (k/retire! nb id {:base (:revision (k/entry nb id)) :reason "a link set by mistake" :actor "claude"}))
+
+(defn- restore-entry! [nb id]
+  (k/restore! nb id {:base (:revision (k/entry nb id)) :actor "claude"}))
+
+(deftest retiring-the-source-lifts-its-supersedes-link
+  (let [nb (notebook)
+        {a :entry} (k/write! nb keeper)
+        {b :entry} (k/write! nb (assoc keeper :title "Calico v3 serves projectcalico.org/v3"))]
+    (k/link! nb {:source b :type "supersedes" :target a :actor "claude"})
+    (is (:superseded? (k/entry nb a)))
+    (is (= #{a} (ids (k/search nb "superseded"))))
+    (retire-entry! nb b)
+    (testing "while the source is retired the target is not superseded"
+      (is (false? (:superseded? (k/entry nb a))))
+      (is (= #{a} (ids (k/search nb "not superseded"))))
+      (is (empty? (ids (k/search nb "superseded")))))
+    (testing "the link record stays, marked"
+      (is (= [{:source b :type "supersedes" :target a :source-retired? true}] (:links (k/entry nb a))))
+      (is (= [{:source b :type "supersedes" :target a}] (:links (k/entry nb b)))
+          "the retired entry's own page lists its link unmarked")
+      (is (= #{b} (ids (k/search nb (str "retired link:supersedes=" a))))))
+    (restore-entry! nb b)
+    (testing "restoring the source makes the link count again"
+      (is (:superseded? (k/entry nb a)))
+      (is (= #{a} (ids (k/search nb "superseded"))))
+      (is (= [{:source b :type "supersedes" :target a}] (:links (k/entry nb a)))))))
+
+(deftest retire-warns-naming-the-targets-of-its-links
+  (let [nb (notebook)
+        [a d e c] (mapv #(:entry (k/write! nb (assoc keeper :title (str "entry " %)))) ["a" "d" "e" "c"])]
+    (k/link! nb {:source c :type "supersedes" :target a :actor "claude"})
+    (k/link! nb {:source c :type "contradicts" :target d :actor "claude"})
+    (k/link! nb {:source c :type "see-also" :target e :actor "claude"})
+    (k/link! nb {:source a :type "supersedes" :target c :actor "claude"})
+    (let [{:keys [warnings]} (retire-entry! nb c)]
+      (is (= 2 (count warnings)))
+      (is (re-find (re-pattern (str "supersedes links to " a)) (first warnings)))
+      (is (re-find (re-pattern (str "contradicts links to " d)) (second warnings)))
+      (is (not-any? #(str/includes? % e) warnings) "a see-also target is not named")
+      (is (not-any? #(str/includes? % (str "to " c)) warnings) "nor a link into the entry"))
+    (testing "an entry with only see-also links, or none, retires without warnings"
+      (is (not (contains? (retire-entry! nb e) :warnings)))
+      (is (not (contains? (retire-entry! nb d) :warnings))))))
+
+(deftest a-target-another-live-entry-supersedes-is-not-named-as-lifted
+  (let [nb (notebook)
+        [a b c] (mapv #(:entry (k/write! nb (assoc keeper :title (str "entry " %)))) ["a" "b" "c"])]
+    (k/link! nb {:source b :type "supersedes" :target a :actor "claude"})
+    (k/link! nb {:source c :type "supersedes" :target a :actor "claude"})
+    (let [[w] (:warnings (retire-entry! nb b))]
+      (is (str/includes? w (str "supersedes links to " a)))
+      (is (not (str/includes? w "no longer superseded")) "c still supersedes a")
+      (is (:superseded? (k/entry nb a))))
+    (let [[w] (:warnings (retire-entry! nb c))]
+      (is (str/includes? w (str "no longer superseded: " a)))
+      (is (false? (:superseded? (k/entry nb a)))))))

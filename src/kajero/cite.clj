@@ -9,8 +9,8 @@
    `supersedes` or `contradicts` link points at a replaced or disputed
    entry and is no endorsement, so it does not count. Each citing entry
    counts once per target, however many references and links it holds; an
-   entry never cites itself; and a retired or superseded entry cites
-   nothing, because what it says has been withdrawn or replaced. Only the
+   entry never cites itself; and a retired entry, or one superseded by an
+   entry that is not retired, cites nothing, because what it says has been withdrawn or replaced. Only the
    current revision is read, so a reference removed in a later revision
    stops counting and earlier revisions of one entry never add up.
 

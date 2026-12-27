@@ -99,7 +99,9 @@
       (is (= (shape a) (set (map (juxt :source :type :target) (store/links (index/inner s) a))))
           "the store behind it agrees"))
     (is (:superseded? (k/entry nb a)))
-    (is (= #{b c d} (ids (k/search nb "not superseded"))))))
+    (is (= #{b c d} (ids (k/search nb "not superseded"))))
+    (k/retire! nb c {:base (:revision (k/entry nb c)) :reason "a link set by mistake" :actor "claude"})
+    (is (= #{a b d} (ids (k/search nb "not superseded"))) "a retired source supersedes nothing")))
 
 (deftest a-self-link-is-held-once
   (let [nb (k/notebook (location))

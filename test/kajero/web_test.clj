@@ -538,3 +538,13 @@
       (is (seq @rendered) path)
       (is (every? zero? @rendered) (str path " renders its entries while it holds the permit"))
       (is (= 1 (free)) (str path " releases the permit")))))
+
+(deftest the-entry-page-marks-a-link-whose-source-is-retired
+  (let [nb (notebook)
+        {old :entry} (k/write! nb {:title "old" :labels {"kind" "fact"} :actor "claude"})
+        {new :entry new-rev :revision} (k/write! nb {:title "new" :labels {"kind" "fact"} :actor "claude"})
+        page #(:body (get-page nb (str "/e/" old)))]
+    (k/link! nb {:source new :type "supersedes" :target old :actor "claude"})
+    (is (not (str/includes? (page) "its source is retired")))
+    (k/retire! nb new {:base new-rev :reason "a link set by mistake" :actor "claude"})
+    (is (str/includes? (page) "its source is retired"))))

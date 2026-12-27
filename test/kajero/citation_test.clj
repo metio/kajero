@@ -146,3 +146,17 @@
   (let [nb (notebook)
         _ (write! nb "Ingress timeouts" "")]
     (is (every? #(not (contains? % :citations)) (k/search nb "label:kind")))))
+
+(deftest a-retired-superseder-lets-its-target-cite-again
+  (let [nb (notebook)
+        cited (at "2026-10-01T00:00:00Z" (write! nb "Ingress timeouts" ""))
+        old (write! nb "Gateway rollout" (str "the fix in [[" (short-id cited) "]]"))
+        new (write! nb "Gateway rollout, again" "")
+        citations #(:citations (result nb "ingress" cited))]
+    (is (= 1 (citations)))
+    (link! nb new "supersedes" old)
+    (is (zero? (citations)) "a superseded entry cites nothing")
+    (k/retire! nb new {:base (:revision (k/entry nb new)) :reason "a link set by mistake" :actor "claude"})
+    (is (= 1 (citations)) "a retired superseder replaces nothing")
+    (k/restore! nb new {:base (:revision (k/entry nb new)) :actor "claude"})
+    (is (zero? (citations)))))

@@ -728,3 +728,15 @@
     (is (= "busy" (get-in (call nb "kajero_write" {:title "t" :labels {"kind" "fact"}}) [:value "refused"])))
     (.release ^Semaphore (:semaphore budget))
     (is (= [] (get (:value (call nb "kajero_search" {:selector ""})) "entries")) "the refused write wrote nothing")))
+
+(deftest retiring-a-supersedes-source-warns-naming-the-target
+  (let [nb (notebook)
+        w #(get (:value (call nb "kajero_write" {:title % :labels {"kind" "fact"} :evidence ["echo ok"]})) "entry")
+        old (w "CoreDNS caches for 30s")
+        new (w "CoreDNS caches for 60s")]
+    (call nb "kajero_link" {:source new :type "supersedes" :target old})
+    (let [{:keys [error? value]} (call nb "kajero_retire" {:entry new :base (:revision (k/entry nb new))
+                                                           :reason "a link set by mistake"})]
+      (is (false? error?))
+      (is (some #(str/includes? % old) (get value "warnings"))))
+    (is (true? (get-in (:value (call nb "kajero_get" {:entry old})) ["links" 0 "source-retired?"])))))
