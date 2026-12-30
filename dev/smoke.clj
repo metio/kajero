@@ -44,6 +44,9 @@
      and answers /healthz and /readyz on its operator listener;
    - serve with a certificate of its own, made with openssl, answers its
      pages and its operator listener over https and nothing in plain text;
+   - a key ended with valid-before on its line of the actors file keeps
+     vouching for the record it signed before, which reads as verified, and
+     signs no new one;
    - the command line checks a git: citation against a clone the evidence
      configuration names, verified for a commit the clone holds and failed
      for one it does not.
@@ -485,6 +488,31 @@
     (let [[c] (cite missing)]
       (check! (= "failed" (some-> (:verification c) name)) "and one it does not hold as failed" (pr-str c)))))
 
+(defn- check-retired-key!
+  "The end of a signing key: a notebook and a key of its own, whose line
+   gets a valid-before at the second of the record it signed."
+  [run env tmp]
+  (let [retiree (keypair! tmp "retiree")
+        actors (str (fs/path tmp "allowed_signers_retired"))
+        grant! (fn [options] (spit actors (str (:actor retiree) " namespaces=\"kajero\"" options " " (:public retiree) "\n")))
+        nenv (assoc env "KAJERO_DIR" (str (fs/path tmp "notes-retired")) "KAJERO_ACTORS" actors
+                    "KAJERO_ACTOR" (:actor retiree) "KAJERO_KEY" (:key retiree))
+        kajero (fn [& args] @(apply run {:env nenv :out :string :err :string} args))
+        write #(kajero "write" % "--label" "kind=fact")
+        read-entry #(edn/read-string (:out (kajero "get" %)))
+        _ (grant! "")
+        {:keys [exit out err]} (write "Before the end")
+        id (when (zero? exit) (:entry (edn/read-string out)))
+        _ (check! (string? id) "the CLI wrote an entry with a key that is about to end" err)
+        end (.truncatedTo (java.time.Instant/parse (:at (read-entry id))) java.time.temporal.ChronoUnit/SECONDS)]
+    (grant! (str ",valid-before=\"" (str/replace (str end) #"[-:T]" "") "\""))
+    (while (not (.isAfter (java.time.Instant/now) (.plusSeconds end 1))) (Thread/sleep 50))
+    (let [got (read-entry id)]
+      (check! (= "verified" (some-> (:signature got) name)) "a record signed before its key ended reads as verified"
+              (pr-str (:signature got))))
+    (let [{:keys [exit err]} (write "After the end")]
+      (check! (= 1 exit) "and the ended key signs no new record" err))))
+
 (defn- check-rechecks!
   "The re-checks: a SQLite notebook whose KAJERO_RECHECKS lists one check
    running test(1), first through `recheck run`, then on serve's schedule."
@@ -806,6 +834,7 @@
       (check-oidc-login! run env tmp)
       (check-tls! run env tmp)
       (check-git-evidence! run env tmp)
+      (check-retired-key! run env tmp)
       (check-rechecks! run env tmp human))
     (println "smoke: every check held")))
 
