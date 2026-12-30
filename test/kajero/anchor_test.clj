@@ -207,3 +207,32 @@
     (spit f "{:format 1}\n")
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not valid" (anchor/sign! f (:key-file w))))
     (is (not (.exists (io/file (str f ".csig." (:fingerprint w))))))))
+
+(deftest an-anchor-or-signature-that-can-not-be-read-is-reported
+  (when-let [s (setup)]
+    (try
+      (let [w (witness! "witness")
+            _ (witnesses-file! s w)
+            dir (str (:notes s) ".anchors/")
+            made (vec (for [t ["first" "second" "third"]]
+                        (do (write-and-checkpoint! s t)
+                            (let [m (run s "make")]
+                              (run s "sign" (str dir (:file m)) "--key" (:key-file w))
+                              m))))
+            problems #(mapv :problems (:anchors (run s "verify")))
+            unreadable! (fn [f] (Files/setPosixFilePermissions (.toPath (io/file f)) #{}))]
+        (is (= [[] [] []] (problems)))
+        (is (= #{:file :digest :root :at :anchored :previous :signatures :problems}
+               (set (keys (first (:anchors (run s "verify")))))))
+        ;; root reads every file, whatever its mode
+        (when-not (= "root" (System/getProperty "user.name"))
+          (unreadable! (str dir (anchor/sidecar-name (:file (made 2)) (:fingerprint w))))
+          (is (= :bad-signature (-> (run s "verify") :anchors last :signatures (get (:fingerprint w)))))
+          (unreadable! (str dir (:file (made 1))))
+          (let [[a b c] (problems)]
+            (is (= [] a))
+            (is (= 1 (count b)))
+            (is (str/starts-with? (first b) "unreadable: "))
+            (is (some #(str/includes? % "predecessor") c)))
+          (is (not (contains? (second (:anchors (run s "verify"))) :digest)))))
+      (finally (k/close! (:nb s))))))
