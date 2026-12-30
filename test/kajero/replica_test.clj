@@ -253,7 +253,7 @@
         (k/close! nt))
       (testing "a selector naming what a bare store does not keep is refused before TO is created"
         (doseq [[i s] (map-indexed vector ["never-returned" "not missing-records" "label:org=a|missing-records"
-                                           "returned-unopened=4"])]
+                                           "returned-unopened=4" "not unanchored"])]
           (let [other (place :files (str "refused-" i))]
             (is (= :kajero/bad-selector
                    (:reason (ex-data (try (run [(:dir from) (:dir other) "--selector" s]) nil

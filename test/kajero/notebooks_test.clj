@@ -56,7 +56,8 @@
 
 (deftest a-file-of-notebooks-names-each-with-its-own-variables
   (let [[a b] (two-notebooks)
-        p (write-config! {:kajero/notebooks 1 :notebooks [(assoc a :signing :required :rechecks "/srv/alpha/rechecks.edn") b]})
+        p (write-config! {:kajero/notebooks 1 :notebooks [(assoc a :signing :required :rechecks "/srv/alpha/rechecks.edn"
+                                                                 :anchor-dir "/srv/alpha/anchors" :anchor-witnesses "/srv/witnesses") b]})
         process {"KAJERO_PORT" "9999" "KAJERO_OIDC_USERS" "/process/users.edn" "KAJERO_RATE_PAGES" "off"}
         [na nb] (notebooks/read-config p process)]
     (is (= ["alpha" "beta"] [(:name na) (:name nb)]))
@@ -65,6 +66,7 @@
       (is (= "required" ((:env na) "KAJERO_SIGNING")))
       (is (= (:actors b) ((:env nb) "KAJERO_ACTORS")))
       (is (= (:mcp-tokens b) ((:env nb) "KAJERO_MCP_TOKENS")))
+      (is (= ["/srv/alpha/anchors" "/srv/witnesses"] (map (:env na) ["KAJERO_ANCHOR_DIR" "KAJERO_ANCHOR_WITNESSES"])))
       (is (= "/srv/alpha/rechecks.edn" ((:env na) "KAJERO_RECHECKS")) "each notebook schedules its own re-checks"))
     (testing "a variable a notebook leaves out is unset for it, never taken from the process"
       (is (nil? ((:env na) "KAJERO_DB")))
@@ -135,6 +137,11 @@
                                              :notebooks [(assoc a :checkpoint-key "/k" :checkpoint-dir ck)
                                                          (assoc b :checkpoint-key "/k" :checkpoint-dir ck)]})
                              no-env))))
+    (refused? (assoc b :anchor-dir (str (:dir a) ".anchors")) #"must not share files: the anchors")
+    (testing "the witnesses may be shared"
+      (is (= 2 (count (notebooks/read-config (write-config! {:kajero/notebooks 1
+                                                             :notebooks (mapv #(assoc % :anchor-witnesses "/w") [a b])})
+                                             no-env)))))
     (refused? (assoc b :dir (str (:dir a) "/../notes")) #"must not share files")
     (testing "a link to another notebook's file is that file"
       (let [link (str (temp/temp-dir) "/actors-link")]

@@ -22,6 +22,7 @@
             [briko.loopback :as loopback]
             [clojure.string :as str]
             [hiccup2.core :as h]
+            [kajero.anchor :as anchor]
             [kajero.auth :as auth]
             [kajero.checkpoint :as checkpoint]
             [kajero.core :as k]
@@ -458,17 +459,37 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
 
 ;; ------------------------------------------------------------------ pages
 
+(defn- backdating-notice
+  "What the home page says of the records of retired keys: an alert listing
+   those the key's cutover anchor does not hold, and a line with the reason
+   when that is not known."
+  [{:keys [state reason unanchored unanchored-records]}]
+  (list
+   (when (pos? (long (or unanchored 0)))
+     [:section.alert
+      [:h2 "Retired keys"]
+      [:p (str unanchored " records signed with a retired key are not in the anchor made when the key was retired. "
+               "Each may be dated back by somebody who kept the key, or was written elsewhere before and synced later. ")
+       [:a {:href (view-href "unanchored")} "Entries with unanchored records"]]
+      [:ul (for [{:keys [hash kind entries actor at]} unanchored-records]
+             [:li [:code hash] " " (name kind) " by " actor ", dated " (when-str at) " "
+              (for [e entries] [:a {:href (within "/e/" (enc e))} e " "])])]])
+   (when (= :unknown state)
+     [:p.meta (str "Retired keys: whether records were dated back is not known: " reason ".")])))
+
 (defn- checkpoint-notice
   "The home page's account of the checkpoints: a line saying the
    checkpoint is still being compared while the notebook warms up, an
    alert naming the records of the latest checkpoint that are gone and
    every warning about a checkpoint, else one line with the latest
-   checkpoint's root and age; nothing when checkpoints are off."
+   checkpoint's root and age, and what is known about backdated records of
+   retired keys; nothing when checkpoints are off and no key has an end."
   [nb]
-  (let [{:keys [enabled? warnings latest covered records missing missing-records warm-up]} (k/checkpoint-status nb)
+  (let [{:keys [enabled? warnings latest covered records missing missing-records warm-up backdating]} (k/checkpoint-status nb)
         gone (if (number? missing) (long missing) 0)]
-    (when (or enabled? (seq warnings))
+    (when (or enabled? (seq warnings) backdating)
       [:div
+       (backdating-notice backdating)
        (case (:state warm-up)
          :warming [:p.meta "Checkpoints: warming up. The records are not compared with the latest checkpoint yet, "
                    "so missing records are not known; signatures are judged as each page asks for them."]
@@ -1567,6 +1588,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
                        :rechecks-scheduled? (some? rechecks)
                        :scans scans
                        :checkpoint (checkpoint/settings env store)
+                       :anchors (anchor/settings env store)
                        ;; the checkpoint is read and the tree built
                        ;; by verify-in-background!, while we answer
                        :warm-up :background))))
