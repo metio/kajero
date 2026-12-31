@@ -70,6 +70,56 @@ print settings; a record signed over the `#:ns{...}` rendering of a
 namespaced map, which the command line and the stdio MCP server printed
 before those settings were fixed, still verifies.
 
+### Composite signatures
+
+A record is signed with an OpenSSH key or with a composite one: ML-DSA-87
+and ECDSA P-384 together, the RFC 10073 composite
+`id-MLDSA87-ECDSA-P384-SHA512`, which holds while either of the two does. A
+record carries one signature, of either type, and both read as `verified`.
+An actor may have keys of both types at once. The actors file grants a
+composite key on a line of its own:
+
+```
+<actor> namespaces="kajero-revision,kajero-observation,kajero-link,kajero-page" mldsa87-p384 <base64>
+```
+
+The base64 is the canonical text of the 2689-byte public key, and the actor
+is letters, digits and `._@+-`. Each kind of record has its own namespace,
+so a line that lists only `kajero-observation` admits its actor to
+observations and nothing else. A line with any other namespace, `kajero`
+included, or with another option such as `valid-before` grants nothing, and
+so does a key named on two lines; kajero logs each such line with the
+reason. `ssh-keygen` skips these lines.
+
+The command line signs with a composite key when `KAJERO_KEY` names one, as
+an unencrypted PKCS#8 PEM file only its owner may read. The servers, agent
+tokens, re-checks and `kajero skill manifest` sign with OpenSSH keys and
+refuse a composite key file by name.
+
+**Upgrade every copy first.** Before the first composite record is written,
+every kajero that reads or syncs the notebook must know the type. An older
+one, a rollback included, reads those records as `bad-signature` and refuses
+to sync the notebook. It ignores a checkpoint that covers one as malformed,
+and reports a retained anchor that does as not valid. An older kajero also
+accepts an SSHSIG with other bytes before or after it in the `.sig`, which
+this one reads as `bad-signature`.
+
+**Rotate by adding.** Removing a composite line turns every record of its
+key into `bad-signature`, and one such record refuses a whole sync. To
+change keys, add a line for the new key and keep the old one. A compromised
+key leaves no such choice: make and sign a [retained anchor](#retained-anchors)
+while its good records still verify, then remove the line. From then on
+every full sync of the notebook is refused, because records are never
+deleted, and what still copies is a part chosen with `--selector` that
+leaves out the entries concerned.
+
+**What a composite does not promise.** While an actor also has an OpenSSH
+line, a composite record of that actor whose signature was replaced by a
+valid SSHSIG still verifies. And a composite has more than one valid form,
+because ECDSA accepts both `s` and `n-s`: two copies may hold different
+valid signatures of one record. Each keeps the one it received first, and
+their checkpoint roots then differ.
+
 ## Secrets on write
 
 A write carrying a credential is refused before it is signed, because a
@@ -816,7 +866,7 @@ Every variable kajero reads, and where it is described:
 | `KAJERO_NOTEBOOKS` | | [Several notebooks](#several-notebooks) |
 | `KAJERO_DB` | `notes.db` | [Storage](#storage) |
 | `KAJERO_DIR` | | [Storage](#storage) (flat files, for local testing) |
-| `KAJERO_ACTOR`, `KAJERO_KEY` | | [Pages](#pages), [Command line](#command-line) |
+| `KAJERO_ACTOR`, `KAJERO_KEY` | | [Pages](#pages), [Command line](#command-line), [Composite signatures](#composite-signatures) |
 | `KAJERO_ACTORS` | | [Per-agent tokens](#per-agent-tokens) |
 | `KAJERO_SIGNING` | `optional` | [Entries, revisions and observations](#entries-revisions-and-observations) |
 | `KAJERO_PORT` | `7270` | [Pages](#pages) |
@@ -1146,6 +1196,10 @@ notebook is created in layout 2.
 
 Each file holds one record as EDN, with its signature beside it in a `.sig`
 file, so a flat-file notebook can be read, diffed and grepped without kajero.
+A signature is an SSHSIG armor, or for a [composite](#composite-signatures)
+the line `mldsa87-p384 <fingerprint>`, naming the SHA-256 of the signer's
+public key, followed by the raw signature, which `tail -c +79` prints. The
+SQLite column and the objects of a bucket hold the same bytes.
 Both stores create files and rows once and never change them. kajero writes
 each file owner-only (`rw-------`), whole and forced to disk: a record is
 staged beside its name and hard-linked into place, a signature renamed into
@@ -1366,12 +1420,15 @@ verdict, its kind and the entries it belongs to. The tree is a trie on the
 record hashes whose shape depends only on the set of records, so two copies
 holding the same records have the same tree whichever order the records
 arrived in. A checkpoint signs `sha256(format, actors-file digest, tree)`.
+The verdict of a composite signature reads `verified:mldsa87-p384`, so a
+checkpoint, and an anchor made from it, says which records rest on one.
 
 At start, the server answers as soon as its index has loaded and warms up
 in the background: it reads the latest valid checkpoint, takes its verdicts
 for every record it covers with the same hash and signature under the same
 actors file, and judges only the records added or changed since, in
-parallel. Until the warm-up ends, a page or tool that needs a verdict judges
+parallel. It takes over only verdicts that say a signature verified; every
+bad signature is judged again at each start. Until the warm-up ends, a page or tool that needs a verdict judges
 the signature itself, so no record reads as verified on the checkpoint's
 word alone; `kajero_checkpoint` and the home page say the notebook is
 warming up, missing records are pending, a `missing-records` search is
@@ -1744,7 +1801,8 @@ bb kajero recheck due                              # see Re-checks
 ```
 
 `store verify` reports the notebook's layout, its records by kind, their
-signature verdicts against `KAJERO_ACTORS`, every record whose name does not
+signature verdicts against `KAJERO_ACTORS`, how many verified as SSHSIG and
+how many as a composite, every record whose name does not
 fit its content or whose signature does not verify, the forked entries, and
 how much of the store the latest checkpoint covers; it exits 1 on any
 problem, a bad signature or a missing record. It also lists the records of
@@ -1899,6 +1957,15 @@ The toolchain comes from breto: `eval "$(breto env)"`, then `bb test` and
 `bb lint`.
 
 ## Upgrading
+
+### The first release with composite signatures
+
+Nothing changes for a notebook without [composite signatures](#composite-signatures),
+and its checkpoints and anchors keep their bytes. A `.sig` with bytes around
+its SSHSIG reads as `bad-signature`; run `kajero store verify` with the new
+version on a copy of the notebook and compare its `:signatures` with those
+of the running one before moving a server. Upgrade every copy before the
+first composite record is written.
 
 ### 2026.12.6
 
