@@ -40,9 +40,13 @@
 
    A leaf replaces the leaf of the same hash, except that a copy read
    without its signature never replaces the signed one, as the index keeps
-   the signed copy of a record. Adding a record twice therefore changes
-   nothing, and the order the leaves arrive in does not change the tree."
-  (:require [kajero.derived :as derived]
+   the signed copy of a record. The same bytes may also be kept under
+   several kinds, where a composite signature verifies under one of them
+   at most; the tree then holds the leaf that merge-leaves ranks first.
+   Adding a record twice therefore changes nothing, and the order the
+   leaves arrive in does not change the tree."
+  (:require [clojure.string :as str]
+            [kajero.derived :as derived]
             [kajero.log :as log]
             [kajero.merkle :as merkle]
             [kajero.revisions :as revs]
@@ -143,12 +147,30 @@
     :link (add-link state rec)
     :page (add-page state rec)))
 
+(def ^:private kind-rank {:revision 0 :observation 1 :link 2 :page 3})
+
+(defn- leaf-rank
+  "Where a leaf stands among leaves of one hash and different kinds, the
+   lowest first: signed before unsigned, then verified before bad, then by
+   kind."
+  [{:keys [sig verdict kind]}]
+  [(if sig 0 1) (if (str/starts-with? (str verdict) "verified:") 0 1) (kind-rank kind)])
+
+(defn- winner
+  "The leaf the tree keeps of `held`, which may be nil, and `leaf`, which
+   has the same hash. Of one kind the later one, except a leaf without a
+   signature after a signed one (see signed-copy?)."
+  [held leaf]
+  (cond
+    (nil? held) leaf
+    (= (:kind held) (:kind leaf)) (if (and (:sig held) (nil? (:sig leaf))) held leaf)
+    :else (if (neg? (compare (leaf-rank leaf) (leaf-rank held))) leaf held)))
+
 (defn- merge-leaves
-  "`tree` with `leaves` in it, except a leaf without a signature where the
-   tree holds the signed copy of the same record: the tree keeps the copy
-   the index keeps (see signed-copy?), whichever was read last."
+  "`tree` with `leaves` in it, holding of every record hash the leaf that
+   `winner` keeps, whichever was read last."
   [tree leaves]
-  (merkle/add-all tree (remove #(and (nil? (:sig %)) (:sig (merkle/lookup tree (:hash %)))) leaves)))
+  (reduce (fn [t leaf] (merkle/add t (winner (merkle/lookup t (:hash leaf)) leaf))) tree leaves))
 
 (defn- add-leaves
   "`state` with the leaves `computed` - {:actors digest :leaves [...]}, see
