@@ -210,7 +210,11 @@
       (is (= "four workers, all up" (:body (current)))))
     (testing "text from stdin"
       (with-in-str "\nfrom stdin" (revise "--body-append" "-"))
-      (is (= "four workers, all up\nfrom stdin" (:body (current)))))
+      (is (= "four workers, all up\nfrom stdin" (:body (current))))
+      (with-in-str "[{:old \"four\" :new \"five\"}]" (revise "--body-edits" "-"))
+      (is (= "five workers, all up\nfrom stdin" (:body (current))))
+      (with-in-str "[[:dissoc [{:id \"q3\"}]]]" (revise "--data-patch" "-"))
+      (is (= [{:id "q1" :status "done"}] (:data (current)))))
     (testing "a refused change leaves the revision as it was"
       (let [before (:revision (current))]
         (doseq [[message args]

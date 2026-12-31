@@ -684,6 +684,7 @@
            [[{:old "two" :new nil}] ""]
            [["two"] ""]
            [{:old "two" :new "x"} ""]
+           ['({:old "two" :new "x"}) ""]
            [nil ""]
            [[] nil]
            [[] 1]]]

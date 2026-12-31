@@ -503,14 +503,22 @@ row; name more of the row's values when several match. Every element before
 the last must exist. `:append` also takes the empty path `[]`, for data that
 is itself a vector. A `kajero_search` with a `data:` term returns the matching
 rows and the entry's revision, which are the key and the base of a patch, so
-the entry need not be read with `kajero_get` first.
+the entry need not be read with `kajero_get` first when you know the types of
+its values.
+
+Search rows are JSON and show a keyword as a plain string: `:status :answered`
+arrives as `"status": "answered"`. A patch is EDN and needs the types the data
+holds, in the row map and in the new value: `:answered`, not `"answered"`. The
+schema entry tells which type a field has; for an entry without a schema,
+`data_edn` from `kajero_get` does.
 
 `body_edits` replaces exact strings in the current body, each `old_text`
-occurring exactly once, and `body_append` adds text at the end. A partial change still needs the current base, and a change that does
-not apply is refused as `bad-patch` or `bad-edit` and writes nothing. Whole
-`data_edn` or `body` cannot come with the partial form of the same field.
-Leaving out `data_edn`, `body` and their partial forms keeps both as they
-are, so a change of labels or evidence alone sends neither.
+occurring exactly once, and `body_append` adds text at the end. A partial
+change still needs the current base, and a change that does not apply is
+refused as `bad-patch` or `bad-edit` and writes nothing. Whole `data_edn` or
+`body` cannot come with the partial form of the same field. Leaving out
+`data_edn`, `body` and their partial forms keeps both as they are, so a change
+of labels or evidence alone sends neither.
 
 ```json
 {"entry": "7f62b46a", "base": "<current revision>",
@@ -520,7 +528,7 @@ are, so a change of labels or evidence alone sends neither.
 ```
 
 For data that is itself a vector of rows, the patch
-`[[:assoc [{:id "q7"} :status] "done"] [:append [] {:id "q8"}]]` changes one
+`[[:assoc [{:id "q7"} :status] :done] [:append [] {:id "q8"}]]` changes one
 row and adds another.
 
 An entry is **forked** when copies of the notebook were revised apart and

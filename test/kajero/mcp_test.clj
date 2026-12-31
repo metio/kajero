@@ -737,6 +737,17 @@
           (is (= "bad-patch" (get-in (patch current [op]) [:value "refused"])) (pr-str op)))
         (is (= current (get (found "data:id=q2") "revision")))))))
 
+(deftest a-row-is-named-with-the-types-the-data-holds
+  (let [nb (notebook)
+        {{:strs [entry revision]} :value} (call nb "kajero_write" {:title "Hub" :labels {"kind" "fact"}
+                                                                   :data_edn "[{:id \"q7\" :status :open}]"})
+        patch (fn [ops] (:value (call nb "kajero_revise" {:entry entry :base revision :data_patch_edn (pr-str ops)})))
+        row (get-in (call nb "kajero_search" {:selector "data:id=q7"}) [:value "entries" 0 "rows" 0])]
+    (is (= "open" (get row "status")) "a search shows the keyword as a string")
+    (is (= "bad-patch" (get (patch [[:dissoc [{:status "open"}]]]) "refused")))
+    (is (nil? (get (patch [[:assoc [{:status :open} :status] :done]]) "refused")))
+    (is (= "[{:id \"q7\", :status :done}]" (get-in (call nb "kajero_get" {:entry entry}) [:value "data_edn"])))))
+
 (deftest a-busy-notebook-refuses-with-retry-after
   (let [budget (scans/budget {:permits 1 :wait-ms 0})
         nb (assoc (notebook) :scans budget)]

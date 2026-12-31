@@ -1832,9 +1832,10 @@ command takes are refused before any notebook is opened. `--label` and
 `--evidence` repeat. A valued option never takes the next token as its value
 when that token starts with `-`, so a value such as a Markdown list item is
 written `--body='- item'`; a lone `-` reads the value from stdin, which only
-one option of a command may do. A lone `--` ends the options, so a title or other positional starting with `-` follows
-it: `kajero write --label kind=fact -- '-v is verbose'`. `--since`
-takes a day (`YYYY-MM-DD`) and `--min` a positive count.
+one option of a command may do. A lone `--` ends the options, so a title or
+other positional starting with `-` follows it:
+`kajero write --label kind=fact -- '-v is verbose'`. `--since` takes a day
+(`YYYY-MM-DD`) and `--min` a positive count.
 
 Every command prints EDN. A write whose labels nobody used before succeeds
 and warns, naming the labels already in use, so agents converge on one
