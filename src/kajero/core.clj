@@ -525,7 +525,12 @@
           (counted (count records))))))
 
 (defn- judged-backdating
-  "`backdating` with the entries of every unanchored record under :entries."
+  "`backdating` with the entries of every unanchored record under :entries,
+   and :warming? while the notebook warms up. The tree is read once and
+   judged by its own :ready?, since a warm-up that ends in between would
+   vouch for a tree read before it. Whatever fails on the way to the
+   answer, such as reading an anchor or running ssh-keygen, leaves it
+   unknown."
   [{:keys [checkpoints store verifier anchors] cache :backdating :as nb}]
   (let [reg (registry nb)]
     (when (seq (:bounded reg))
@@ -533,25 +538,30 @@
         (refuse-backdating "checkpoints are off, so the records are not compared with an anchor")
         (let [{:keys [merkle] :as t} (index/tree store)]
           (cond
-            (not (warm? checkpoints store))
-            (refuse-backdating "the notebook is warming up")
+            (not (and (:ready? t) (warm? checkpoints store)))
+            (assoc (refuse-backdating "the notebook is warming up") :warming? true)
 
             (not= (:digest reg) (tree-actors t (:digest reg)))
             (refuse-backdating "the records are not all judged under the actors file as it is now")
 
             :else
-            (locking cache
-              (let [files (cutover/state-key anchors (:digest reg))
-                    k [files (merkle/digest merkle)]
-                    held @cache]
-                (if (= k (:key held))
-                  (:answer held)
-                  (let [read (if (= files (first (:key held)))
-                               (:read held)
-                               (cutover/read-anchors anchors (:text reg)))
-                        answer (compare-with-anchors verifier reg merkle read)]
-                    (reset! cache {:key k :read read :answer answer})
-                    answer))))))))))
+            (try
+              (locking cache
+                (let [files (cutover/state-key anchors (:digest reg))
+                      k [files (merkle/digest merkle)]
+                      held @cache]
+                  (if (= k (:key held))
+                    (:answer held)
+                    (let [read (if (= files (first (:key held)))
+                                 (:read held)
+                                 (cutover/read-anchors anchors (:text reg)))
+                          answer (compare-with-anchors verifier reg merkle read)]
+                      (reset! cache {:key k :read read :answer answer})
+                      answer))))
+              (catch Exception e
+                (let [why (or (ex-message e) (.getName (class e)))]
+                  (log! "comparing the records with the anchors failed -" why)
+                  (refuse-backdating (str "comparing the records with the anchors failed: " why)))))))))))
 
 (defn backdating
   "The verified records of retired keys that the store took in after the
@@ -572,17 +582,16 @@
    file change. An unanchored record is a suspicion: its signature
    verifies."
   [nb]
-  (some-> (judged-backdating nb) (dissoc :entries)))
+  (some-> (judged-backdating nb) (dissoc :entries :warming?)))
 
 (defn- unanchored-entries
   "The ids of the entries with an unanchored record - see `backdating`.
    Refuses while that is not known."
   [nb]
-  (let [{:keys [state reason entries]} (judged-backdating nb)
-        ck (:checkpoints nb)]
+  (let [{:keys [state reason entries warming?]} (judged-backdating nb)]
     (cond
       (not= :unknown state) (or entries #{})
-      (and ck (:config @ck) (not (warm? ck (:store nb))))
+      warming?
       (refuse! :kajero/warming-up
                (str "unanchored is pending: the notebook is still judging its records; "
                     "ask again once kajero_checkpoint reports the warm-up ready")

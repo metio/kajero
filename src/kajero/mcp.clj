@@ -728,26 +728,32 @@
                  (log (tokens/refusal-event who))
                  (:bearer loopback/refusals)))))))))
 
+(defn- open-notebook
+  "The notebook of the environment `env`, a function of a variable's name,
+   which the server warms up in the background while it answers."
+  [env]
+  (let [store {:dir (env "KAJERO_DIR") :path (or (env "KAJERO_DB") "notes.db")}]
+    (k/notebook (assoc store
+                       :signing (keyword (or (env "KAJERO_SIGNING") "optional"))
+                       :actors (env "KAJERO_ACTORS")
+                       :tik-root (env "KAJERO_TIK_ROOT")
+                       :evidence-config (env "KAJERO_EVIDENCE")
+                       :rechecks (recheck-config/from-env env)
+                       :checkpoint (checkpoint/settings env store)
+                       :anchors (anchor/settings env store)
+                       ;; read here, at start: a top-level def would read
+                       ;; the heap of the JVM that built the native image
+                       :scans (scans/budget (scans/from-env env (.maxMemory (Runtime/getRuntime))))
+                       ;; the checkpoint is read and the tree built
+                       ;; by verify-in-background!, while we answer
+                       :warm-up :background))))
+
 (defn -main
   "kajero mcp: the MCP server over stdio for the notebook KAJERO_DIR or
    KAJERO_DB names."
   [& _]
   (let [env #(not-empty (System/getenv %))
-        store {:dir (env "KAJERO_DIR") :path (or (env "KAJERO_DB") "notes.db")}
-        nb (k/notebook (assoc store
-                              :signing (keyword (or (env "KAJERO_SIGNING") "optional"))
-                              :actors (env "KAJERO_ACTORS")
-                              :tik-root (env "KAJERO_TIK_ROOT")
-                              :evidence-config (env "KAJERO_EVIDENCE")
-                              :rechecks (recheck-config/from-env env)
-                              :checkpoint (checkpoint/settings env store)
-                              :anchors (anchor/settings env store)
-                              ;; read here, at start: a top-level def would read
-                              ;; the heap of the JVM that built the native image
-                              :scans (scans/budget (scans/from-env env (.maxMemory (Runtime/getRuntime))))
-                              ;; the checkpoint is read and the tree built
-                              ;; by verify-in-background!, while we answer
-                              :warm-up :background))
+        nb (open-notebook env)
         writer {:actor (env "KAJERO_ACTOR") :key (env "KAJERO_KEY")}]
     ;; A staged skill the server cannot serve is a broken build: fail the
     ;; start instead of the first request.

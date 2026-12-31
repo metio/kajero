@@ -15,8 +15,10 @@
             [kajero.cli :as cli]
             [kajero.core :as k]
             [kajero.cutover :as cutover]
+            [kajero.index :as index]
             [kajero.mcp :as mcp]
             [kajero.record :as record]
+            [kajero.scans :as scans]
             [kajero.store :as store]
             [kajero.test-keys :as keys]
             [kajero.test-temp :as temp]
@@ -371,6 +373,58 @@
                                          {:method "GET" :path "/view" :query "selector=unanchored"}))))
         (k/warm-up! nb)
         (is (= #{held-late forged} (set (map :entry (k/search nb "unanchored")))))))))
+
+(deftest a-warm-up-that-ends-while-the-answer-is-made-vouches-for-no-earlier-tree
+  (when-let [{:keys [held-late forged] :as env} (cut-over)]
+    (doseq [[what ask expected]
+            [["the status" #(select-keys (k/backdating %) [:state :unanchored :reason :warming?])
+              {:state :unknown :reason "the notebook is warming up"}]
+             ["the search" (fn [nb] (refused #(k/search nb "unanchored"))) :kajero/warming-up]]]
+      (testing what
+        (let [nb (open env {:warm-up :background})
+              tree index/tree
+              warmed (atom false)]
+          (is (= expected
+                 (with-redefs [index/tree (fn [s]
+                                            (let [t (tree s)]
+                                              (when (compare-and-set! warmed false true) (k/warm-up! nb))
+                                              t))]
+                   (ask nb))))
+          (is @warmed)
+          (is (= #{held-late forged} (entries-of (k/backdating nb))) "the next answer has them"))))))
+
+(deftest a-comparison-that-fails-is-unknown
+  (when-let [{:keys [nb] :as env} (cut-over)]
+    (with-redefs [anchor/judged-dir (fn [& _] (throw (ex-info "no memory left on the device" {})))]
+      (is (= {:state :unknown :reason "comparing the records with the anchors failed: no memory left on the device"}
+             (k/backdating nb)))
+      (is (true? (:enabled? (k/checkpoint-status nb))))
+      (is (= :kajero/cutover-unknown (refused #(k/search nb "unanchored")))))
+    (is (= 2 (:unanchored (k/backdating nb))) "and is made again")
+    (testing "judging a key"
+      (let [nb (open env)]
+        (with-redefs [cutover/report (fn [& _] (throw (java.io.IOException. "no ssh-keygen")))]
+          (is (= :unknown (:state (k/backdating nb)))))))))
+
+(deftest every-command-reads-the-anchor-variables
+  (when-let [{:keys [dir actors anchors cfg held-late forged]} (cut-over)]
+    (let [moved (str (temp/temp-dir) "/elsewhere")
+          _ (.renameTo (io/file (:dir anchors)) (io/file moved))
+          env {"KAJERO_DIR" dir "KAJERO_ACTORS" actors "KAJERO_CHECKPOINT_PUBKEY" (:pubkey cfg)
+               "KAJERO_ANCHOR_DIR" moved "KAJERO_ANCHOR_WITNESSES" (:witnesses-file anchors)}
+          served (fn [open-with] (let [nb (open-with env)] (k/warm-up! nb) (k/backdating nb)))
+          command (fn [env]
+                    (let [r (atom nil)]
+                      (with-redefs-fn {#'cli/env env}
+                        #(with-out-str (reset! r (#'cli/run-env-notebook (#'cli/parse ["checkpoint"])))))
+                      (:backdating @r)))]
+      (doseq [[what answer] {"serve" #(served (fn [e] (#'web/open-notebook e (scans/budget (scans/from-env e (.maxMemory (Runtime/getRuntime)))))))
+                             "mcp" #(served #'mcp/open-notebook)
+                             "the command line" #(command env)}]
+        (testing what
+          (let [b (answer)]
+            (is (= :checked (:state b)))
+            (is (= #{held-late forged} (entries-of b)))))))))
 
 (deftest anchors-are-read-again-only-when-they-change
   (when-let [{:keys [nb seb cut witness] :as env} (cut-over)]
