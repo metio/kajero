@@ -594,8 +594,8 @@ store.
 Each notebook keeps its own store, actors file, token store, usage counts,
 checkpoints and anchors, and the server keeps its index, its caches, its
 rate limits and its metrics registry apart. Notebooks may share a witnesses
-file. The file is refused when two notebooks would
-share any of those files, when one lies inside another notebook's directory,
+file. The configuration file is refused when two notebooks would share any
+other of those files, when one lies inside another notebook's directory,
 or when two names are links to one file. The file decides which directories
 the server reads and writes, so it must belong to the service user, and
 neither it nor its directory may be writable by anybody else.
@@ -1485,7 +1485,7 @@ does not hold, and the selector term `unanchored` picks their entries.
 4. Write the end on the key's line, in full, in UTC and not in the future:
 
    ```
-   claude namespaces="kajero",valid-before="20270102093000Z" ssh-ed25519 AAAA...
+   claude namespaces="kajero",valid-before="20261215093000Z" ssh-ed25519 AAAA...
    ```
 
    The check of a token's key remembers its answer until a file changes, so
@@ -1954,6 +1954,9 @@ as before.
 A signature is judged at its record's `:at`, so a signed record without one,
 or with one that is no instant, reads as `bad-signature`. kajero writes a
 time into every record; only a record another program made can lack it.
+Records signed with an RSA or ECDSA key are judged by the host's `ssh-keygen`,
+which must know the option `-Overify-time`; one that does not reads them all
+as `bad-signature`.
 
 `kajero serve` rate limits `/mcp` per actor and the pages as a whole by
 default (see [Rate limits](#rate-limits)). A client over a budget gets 429 or
