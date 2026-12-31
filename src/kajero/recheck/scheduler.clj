@@ -39,6 +39,7 @@
             [kajero.metrics :as metrics]
             [kajero.recheck :as recheck]
             [kajero.scans :as scans]
+            [kajero.signature :as signature]
             [kajero.tokens :as tokens]
             [kajero.verify :as verify])
   (:import (java.nio.file Files)
@@ -61,6 +62,7 @@
   (when (contains? (set (remove nil? others)) actor)
     (refuse! (str "the re-check actor " actor " is also an actor the server writes as for people or agents;"
                   " give the scheduler an actor of its own")))
+  (signature/refuse-composite-key! key ":key of the re-check configuration")
   (when-not (tokens/key-granted? (verify/registry (:verifier nb)) actor key)
     (refuse! (str "the actors file does not grant the re-check key to " actor
                   "; add its public key to KAJERO_ACTORS with namespaces=\"kajero\""))))

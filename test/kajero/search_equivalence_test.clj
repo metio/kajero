@@ -41,7 +41,7 @@
         all-observations (store/observations (:store nb) entry)
         of-current (filter #(= rev-hash (:revision %)) (counted all-observations))
         links (store/links (:store nb) entry)
-        state (:signature (verify/verdict (:verifier nb) rev rev-hash))]
+        state (:signature (verify/verdict (:verifier nb) :revision rev rev-hash))]
     {:entry entry :revision rev-hash :title (:title rev) :body (:body rev) :labels (:labels rev)
      :at (:at rev) :evidence (:evidence rev) :data (:data rev) :schema (:schema rev)
      :signed? (= :verified state) :signature state

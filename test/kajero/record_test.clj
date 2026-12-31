@@ -34,8 +34,8 @@
           honest (rec {80 "http" 443 "https"})
           sig (record/sign key honest)
           forged (assoc (rec (edn/read-string "{80 \"evil\" 80.0 \"http\" 443 \"https\"}")) :sig sig)]
-      (is (= :verified (:signature (verify/verdict v (assoc honest :sig sig)))))
-      (is (= :bad-signature (:signature (verify/verdict v forged)))))))
+      (is (= :verified (:signature (verify/verdict v :revision (assoc honest :sig sig)))))
+      (is (= :bad-signature (:signature (verify/verdict v :revision forged)))))))
 
 (deftest the-bytes-do-not-depend-on-the-order-keys-arrive-in
   (let [kvs [[1.0 :a] [1 :b] [1M :c] [0.5 :d] [1/2 :e] [##Inf :f] [##-Inf :g] [nil :h]

@@ -207,7 +207,8 @@
 (defn check
   "What a notebook's records say about themselves, judged against the
    actors file of `verifier`: its layout, the records of each kind, how
-   many carry a verified, a bad or no signature, the records whose name
+   many carry a verified, a bad or no signature, how many verified under
+   each scheme (:sshsig or a composite's type), the records whose name
    does not fit them or whose signature does not verify (as
    kajero.replica/examine finds them, unsigned allowed), and the entries
    that are forked."
@@ -217,6 +218,7 @@
     (merge {:layout (store/layout s)
             :records (into (sorted-map) (frequencies (map :kind examined)))
             :signatures (into (sorted-map) (frequencies (keep :verdict examined)))
+            :schemes (into (sorted-map) (frequencies (keep :scheme examined)))
             :entries (count entries)
             :forked (filterv #(revs/forked? (store/heads s %)) entries)}
            (replica/problem-report examined))))

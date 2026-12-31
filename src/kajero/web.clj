@@ -40,6 +40,7 @@
             [kajero.recheck.config :as recheck-config]
             [kajero.recheck.scheduler :as scheduler]
             [kajero.scans :as scans]
+            [kajero.signature :as signature]
             [kajero.skills :as skills]
             [kajero.tls :as tls]
             [kajero.tokens :as tokens]
@@ -1575,8 +1576,10 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
 (defn- open-notebook
   "The notebook of the environment `env`, which the server warms up in
    the background while it answers, its scans taking permits of the
-   process's scan budget `scans`."
+   process's scan budget `scans`. Refused when a key it would sign with
+   is a composite one - see kajero.signature/refuse-server-keys!."
   [env scans]
+  (signature/refuse-server-keys! env)
   (let [store {:dir (env "KAJERO_DIR") :path (or (env "KAJERO_DB") "notes.db")}
         rechecks (recheck-config/from-env env)]
     (k/notebook (assoc store

@@ -54,6 +54,7 @@
             [kajero.recheck :as recheck]
             [kajero.recheck.config :as recheck-config]
             [kajero.scans :as scans]
+            [kajero.signature :as signature]
             [kajero.skills :as skills]
             [kajero.tokens :as tokens])
   (:import (java.nio.charset StandardCharsets)
@@ -753,6 +754,7 @@
    KAJERO_DB names."
   [& _]
   (let [env #(not-empty (System/getenv %))
+        _ (signature/refuse-server-keys! env)
         nb (open-notebook env)
         writer {:actor (env "KAJERO_ACTOR") :key (env "KAJERO_KEY")}]
     ;; A staged skill the server cannot serve is a broken build: fail the
