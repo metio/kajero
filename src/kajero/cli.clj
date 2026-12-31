@@ -10,7 +10,10 @@
      KAJERO_SIGNING  required or optional (default optional)
      KAJERO_ACTORS   the allowed-signers file signatures are checked against
      KAJERO_ACTOR    the actor a write names
-     KAJERO_KEY      the private key a write is signed with
+     KAJERO_KEY      the private key a write is signed with: an OpenSSH key,
+                     or a composite key file (ML-DSA-87 with P-384, PEM) that
+                     only its owner may read, whose public key KAJERO_ACTORS
+                     grants on an mldsa87-p384 line (see kajero.signature)
      KAJERO_TIK_ROOT the tik store whose tickets evidence cites as tik:<id>;
                      `get` shows a cited ticket as :verification :pending
                      unless --verify makes it wait for the verdicts
@@ -68,6 +71,7 @@
             [kajero.recheck.scheduler :as scheduler]
             [kajero.replica :as replica]
             [kajero.s3 :as s3]
+            [kajero.signature :as signature]
             [kajero.skills :as skills]
             [kajero.store :as store]
             [kajero.tokens :as tokens]
@@ -270,9 +274,13 @@
   (when (contains? flags :data) {:data (data/read-edn (one flags :data))}))
 
 (defn- writer
-  "The writer KAJERO_ACTOR and KAJERO_KEY name."
-  []
-  {:actor (env "KAJERO_ACTOR") :key (env "KAJERO_KEY")})
+  "The writer KAJERO_ACTOR and KAJERO_KEY name: :key is the path of an
+   OpenSSH key, or the signer of a composite key file."
+  ([] (writer env))
+  ([getenv]
+   (let [k (getenv "KAJERO_KEY")]
+     {:actor (getenv "KAJERO_ACTOR")
+      :key (if (signature/composite-key-file? k) (signature/composite-signer k) k)})))
 
 (defn- usage-report
   "The two lists of the usage counts, with the day the counting began."
@@ -312,6 +320,7 @@
   [getenv served [command pos flags]]
   (case (second (:path command))
     "manifest" (let [catalog (or @served (throw (ex-info "this build serves no skill" {:reason :kajero/no-skills})))]
+                 (signature/refuse-composite-key! (getenv "KAJERO_KEY") "KAJERO_KEY")
                  (skills/signed-entries catalog {:actor (getenv "KAJERO_ACTOR") :key (getenv "KAJERO_KEY")}))
     "verify" (let [f (first pos)
                    entries (read-entries (if (or (nil? f) (= "-" f)) (slurp *in*) (slurp f)))

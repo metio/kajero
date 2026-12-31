@@ -2,8 +2,12 @@
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 (ns kajero.test-keys
   "Signing keys and actors files for the tests."
-  (:require [briko.ssh-sign :as ssh-sign]
+  (:require [briko.composite :as composite]
+            [briko.composite.signers :as signers]
+            [briko.ssh-sign :as ssh-sign]
             [clojure.string :as str]
+            [kajero.record :as record]
+            [kajero.signature :as signature]
             [kajero.test-temp :as temp]))
 
 (defn key-file
@@ -30,3 +34,34 @@
   [actor]
   (when-let [k (key-file)]
     {:key k :actors (write-actors! (str (temp/temp-dir) "/actors") [[actor k]])}))
+
+(defn composite-key
+  "A fresh composite key in a new owner-only file: {:key-file :public-key
+   :fingerprint :signer}, :signer as kajero.signature/composite-signer
+   makes it."
+  []
+  (let [{:keys [private-key public-key]} (composite/generate-key signature/scheme)
+        f (str (temp/temp-dir) "/composite.pem")]
+    (composite/write-private-key! signature/scheme f private-key)
+    {:key-file f
+     :public-key public-key
+     :fingerprint (signers/fingerprint public-key)
+     :signer (signature/composite-signer f)}))
+
+(defn composite-line
+  "The actors file line that gives the composite key `k` to `actor` for
+   records of `kinds`, by default every kind."
+  ([actor k] (composite-line actor k (keys signature/contexts)))
+  ([actor k kinds]
+   (signers/signers-line actor (map signature/contexts kinds) (:public-key k) (vals signature/contexts))))
+
+(defn write-lines!
+  "Writes `lines` as the actors file at `path`; returns the path."
+  [path & lines]
+  (spit path (str (str/join "\n" lines) "\n"))
+  path)
+
+(defn composite-signed
+  "`rec` of `kind` with the slot of a composite signature by `k`."
+  [k kind rec]
+  (assoc rec :sig ((:signer k) kind (record/->bytes rec))))

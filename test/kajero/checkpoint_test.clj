@@ -67,7 +67,7 @@
 (defn- verdicts
   "hash -> verdict of every record of the store, through the verifier `v`."
   [v recs]
-  (into {} (for [[_ rec] recs] (let [h (record/hash-of rec)] [h (verify/verdict v rec h)]))))
+  (into {} (for [[kind rec] recs] (let [h (record/hash-of rec)] [h (verify/verdict v kind rec h)]))))
 
 (defn- full-verdicts
   "What a verifier that never saw a checkpoint judges."
@@ -263,7 +263,7 @@
     (let [nb (open env)
           {:keys [entry]} (k/write! nb {:title "unsigned" :labels {"kind" "fact"} :actor "claude"})
           f (revision-file env entry)]
-      (spit (str f ".sig") "garbage")
+      (spit (str f ".sig") "-----BEGIN SSH SIGNATURE-----\ngarbage\n-----END SSH SIGNATURE-----\n")
       (let [nb (open env)]
         (is (= :bad-signature (:signature (k/entry nb entry))))
         (k/sign-checkpoint! nb))

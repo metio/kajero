@@ -30,6 +30,7 @@
             [kajero.scans :as scans]
             [kajero.secrets :as secrets]
             [kajero.select :as select]
+            [kajero.signature :as signature]
             [kajero.standing :as standing]
             [kajero.store :as store]
             [kajero.tik :as tik]
@@ -56,7 +57,7 @@
   [dc verifier after]
   (fn [kind rec]
     (if (= :revision kind)
-      (verify/verdict verifier rec (derived/warm-revision! dc rec))
+      (verify/verdict verifier kind rec (derived/warm-revision! dc rec))
       (derived/hash-of dc rec))
     (when after (after kind rec))))
 
@@ -64,13 +65,18 @@
   "The Merkle leaves of records, for the index - see kajero.index/indexed:
    every record judged under one reading of the actors file, in parallel,
    so a verdict a checkpoint seeded is a cache hit and only the others are
-   checked. The leaf of a record signed with a retired key carries its
-   signer (kajero.verify/retired-signer) as the metadata
-   :kajero.cutover/signer, which no digest covers."
+   checked. Throws when a signature could not be judged: a leaf states a
+   verdict, and none was reached, so the tree stays incomplete and no
+   checkpoint is signed until a rebuild judges every record. The leaf of a
+   record signed with a retired key carries its signer
+   (kajero.verify/retired-signer) as the metadata :kajero.cutover/signer,
+   which no digest covers."
   [dc verifier]
   (fn [records]
     (let [reg (verify/registry verifier)
-          judged (verify/judge-all verifier reg (map second records) #(derived/hash-of dc %))]
+          judged (verify/judge-all verifier reg records #(derived/hash-of dc %))]
+      (when-let [why (some (comp :unjudged second) judged)]
+        (throw (ex-info (str "a signature could not be judged: " why) {:reason :kajero/signature-unjudged})))
       {:actors (:digest reg)
        :leaves (mapv (fn [[kind rec] [h v]]
                        (let [leaf (checkpoint/leaf kind rec h v)]
@@ -130,7 +136,8 @@
   "{:path \"notes.db\"} for SQLite or {:dir \"notes/\"} for flat files, with
    :signing :optional|:required, :actors \"allowed_signers\", and :tik-root, the
    tik store whose tickets evidence may cite as tik:<id>. :tik-status replaces
-   the lookup of a ticket, and :check the signature check, for tests.
+   the lookup of a ticket, :check the check of an SSHSIG and
+   :check-composite that of a composite, for tests.
    :tik-verify is :background (the default: a read shows a cited ticket
    pending until a background thread has verified it) or :sync (a read
    waits for the verdicts, for a one-shot command) - see
@@ -173,7 +180,7 @@
    :scans, a kajero.scans budget the process shares among its notebooks,
    makes every whole-notebook scan take one of its permits, refusing as
    :kajero/busy when none is free; without it a scan takes none."
-  [{:keys [signing actors tik-root tik-status tik-verify dir refresh-ms index? check checkpoint warm-up anchors
+  [{:keys [signing actors tik-root tik-status tik-verify dir refresh-ms index? check check-composite checkpoint warm-up anchors
            evidence-config resolvers rechecks rechecks-scheduled? scans]
     :or {signing :optional index? true tik-verify :background} :as opts}]
   (let [resolvers (or resolvers (evidence-config/resolvers (evidence-config/config evidence-config)
@@ -181,7 +188,9 @@
         s (store/open opts)
         ;; this notebook's own caches, shared with no other notebook
         dc (derived/caches)
-        verifier (verify/verifier actors (cond-> {} check (assoc :check check)))
+        verifier (verify/verifier actors (cond-> {}
+                                           check (assoc :check check)
+                                           check-composite (assoc :check-composite check-composite)))
         ck (when (and checkpoint index?) (prepare-checkpoints checkpoint verifier))
         trees? (boolean (and ck (:config @ck)))
         after (when trees?
@@ -276,21 +285,39 @@
     (and (sequential? evidence) (every? string? evidence)) (vec evidence)
     :else (refuse! :kajero/bad-evidence "evidence is a list of strings" {:evidence evidence})))
 
+(defn- check-seal
+  "`sig`, the signature the record `rec` of `kind` is about to be written
+   with, whoever made it, once it verifies as every reader will judge it;
+   nil for an unsigned write the notebook accepts."
+  [{:keys [signing verifier]} kind rec sig]
+  (if (nil? sig)
+    (when (= :required signing)
+      (refuse! :kajero/unsigned "this notebook requires signed writes" {:actor (:actor rec)}))
+    (let [{:keys [signature unjudged]} (verify/admit verifier kind rec sig)]
+      (cond
+        unjudged
+        (refuse! :kajero/signature-unjudged (str "the signature could not be judged, so nothing was written: " unjudged)
+                 {:actor (:actor rec)})
+
+        (not= :verified signature)
+        (refuse! :kajero/bad-signature
+                 (format "the signature does not verify as %s against the actors file" (:actor rec))
+                 {:actor (:actor rec)})
+
+        :else sig))))
+
 (defn- seal
-  "The signature a write carries, after checking it; nil for an unsigned
-   write the notebook accepts."
-  [{:keys [signing actors]} rec key-file]
-  (let [sig (when key-file (record/sign key-file rec))]
-    (cond
-      (and (nil? sig) (= :required signing))
-      (refuse! :kajero/unsigned "this notebook requires signed writes" {:actor (:actor rec)})
-
-      (and sig (not (record/verified? actors rec sig)))
-      (refuse! :kajero/bad-signature
-               (format "the signature does not verify as %s against the actors file" (:actor rec))
-               {:actor (:actor rec)})
-
-      :else sig)))
+  "The signature a write carries, after checking it - see check-seal. `signer`
+   is the path of an OpenSSH key, or a function of the kind and the
+   record's canonical bytes that returns the signature, as
+   kajero.signature/composite-signer makes one; nil signs nothing."
+  [nb kind rec signer]
+  (check-seal nb kind rec
+              (cond
+                (nil? signer) nil
+                (fn? signer) (signer kind (record/->bytes rec))
+                :else (do (signature/refuse-composite-key! signer "the signing key")
+                          (record/sign signer rec)))))
 
 (defn- check-actor!
   [actor]
@@ -384,11 +411,12 @@
   (verify/registry (:verifier nb)))
 
 (defn- signature
-  "Whether the record's signature verifies against the actors file `reg`:
-   {:signature :verified|:unsigned|:bad-signature}, see kajero.verify.
+  "Whether the signature of the record of `kind` verifies against the
+   actors file `reg`: {:signature :verified|:unsigned|:bad-signature}, see
+   kajero.verify.
    `hash` is the record's hash when the caller has it already."
-  [nb reg rec hash]
-  (verify/verdict (:verifier nb) reg rec hash))
+  [nb reg kind rec hash]
+  (verify/verdict (:verifier nb) reg kind rec hash))
 
 (defn verify-current!
   "Judges the signature of every entry's current revision, which every
@@ -398,7 +426,9 @@
    judges what it needs itself."
   [nb]
   (let [s (:store nb)]
-    (verify/warm! (:verifier nb) (keep #(store/head s %) (store/entries s)) #(derived/hash-of (:derived nb) %))))
+    (verify/warm! (:verifier nb)
+                  (keep #(when-let [head (store/head s %)] [:revision head]) (store/entries s))
+                  #(derived/hash-of (:derived nb) %))))
 
 (defn verify-in-background!
   "Runs warm-up! and then verify-current! on a daemon thread, so a server
@@ -784,7 +814,7 @@
         all-observations (delay (observations-of nb id))
         of-current (delay (let [rh @h] (filter #(= rh (:revision %)) (counted dc @all-observations))))
         authorship (delay (store/authorship (:store nb) id))
-        state (delay (:signature (signature nb reg rev @h)))
+        state (delay (:signature (signature nb reg :revision rev @h)))
         hs (delay (heads nb id))]
     {:nb nb :id id :rev rev :counts counts
      :hash h :links links :all-observations all-observations :of-current of-current
@@ -1196,13 +1226,13 @@
                                 (let [h (derived/hash-of (:derived nb) rev)
                                       observed (->> (observations-of nb id)
                                                     (filter #(and (= h (:revision %)) (= actor (:actor %))))
-                                                    (filter #(= :verified (:signature (signature nb reg % (derived/hash-of (:derived nb) %)))))
+                                                    (filter #(= :verified (:signature (signature nb reg :observation % (derived/hash-of (:derived nb) %)))))
                                                     (keep #(instant-or-nil (:at %)))
                                                     (reduce (fn [^Instant a ^Instant b] (if (or (nil? a) (.isAfter b a)) b a)) nil))]
                                   {:entry id
                                    :revision h
                                    :labels (:labels rev)
-                                   :signature (:signature (signature nb reg rev h))
+                                   :signature (:signature (signature nb reg :revision rev h))
                                    :observed observed})))))
                     (sort (entry-ids nb))))))
 
@@ -1228,7 +1258,7 @@
                                  rows))
         {:keys [page next]} (page-of compare :key keyed opts)]
     {:records (mapv (fn [{:keys [kind record hash extra]}]
-                      (let [{state :signature} (signature nb reg record hash)]
+                      (let [{state :signature} (signature nb reg kind record hash)]
                         (-> record
                             (dissoc :sig)
                             (assoc :kind kind :hash hash
@@ -1286,7 +1316,7 @@
             (if-not rec
               (merge asked entry-facts {:status :unknown-revision
                                         :message "the entry has no revision with this hash"})
-              (let [{state :signature} (signature nb reg rec revision)
+              (let [{state :signature} (signature nb reg :revision rec revision)
                     of-rev (filter #(= revision (:revision %)) (counted (:derived nb) (observations-of nb id)))]
                 (merge asked entry-facts
                        (when (revs/forked? hs) {:forked? true :heads (revs/head-hashes hs)})
@@ -1465,8 +1495,8 @@
           [field (get rec k)])))
 
 (defn- insert-revision!
-  [nb rec key-file]
-  (store/append! (:store nb) :revision rec (seal nb rec key-file)))
+  [nb rec key]
+  (store/append! (:store nb) :revision rec (seal nb :revision rec key)))
 
 (defn- builds-on!
   "What a new revision of entry `id` builds on, given the writer's `base`
@@ -1759,7 +1789,7 @@
                                   for-actor)
                 corrects (assoc :corrects corrects)
                 (= "missed" outcome) (assoc :selector selector))
-          hash (store/append! (:store nb) :observation rec (seal nb rec key))]
+          hash (store/append! (:store nb) :observation rec (seal nb :observation rec key))]
       {:observation hash :standing (:standing (entry nb id))})))
 
 (def max-observations
@@ -1814,7 +1844,7 @@
   (doseq [e [source target]]
     (when-not (current nb e) (refuse! :kajero/no-entry (str "no entry " e) {:entry e})))
   (let [rec {:source source :type type :target target :actor actor :at (str (now))}]
-    {:link (store/append! (:store nb) :link rec (seal nb rec key))}))
+    {:link (store/append! (:store nb) :link rec (seal nb :link rec key))}))
 
 ;; ------------------------------------------------------------------ pages
 
@@ -1831,7 +1861,7 @@
   (let [rec (attributed {:name name :title (or (not-empty title) name) :intro (or intro "") :selector (or selector "")
                          :group-by (not-empty group-by) :actor actor :at (str (now))}
                         for-actor)
-        hash (store/append! (:store nb) :page rec (seal nb rec key))]
+        hash (store/append! (:store nb) :page rec (seal nb :page rec key))]
     {:page name :version hash}))
 
 (defn pages

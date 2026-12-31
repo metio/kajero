@@ -194,6 +194,28 @@
             (is (some #(= "no witness is pinned" %) (-> r :anchors first :problems))))
           (finally (k/close! (:nb s))))))))
 
+(deftest an-anchor-states-the-composite-verdicts-of-its-checkpoint
+  (when-let [s (setup)]
+    (try
+      (let [writer (keys/composite-key)
+            w (witness! "witness")]
+        (spit (:actors s) (str (keys/composite-line "claude" writer) "\n") :append true)
+        (k/write! (:nb s) {:title "by composite" :labels {"kind" "fact"} :actor "claude" :key (:signer writer)})
+        (write-and-checkpoint! s "by SSHSIG")
+        (witnesses-file! s w)
+        (let [made (run s "make")
+              path (str (:notes s) ".anchors/" (:file made))]
+          (is (= {"verified:canonical" 1 "verified:mldsa87-p384" 1}
+                 (frequencies (map :verdict (:leaves (anchor/read-anchor (Files/readAllBytes (.toPath (io/file path)))))))))
+          (run s "sign" path "--key" (:key-file w))
+          (is (zero? (exit (run s "verify")))))
+        (testing "a writer's composite key pins no witness"
+          (let [line (str "w " anchor/key-type " " (.encodeToString (Base64/getEncoder) ^bytes (:public-key writer)))
+                {:keys [witnesses warnings]} (anchor/prepare line (keys/composite-line "claude" writer [:observation]))]
+            (is (empty? witnesses))
+            (is (= 1 (count warnings))))))
+      (finally (k/close! (:nb s))))))
+
 (deftest make-needs-a-pinned-checkpoint-key
   (when-let [s (setup)]
     (try

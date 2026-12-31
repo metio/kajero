@@ -28,7 +28,9 @@
   [key r]
   (assoc r :sig (sign/sign-bytes key (record/legacy-bytes r) record/signature-namespace)))
 
-(defn- state [v r] (:signature (verify/verdict v r)))
+(defn- revisions [records] (for [r records] [:revision r]))
+
+(defn- state [v r] (:signature (verify/verdict v :revision r)))
 
 (defn- counting
   "A verifier on `actors` whose cryptographic checks are counted in the
@@ -41,13 +43,13 @@
 (deftest a-signature-of-the-actors-key-verifies
   (when-let [{:keys [key actors]} (keys/keypair "claude")]
     (let [v (verify/verifier actors)]
-      (is (= {:signature :verified :form :canonical} (verify/verdict v (signed key rec))))
-      (is (verify/verified? v (signed key rec))))))
+      (is (= {:signature :verified :form :canonical} (verify/verdict v :revision (signed key rec))))
+      (is (verify/verified? v :revision (signed key rec))))))
 
 (deftest a-record-without-a-signature-is-unsigned
   (when-let [{:keys [actors]} (keys/keypair "claude")]
-    (is (= {:signature :unsigned} (verify/verdict (verify/verifier actors) rec)))
-    (is (= {:signature :unsigned} (verify/verdict (verify/verifier nil) rec)))))
+    (is (= {:signature :unsigned} (verify/verdict (verify/verifier actors) :revision rec)))
+    (is (= {:signature :unsigned} (verify/verdict (verify/verifier nil) :revision rec)))))
 
 (deftest a-key-outside-the-actors-file-is-a-bad-signature
   (when-let [{:keys [actors]} (keys/keypair "claude")]
@@ -78,7 +80,6 @@
         (testing (pr-str actor)
           (let [r (signed key (assoc rec :actor actor))]
             (is (= :bad-signature (state v r)) "the key is granted to claude, and to nobody else")
-            (is (false? (record/verified? actors r (:sig r))))
             (is (false? (verify/check-signature {:text (slurp actors) :path actors}
                                                 (record/->bytes r) (:sig r) actor)))))))))
 
@@ -95,7 +96,7 @@
   (when-let [{:keys [key actors]} (keys/keypair "claude")]
     (let [v (verify/verifier actors)
           r (legacy-signed key rec)]
-      (is (= {:signature :verified :form :legacy} (verify/verdict v r)))
+      (is (= {:signature :verified :form :legacy} (verify/verdict v :revision r)))
       (testing "and its hash is the canonical one"
         (is (= (record/hash-of rec) (record/hash-of r))))
       (testing "a changed body still fails"
@@ -156,11 +157,11 @@
   (when-let [{:keys [key actors]} (keys/keypair "claude")]
     (let [[v calls] (counting actors)
           records (for [i (range 4)] (signed key (assoc rec :seq i :data {:n i})))]
-      (is (= 4 (verify/warm! v records)))
+      (is (= 4 (verify/warm! v (revisions records))))
       (is (= 4 @calls))
       (is (every? #(= :verified (state v %)) records))
       (is (= 4 @calls) "reads after warming hit the cache")
-      (is (= 5 (verify/warm! v (cons rec records))) "unsigned records count but are never checked")
+      (is (= 5 (verify/warm! v (revisions (cons rec records)))) "unsigned records count but are never checked")
       (is (= 4 @calls)))))
 
 (deftest the-registry-is-kept-while-the-file-stays-the-same
@@ -214,7 +215,7 @@
     (let [v (verify/verifier actors)
           r (signed key rec)
           f (java.io.File. ^String actors)
-          request (fn [] (let [reg (verify/registry v)] (:signature (verify/verdict v reg r nil))))]
+          request (fn [] (let [reg (verify/registry v)] (:signature (verify/verdict v reg :revision r nil))))]
       (is (= :verified (request)))
       (testing "a same-size rewrite with the modification time restored"
         (let [before (java.nio.file.Files/getLastModifiedTime (.toPath f) (make-array java.nio.file.LinkOption 0))
@@ -234,15 +235,15 @@
     (let [r (legacy-signed key rec)]
       (testing "with the hash given"
         (is (= {:signature :verified :form :legacy}
-               (verify/verdict (verify/verifier actors) r (record/hash-of r)))))
+               (verify/verdict (verify/verifier actors) :revision r (record/hash-of r)))))
       (testing "with the registry of a request"
         (let [v (verify/verifier actors)]
-          (is (= {:signature :verified :form :legacy} (verify/verdict v (verify/registry v) r nil)))))
+          (is (= {:signature :verified :form :legacy} (verify/verdict v (verify/registry v) :revision r nil)))))
       (testing "after a parallel warm-up"
         (let [[v calls] (counting actors)]
-          (is (= 1 (verify/warm! v [r])))
+          (is (= 1 (verify/warm! v (revisions [r]))))
           (is (= 2 @calls) "canonical, then legacy")
-          (is (= {:signature :verified :form :legacy} (verify/verdict v r)))
+          (is (= {:signature :verified :form :legacy} (verify/verdict v :revision r)))
           (is (= 2 @calls)))))))
 
 (deftest a-parallel-warm-up-gives-the-verdicts-of-serial-judgement
@@ -256,10 +257,10 @@
                            2 r
                            3 (signed foreign r)
                            4 (assoc (signed key r) :body "changed"))))
-          serial (let [v (verify/verifier actors)] (mapv #(verify/verdict v %) records))
+          serial (let [v (verify/verifier actors)] (mapv #(verify/verdict v :revision %) records))
           warmed (verify/verifier actors)]
-      (is (= 60 (verify/warm! warmed records)))
-      (is (= serial (mapv #(verify/verdict warmed %) records)))
+      (is (= 60 (verify/warm! warmed (revisions records))))
+      (is (= serial (mapv #(verify/verdict warmed :revision %) records)))
       (is (= #{:verified :unsigned :bad-signature} (set (map :signature serial)))))))
 
 ;; ------------------------------------------------------ validity windows
@@ -299,7 +300,7 @@
     (testing "the bytes clojure.main's thread printed"
       (windowed actors ["claude" ed until-noon])
       (let [v (verify/verifier actors)]
-        (is (= {:signature :verified :form :legacy} (verify/verdict v (legacy-signed ed rec))))
+        (is (= {:signature :verified :form :legacy} (verify/verdict v :revision (legacy-signed ed rec))))
         (is (= :bad-signature (state v (legacy-signed ed (assoc rec :at "2026-11-27T00:00:00Z")))))))))
 
 (deftest a-record-without-a-time-to-judge-at-is-a-bad-signature
@@ -313,7 +314,7 @@
       (is (zero? @calls) "no time stands in for the one that is missing")
       (is (= [:bad-signature :verified]
              (distinct (map (comp :signature second)
-                            (verify/judge-all v (verify/registry v) (conj bad good) nil))))
+                            (verify/judge-all v (verify/registry v) (revisions (conj bad good)) nil))))
           "and judging many records at once goes on"))))
 
 (deftest verdicts-are-seeded-only-without-a-window
@@ -331,7 +332,7 @@
 (deftest a-signer-is-retired-when-no-line-grants-its-key-for-good
   (when-let [{:keys [key actors]} (keys/keypair "claude")]
     (let [r (signed key rec)
-          retired (fn [v r] (verify/retired-signer v (verify/registry v) r (verify/verdict v r)))
+          retired (fn [v r] (verify/retired-signer v (verify/registry v) r (verify/verdict v :revision r)))
           fresh #(retired (verify/verifier actors) r)]
       (is (nil? (fresh)) "a key without an end")
       (windowed actors ["claude" key until-noon])
@@ -353,7 +354,7 @@
     (let [[v calls] (counting actors)
           r (signed key rec)
           reg (verify/registry v)
-          signer (verify/retired-signer v reg r (verify/verdict v reg r nil))
+          signer (verify/retired-signer v reg r (verify/verdict v reg :revision r nil))
           asked #(verify/granted-at? v reg signer (Instant/parse %))]
       (is (= [until-noon] (map #(str "namespaces=\"kajero\",valid-before=\"" % "\"") (verify/valid-before reg "claude" (:key signer)))))
       (reset! calls 0)

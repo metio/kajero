@@ -31,6 +31,8 @@
      (copies of dev/smoke-tik), shows the ticket's verified stage, and
      refuses a citation of a ticket the store does not hold;
    - a revision changed on disk after it was signed reads as bad-signature;
+   - store verify judges the composite signatures of a copy of
+     test/golden/composite-records, and one with a changed byte as bad;
    - serve signs a checkpoint with a key of its own and reports it over
      MCP, a SIGTERM ends it with 143 after its shutdown hooks signed a last
      checkpoint, and the command line reports the changed revision's signed
@@ -453,6 +455,29 @@
         (p/destroy server)
         (deref server 10000 nil)))))
 
+(defn- check-composite-records!
+  "A copy of the notebook of test/golden/composite-records, one record of
+   each kind with an ML-DSA-87 and P-384 signature: the kajero under test
+   judges every one, and a changed record as bad."
+  [run env tmp]
+  (let [dir (fs/path tmp "composite-records")
+        _ (fs/copy-tree (fs/path "test" "golden" "composite-records") dir)
+        cenv (assoc env "KAJERO_DIR" (str (fs/path dir "notes")) "KAJERO_ACTORS" (str (fs/path dir "actors")))
+        verify (fn []
+                 (let [{:keys [exit out err]} @(run {:env cenv :out :string :err :string} "store" "verify")]
+                   {:exit exit :report (edn/read-string out) :err err}))]
+    (let [{:keys [exit report err]} (verify)]
+      (check! (and (zero? exit) (= {:mldsa87-p384 4} (:schemes report)))
+              "store verify judges a composite signature of each kind of record as verified" (pr-str report) err))
+    (let [page (fs/file (first (fs/glob (fs/path dir "notes" "pages") "*.edn.sig")))
+          sig (fs/read-all-bytes page)
+          i (- (alength sig) 1)]
+      (aset-byte sig i (unchecked-byte (bit-xor 1 (aget sig i))))
+      (fs/write-bytes page sig)
+      (let [{:keys [exit report err]} (verify)]
+        (check! (and (= 1 exit) (= {:mldsa87-p384 3} (:schemes report)) (= {:bad-signature 1 :verified 3} (:signatures report)))
+                "and one with a changed byte as bad" (pr-str report) err)))))
+
 (defn- check-git-evidence!
   "The git evidence checks: a SQLite notebook whose evidence configuration
    names a clone made for the run."
@@ -831,6 +856,7 @@
               found @(run {:env pinned :out :string :err :string} "search" "missing-records")]
           (check! (and (:latest status) (= 1 (:missing status))) "the CLI reports the signed revision as missing" err)
           (check! (= [entry] (map :entry (edn/read-string (:out found)))) "missing-records finds its entry" (:err found))))
+      (check-composite-records! run env tmp)
       (check-oidc-login! run env tmp)
       (check-tls! run env tmp)
       (check-git-evidence! run env tmp)

@@ -7,6 +7,7 @@
             [clojure.test :refer [deftest is testing use-fixtures]]
             [kajero.core :as k]
             [kajero.index :as index]
+            [kajero.merkle :as merkle]
             [kajero.paths :as paths]
             [kajero.print :as print]
             [kajero.record :as record]
@@ -218,6 +219,29 @@
     (is (= [sig] (map :sig (get-in state [:entries "a" :observations]))))
     (is (= [sig] (map :sig (get-in state [:links "a"]))))
     (is (= [sig] (map :sig (get-in state [:links "b"]))))))
+
+(defn- orders
+  "Every order of `xs`."
+  [xs]
+  (if (empty? xs) [[]] (for [i (range (count xs)) p (orders (concat (take i xs) (drop (inc i) xs)))] (cons (nth xs i) p))))
+
+(deftest one-hash-under-several-kinds-gives-one-tree-in-every-order
+  (let [h (str "sha256-" (str/join (repeat 64 "a")))
+        leaf (fn [kind sig verdict] {:hash h :sig (when sig (str "sha256-" (str/join (repeat 64 sig)))) :verdict verdict
+                                     :kind kind :entries []})
+        kept (fn [leaves]
+               (let [trees (concat (map #(#'index/merge-leaves merkle/empty-tree %) (orders leaves))
+                                   ;; and leaf by leaf, as later refreshes add them
+                                   (map #(reduce (fn [t l] (#'index/merge-leaves t [l])) merkle/empty-tree %) (orders leaves)))]
+                 (is (= 1 (count (set (map merkle/digest trees)))))
+                 (merkle/lookup (first trees) h)))
+        good (leaf :link "1" "verified:mldsa87-p384")]
+    (is (= good (kept [(leaf :revision "1" "bad-signature") (leaf :observation "1" "bad-signature") good
+                       (leaf :page nil "unsigned")])))
+    (is (= :observation (:kind (kept [(leaf :page "1" "bad-signature") (leaf :observation "2" "bad-signature")
+                                      (leaf :revision nil "unsigned")]))))
+    (is (= :revision (:kind (kept [(leaf :page "1" "verified:canonical") (leaf :revision "1" "verified:canonical")
+                                   (leaf :link "1" "verified:legacy")]))))))
 
 (deftest a-signature-written-after-its-record-shows-on-the-entry
   (when-let [{:keys [key actors]} (and (= :files *backend*) (keys/keypair "seb"))]

@@ -50,6 +50,7 @@
             [clojure.string :as str]
             [kajero.print :as kp]
             [kajero.record :as record]
+            [kajero.signature :as signature]
             [kajero.verify :as verify]
             [malli.core :as m]
             [malli.error :as me])
@@ -290,6 +291,7 @@
         reg (when-not (str/blank? actors) (verify/registry (verify/verifier actors)))]
     (when-not reg
       (refuse! :kajero/no-actors "KAJERO_ACTORS must name the actors file the key is checked against" {:actor actor}))
+    (signature/refuse-composite-key! key "--key")
     (when-not (check reg actor key)
       (refuse! :kajero/key-not-granted
                (str "the actors file does not grant " key " to " actor " for kajero signatures")
