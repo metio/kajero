@@ -1789,6 +1789,8 @@ bb kajero observe <id> missed --selector 'etherpad lernraum'
 echo '[{:entry "e8da4903" :outcome "held" :evidence ["book dns"]}]' | bb kajero observe-many -
 bb kajero revise <id> --base <revision> --body -
 bb kajero revise <id> --bases <head> --bases <head> --body -   # join a fork
+bb kajero revise <id> --base <revision> --data-patch '[[:assoc [:hosts {:name "w-1"} :cpus] 16]]'
+bb kajero revise <id> --base <revision> --body-append - < addendum.md
 bb kajero labels
 bb kajero usage
 bb kajero checkpoint
@@ -1814,14 +1816,23 @@ the result lists the observation and new standing of each recorded item and
 the reason for each refused one, so a book can feed every entry it checked
 back in one call.
 
+`revise` changes part of a large entry without the rest being sent again.
+`--data-patch` takes a vector of the operations `[:assoc path value]`,
+`[:dissoc path]` and `[:append path value]`; a map in a path names the one row
+of a vector that has its values, and `[:append [] row]` adds to data that is
+itself a vector. `--body-edits` takes `[{:old "..." :new "..."}]`, each `:old`
+occurring exactly once in the body, and `--body-append` adds text at its end.
+A change that does not fit is refused as `bad-patch` or `bad-edit` and writes
+nothing.
+
 Each command reads only its own options, and `kajero` with no command lists
 them all. An option the command does not read, a single-valued option given
 twice, an option without a value and more positional arguments than the
 command takes are refused before any notebook is opened. `--label` and
 `--evidence` repeat. A valued option never takes the next token as its value
 when that token starts with `-`, so a value such as a Markdown list item is
-written `--body='- item'`; a lone `-` reads the value from stdin. A lone `--`
-ends the options, so a title or other positional starting with `-` follows
+written `--body='- item'`; a lone `-` reads the value from stdin, which only
+one option of a command may do. A lone `--` ends the options, so a title or other positional starting with `-` follows
 it: `kajero write --label kind=fact -- '-v is verbose'`. `--since`
 takes a day (`YYYY-MM-DD`) and `--min` a positive count.
 

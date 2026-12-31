@@ -1566,58 +1566,144 @@
      :warnings warnings
      :similar similar}))
 
-(defn- patch-path!
-  [path]
-  (when-not (and (vector? path) (seq path))
-    (refuse! :kajero/bad-patch (str "a data patch path is a non-empty vector, not " (pr-str path)) {:path path}))
-  path)
+(defn- bad-patch!
+  "Refuses the patch operation at index. The message shows its kind and
+   path when they are readable as such, never its value, which may hold
+   what no log should."
+  [index kind path why]
+  (refuse! :kajero/bad-patch
+           (str "data patch operation " index
+                (when (keyword? kind)
+                  (str " (" kind (when (vector? path) (str " " (pr-str path))) ")"))
+                ": " why)
+           {}))
+
+(defn- place
+  "The words for the place in the data a concrete path leads to."
+  [at]
+  (if (seq at) (str "at " (pr-str at)) "at the root"))
+
+(defn- parse-op
+  "The patch operation op, the one at index, as {:index :kind :path :value},
+   its shape checked without a look at the data."
+  [index op]
+  (let [[kind path value] (when (vector? op) op)
+        refuse #(bad-patch! index kind path %)]
+    (when-not (#{:assoc :dissoc :append} kind)
+      (refuse "an operation is a vector starting with :assoc, :dissoc or :append"))
+    (when-not (= (count op) (if (= :dissoc kind) 2 3))
+      (refuse (if (= :dissoc kind) ":dissoc takes a path and nothing else" (str kind " takes a path and a value"))))
+    (when-not (vector? path)
+      (refuse "a path is a vector"))
+    (when-not (or (seq path) (= :append kind))
+      (refuse (str kind " takes a non-empty path")))
+    {:index index :kind kind :path path :value value}))
+
+(defn- row-at
+  "The index of the one map in the vector xs that has every pair of row.
+   A map without one of the keys is no match, also when row pairs that key
+   with nil."
+  [xs row refuse]
+  (when (empty? row)
+    (refuse "an empty map names no row"))
+  (let [matches? (fn [x] (and (map? x) (every? (fn [[k v]] (and (contains? x k) (= v (get x k)))) row)))
+        found (keep-indexed (fn [i x] (when (matches? x) i)) xs)]
+    (case (count found)
+      0 (refuse (str "no row matches " (pr-str row)))
+      1 (first found)
+      (refuse (str (count found) " rows match " (pr-str row) "; name more of the row's values")))))
+
+(defn- concrete-key
+  "The key or index the path element k stands for in here, the data at the
+   concrete path at. The index just past a vector's end is a place only for
+   the last element of an operation that sets."
+  [{:keys [kind]} here at k last? refuse]
+  (cond
+    (map? here) k
+    (vector? here) (cond
+                     (map? k) (row-at here k refuse)
+                     (not (int? k)) (refuse (str "a vector takes an index or a map naming one row, not " (pr-str k)))
+                     (or (< -1 k (count here))
+                         (and last? (not= :dissoc kind) (= k (count here)))) k
+                     :else (refuse (str "index " k " is outside the vector of " (count here))))
+    ;; an entry without data starts as a map, so what only a vector takes
+    ;; is no key here
+    (and (nil? here) (empty? at) last? (not (integer? k)) (not (map? k))) k
+    (and (nil? here) (empty? at)) (refuse "the entry has no data to go into")
+    :else (refuse "the data is neither a map nor a vector")))
+
+(defn- locate
+  "Where the path of an operation leads in the data d: :at, the path with
+   every row map replaced by its index, :there?, whether something is
+   there, and :found, what it is. Every element before the last must lead
+   to something."
+  [{:keys [index kind path] :as op} d]
+  (loop [at [] here d [k & more] path]
+    (let [refuse #(bad-patch! index kind path (str % " " (place at)))
+          k (concrete-key op here at k (empty? more) refuse)
+          at' (conj at k)
+          there? (and (some? here) (contains? here k))]
+      (cond
+        (empty? more) {:at at' :there? there? :found (get here k)}
+        there? (recur at' (get here k) more)
+        :else (refuse (str "there is no " (pr-str k)))))))
+
+(defn- append-to
+  "The vector xs with value added, a new one when xs is nil."
+  [{:keys [index kind path value]} xs at]
+  (when-not (or (nil? xs) (vector? xs))
+    (bad-patch! index kind path (str "there is no vector to append to " (place at))))
+  (conj (or xs []) value))
+
+(defn- without
+  "The data d without what is at the concrete path at."
+  [d at]
+  (let [k (peek at)
+        parent (pop at)
+        remove-key #(if (vector? %) (into (subvec % 0 k) (subvec % (inc k))) (dissoc % k))]
+    (if (seq parent) (update-in d parent remove-key) (remove-key d))))
 
 (defn- apply-op
-  "Data `d` after one patch operation: [:assoc path value], [:dissoc path]
-   or [:append path value], the path a vector of keys and indexes as
-   get-in reads them. :append adds to the vector at path, starting one
-   where nothing is."
-  [d op]
-  (when-not (and (vector? op) (keyword? (first op)))
-    (refuse! :kajero/bad-patch (str "a data patch operation is a vector starting with :assoc, :dissoc or :append, not " (pr-str op)) {:op op}))
-  (let [[kind path value] op
-        path (patch-path! path)
-        parent (butlast path)
-        container (if parent (get-in d parent) d)]
-    (when (and (sequential? container) (not (and (int? (last path)) (< -1 (last path) (inc (count container))))))
-      (refuse! :kajero/bad-patch (str "index " (pr-str (last path)) " is outside the vector at " (pr-str (vec parent))) {:op op}))
-    (when-not (or (nil? container) (map? container) (vector? container))
-      (refuse! :kajero/bad-patch (str "nothing to change inside " (pr-str (vec parent)) ": it is neither a map nor a vector") {:op op}))
-    (case kind
-      :assoc (do (when-not (= 3 (count op)) (refuse! :kajero/bad-patch ":assoc takes a path and a value" {:op op}))
-                 (if (vector? container)
-                   (if parent (assoc-in d parent (assoc container (last path) value)) (assoc container (last path) value))
-                   (assoc-in d path value)))
-      :dissoc (let [k (last path)
-                    removed (cond (map? container) (dissoc container k)
-                                  (and (vector? container) (< k (count container))) (into (subvec container 0 k) (subvec container (inc k)))
-                                  :else (refuse! :kajero/bad-patch (str "nothing at " (pr-str path) " to remove") {:op op}))]
-                (if parent (assoc-in d parent removed) removed))
-      :append (let [xs (get-in d path)]
-                (when-not (or (nil? xs) (vector? xs))
-                  (refuse! :kajero/bad-patch (str "the data at " (pr-str path) " is not a vector to append to") {:op op}))
-                (when-not (= 3 (count op)) (refuse! :kajero/bad-patch ":append takes a path and a value" {:op op}))
-                (assoc-in d path (conj (or xs []) value)))
-      (refuse! :kajero/bad-patch (str "unknown data patch operation " (pr-str kind) "; use :assoc, :dissoc or :append") {:op op}))))
+  "The data d after one operation as parse-op returns it."
+  [d {:keys [index kind path value] :as op}]
+  (if (empty? path)
+    (append-to op d [])
+    (let [{:keys [at there? found]} (locate op d)]
+      (case kind
+        :assoc (assoc-in d at value)
+        :append (assoc-in d at (append-to op found at))
+        :dissoc (if there?
+                  (without d at)
+                  (bad-patch! index kind path (str "there is nothing to remove " (place at))))))))
 
 (defn patch-data
-  "Data `d` after the operations of `patch`, a vector of them, in order."
+  "Data `d` after the operations of `patch`, a vector of them, in order:
+   [:assoc path value] sets, [:dissoc path] removes and [:append path value]
+   adds to the vector at path, starting one where nothing is. A path is a
+   vector of keys and indexes; where the data holds a vector, a map in the
+   path names the one row that has all its pairs. The empty path, which only
+   :append takes, is the data itself. An operation that does not fit the
+   data is refused as :kajero/bad-patch."
   [d patch]
   (when-not (vector? patch)
     (refuse! :kajero/bad-patch "a data patch is a vector of operations" {}))
-  (reduce apply-op d patch))
+  ;; every operation is parsed before the first one applies, so a malformed
+  ;; one is named whatever the data holds
+  (reduce apply-op d (vec (map-indexed parse-op patch))))
 
 (defn edit-body
-  "Body `b` after `edits`, each {:old text :new text} replacing the one
-   place `old` occurs, in order, and then `append` added at the end."
+  "Body `b` after `edits`, a vector of {:old text :new text} each replacing
+   the one place `old` occurs, in order, and then the text `append` added at
+   the end. Anything else is refused as :kajero/bad-edit."
   [b edits append]
+  (when-not (vector? edits)
+    (refuse! :kajero/bad-edit "body edits are a vector of {:old text :new text}" {}))
+  (when-not (every? #(and (map? %) (string? (:old %)) (seq (:old %)) (string? (:new %))) edits)
+    (refuse! :kajero/bad-edit "a body edit takes the text to replace, which is not empty, and the new text, both strings" {}))
+  (when-not (string? append)
+    (refuse! :kajero/bad-edit "the text to append to the body is a string" {}))
   (str (reduce (fn [b {:keys [old new]}]
-                 (let [i (when (seq old) (str/index-of b old))]
+                 (let [i (str/index-of b old)]
                    (cond
                      (nil? i) (refuse! :kajero/bad-edit "a body edit's old text does not occur in the body" {:old old})
                      (str/index-of b old (inc i)) (refuse! :kajero/bad-edit "a body edit's old text occurs more than once; include more of the text around it" {:old old})
@@ -1635,20 +1721,21 @@
    Instead of whole :data and :body a revision may carry a change to the
    current ones: :data-patch, operations for patch-data, and :body-edits
    and :body-append for edit-body. Each refuses its whole counterpart, so
-   one revision says one thing about each field."
-  [nb id {:keys [base bases title body labels evidence actor key data-patch body-edits body-append] for-actor :for :as opts}]
+   one revision says one thing about each field. A partial change counts as
+   given when its key is there, so an explicit nil is refused as a misfit."
+  [nb id {:keys [base bases title body labels evidence actor key data-patch] for-actor :for :as opts}]
   (check-actor! actor)
-  (when (and (contains? opts :data) (some? data-patch))
+  (when (and (contains? opts :data) (contains? opts :data-patch))
     (refuse! :kajero/bad-patch "a revision takes either whole data or a data patch, not both" {:entry id}))
-  (when (and (some? body) (or (seq body-edits) (some? body-append)))
+  (when (and (some? body) (or (contains? opts :body-edits) (contains? opts :body-append)))
     (refuse! :kajero/bad-edit "a revision takes either a whole body or body edits, not both" {:entry id}))
   (check-evidence! nb (evidence-list evidence))
   (let [{cur :cur cur-hash :base next-seq :seq joined :bases} (builds-on! nb id base bases)
         data (cond (contains? opts :data) (:data opts)
-                   (some? data-patch) (patch-data (:data cur) data-patch)
+                   (contains? opts :data-patch) (patch-data (:data cur) data-patch)
                    :else (:data cur))
-        body (if (or (seq body-edits) (some? body-append))
-               (edit-body (:body cur) body-edits body-append)
+        body (if (or (contains? opts :body-edits) (contains? opts :body-append))
+               (edit-body (:body cur) (get opts :body-edits []) (get opts :body-append ""))
                (or body (:body cur)))
         base-rec (cond-> (attributed {:entry id :seq next-seq :base cur-hash
                                       :title (or title (:title cur)) :body body

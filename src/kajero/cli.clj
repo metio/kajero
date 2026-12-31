@@ -84,6 +84,9 @@
    stdin after parsing (`one`), so briko.cli sees it as an ordinary value."
   {:body {:name :body :ref "B"}
    :data {:name :data :ref "EDN"}
+   :data-patch {:name :data-patch :ref "EDN"}
+   :body-edits {:name :body-edits :ref "EDN"}
+   :body-append {:name :body-append :ref "TEXT"}
    :label {:name :label :ref "K=V" :repeat? true}
    :evidence {:name :evidence :ref "E" :repeat? true}
    :base {:name :base :ref "REV"}
@@ -119,9 +122,10 @@
    {:path ["labels"] :max-args 0 :options [] :desc "labels in use, with counts"}
    {:path ["write"] :args "TITLE" :max-args 1 :options [:body :data :label :evidence]
     :desc "a new entry; it needs at least one --label"}
-   {:path ["revise"] :args "ID" :max-args 1 :options [:base :bases :title :body :data :label :evidence]
+   {:path ["revise"] :args "ID" :max-args 1 :options [:base :bases :title :body :body-edits :body-append :data :data-patch :label :evidence]
     :desc (str "a new revision of an entry; --base names its current revision, and for a forked entry"
-               " --bases names every head, once each")}
+               " --bases names every head, once each; --data-patch, --body-edits and --body-append"
+               " change part of the current data or body")}
    {:path ["observe"] :args "ID held|failed|missed" :max-args 2 :options [:revision :selector :evidence]
     :desc "held or failed needs --evidence; missed needs --selector, the search that did not find the entry"}
    {:path ["observe-many"] :args "[FILE]" :max-args 1 :options []
@@ -198,7 +202,7 @@
    usage shows each command's synopsis."
   {:usage "kajero <command> [args]"
    :commands (mapv (fn [c] {:name (str/join "." (:path c)) :usage (synopsis c) :desc (:desc c)}) commands)
-   :notes (str "A value of - for --body, --data or another text option reads it from stdin; a value"
+   :notes (str "A value of - for --body, --data or another text option reads it from stdin, for one option at most; a value"
                " that starts with - is written --name=-value. Data is EDN; an entry labelled kind=schema holds"
                " a malli schema, and schema=ID checks data against one. An entry labelled kind=migration holds"
                " {:from SCHEMA :to SCHEMA :steps [...]}.")})
@@ -241,7 +245,9 @@
   "[command positional {option value}] read from args, the command's
    options parsed by briko.cli: an unknown option, a repeated one other
    than --label and --evidence, one without a value and more positionals
-   than the command takes are refused with the command's usage line."
+   than the command takes are refused with the command's usage line. So is
+   a second option whose value is -, because the first one read leaves
+   nothing on stdin for it."
   [args]
   (let [[command more] (command-of args)
         refuse #(throw (ex-info (str % "\nusage: kajero " (synopsis command)) {:reason :kajero/usage}))
@@ -250,6 +256,10 @@
     (when (and (:max-args command) (< (:max-args command) (count pos)))
       (refuse (str "kajero " (str/join " " (:path command)) " takes at most " (:max-args command)
                    " argument" (when (not= 1 (:max-args command)) "s"))))
+    (let [from-stdin (filter #(= "-" (get flags %)) (:options command))]
+      (when (next from-stdin)
+        (refuse (str "only one option may read stdin through -, not "
+                     (str/join " and " (map #(str "--" (name %)) from-stdin))))))
     [command pos flags]))
 
 (defn- env
@@ -272,6 +282,15 @@
   "{:data …} read from the EDN of --data, or nil without it."
   [flags]
   (when (contains? flags :data) {:data (data/read-edn (one flags :data))}))
+
+(defn- partial-of
+  "The partial changes of a revision the flags carry, as k/revise! takes
+   them: :data-patch and :body-edits read from EDN, :body-append as text."
+  [flags]
+  (cond-> {}
+    (contains? flags :data-patch) (assoc :data-patch (data/read-edn (one flags :data-patch)))
+    (contains? flags :body-edits) (assoc :body-edits (data/read-edn (one flags :body-edits)))
+    (contains? flags :body-append) (assoc :body-append (one flags :body-append))))
 
 (defn- writer
   "The writer KAJERO_ACTOR and KAJERO_KEY name: :key is the path of an
@@ -584,7 +603,8 @@
                                                         :title (one flags :title)
                                                         :body (one flags :body) :labels (labels-of flags)
                                                         :evidence (get flags :evidence)}
-                                              (data-of flags)))
+                                              (data-of flags)
+                                              (partial-of flags)))
     "observe" (k/observe! nb (first pos) (merge (writer) {:outcome (second pos) :revision (one flags :revision)
                                                           :evidence (get flags :evidence)
                                                           :selector (one flags :selector)}))

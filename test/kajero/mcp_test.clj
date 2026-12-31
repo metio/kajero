@@ -717,6 +717,26 @@
       (is (= "bad-patch" (get-in (revise {:base (current) :data_patch_edn "[[:append [:hosts 0] 1]]"}) [:value "refused"])))
       (is (= "bad-patch" (get-in (revise {:base (current) :data_patch_edn "[[:frob [:a] 1]]"}) [:value "refused"]))))))
 
+(deftest rows-are-patched-by-what-a-search-returned
+  (let [nb (notebook)
+        {{:strs [entry]} :value} (call nb "kajero_write" {:title "Hub" :labels {"kind" "fact"}
+                                                          :data_edn "[{:id \"q1\" :status \"open\"} {:id \"q2\" :status \"open\"}]"})
+        found (fn [selector] (get-in (call nb "kajero_search" {:selector selector}) [:value "entries" 0]))
+        patch (fn [base ops] (call nb "kajero_revise" {:entry entry :base base :data_patch_edn (pr-str ops)}))
+        data #(get-in (call nb "kajero_get" {:entry entry}) [:value "data_edn"])
+        {:strs [revision rows]} (found "data:id=q2")
+        id (get (first rows) "id")]
+    (is (= "q2" id))
+    (is (false? (:error? (patch revision [[:assoc [{:id id} :status] "done"] [:append [] {:id "q3"}]]))))
+    (is (= "[{:id \"q1\", :status \"open\"} {:id \"q2\", :status \"done\"} {:id \"q3\"}]" (data)))
+    (is (false? (:error? (patch (get (found "data:id=q1") "revision") [[:dissoc [{:id "q1"}]]]))))
+    (is (= "[{:id \"q2\", :status \"done\"} {:id \"q3\"}]" (data)))
+    (testing "a patch that does not fit is a refusal and writes nothing"
+      (let [current (get (found "data:id=q2") "revision")]
+        (doseq [op [[:assoc [{:id "q9"} :status] "x"] [:assoc [7 :status] "x"] [:assoc [:id :status] "x"]]]
+          (is (= "bad-patch" (get-in (patch current [op]) [:value "refused"])) (pr-str op)))
+        (is (= current (get (found "data:id=q2") "revision")))))))
+
 (deftest a-busy-notebook-refuses-with-retry-after
   (let [budget (scans/budget {:permits 1 :wait-ms 0})
         nb (assoc (notebook) :scans budget)]
