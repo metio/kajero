@@ -2,11 +2,14 @@
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
 (ns kajero.verify-test
   (:require [briko.ssh-sign :as sign]
+            [clojure.java.shell :as sh]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [kajero.record :as record]
             [kajero.test-keys :as keys]
             [kajero.test-temp :as temp]
-            [kajero.verify :as verify]))
+            [kajero.verify :as verify])
+  (:import (java.time Instant)))
 
 (use-fixtures :each temp/each)
 
@@ -186,10 +189,10 @@
    message and signature, so concurrent callers overlap."
   [actors]
   (let [calls (atom {})]
-    [(verify/verifier actors {:check (fn [reg ^bytes message ^bytes sig actor]
+    [(verify/verifier actors {:check (fn [reg ^bytes message ^bytes sig actor at]
                                        (swap! calls update [(vec message) (vec sig)] (fnil inc 0))
                                        (Thread/sleep 20)
-                                       (verify/check-signature reg message sig actor))})
+                                       (verify/check-signature reg message sig actor at))})
      calls]))
 
 (deftest concurrent-verdicts-check-each-record-once
@@ -258,3 +261,103 @@
       (is (= 60 (verify/warm! warmed records)))
       (is (= serial (mapv #(verify/verdict warmed %) records)))
       (is (= #{:verified :unsigned :bad-signature} (set (map :signature serial)))))))
+
+;; ------------------------------------------------------ validity windows
+
+(defn- windowed
+  "The actors file at `actors` rewritten to `lines`, [actor key options]."
+  [actors & lines]
+  (spit actors (str/join (for [[actor key options] lines]
+                           (str actor " " options " " (str/trim (slurp (str key ".pub"))) "\n"))))
+  actors)
+
+(def ^:private until-noon "namespaces=\"kajero\",valid-before=\"20261126120000Z\"")
+
+(defn- rsa-key
+  "A fresh RSA private key file, a type only ssh-keygen judges."
+  []
+  (let [f (str (temp/temp-dir) "/rsa")]
+    (is (zero? (:exit (sh/sh "ssh-keygen" "-q" "-t" "rsa" "-b" "2048" "-N" "" "-f" f))))
+    f))
+
+(deftest a-record-is-judged-at-the-time-it-names
+  (when-let [{ed :key :keys [actors]} (keys/keypair "claude")]
+    (doseq [[kind key] {"ed25519" ed "rsa" (rsa-key)}]
+      (testing kind
+        (windowed actors ["claude" key until-noon])
+        (let [v (verify/verifier actors)
+              at #(state v (signed key (assoc rec :at %)))]
+          (is (= :verified (at "2026-11-26T11:59:59Z")))
+          (is (= :verified (at "2026-11-26T12:00:00Z")) "the bound is inclusive")
+          (is (= :verified (at "2026-11-26T12:00:00.999Z")) "and judged to the second")
+          (is (= :bad-signature (at "2026-11-26T12:00:01Z"))))))
+    (testing "valid-after"
+      (windowed actors ["claude" ed "namespaces=\"kajero\",valid-after=\"20261126120000Z\""])
+      (let [v (verify/verifier actors)]
+        (is (= :bad-signature (state v (signed ed (assoc rec :at "2026-11-26T11:59:59Z")))))
+        (is (= :verified (state v (signed ed (assoc rec :at "2026-11-26T12:00:00Z")))))))
+    (testing "the bytes clojure.main's thread printed"
+      (windowed actors ["claude" ed until-noon])
+      (let [v (verify/verifier actors)]
+        (is (= {:signature :verified :form :legacy} (verify/verdict v (legacy-signed ed rec))))
+        (is (= :bad-signature (state v (legacy-signed ed (assoc rec :at "2026-11-27T00:00:00Z")))))))))
+
+(deftest a-record-without-a-time-to-judge-at-is-a-bad-signature
+  (when-let [{:keys [key actors]} (keys/keypair "claude")]
+    (let [[v calls] (counting actors)
+          times [nil 5 "" "yesterday" "2026-11-26" "1970-01-01T00:00:00Z" "+10000-01-01T00:00:00Z"]
+          bad (mapv #(signed key (assoc rec :at %)) times)
+          good (signed key rec)]
+      (doseq [r (conj bad (signed key (dissoc rec :at)))]
+        (is (= :bad-signature (state v r)) (pr-str (:at r))))
+      (is (zero? @calls) "no time stands in for the one that is missing")
+      (is (= [:bad-signature :verified]
+             (distinct (map (comp :signature second)
+                            (verify/judge-all v (verify/registry v) (conj bad good) nil))))
+          "and judging many records at once goes on"))))
+
+(deftest verdicts-are-seeded-only-without-a-window
+  (when-let [{:keys [key actors]} (keys/keypair "claude")]
+    (let [r (signed key rec)
+          leaf {:hash (record/hash-of r) :sig (record/sha256 (:sig r)) :verdict "verified:canonical"}
+          seeded (fn [] (let [reg (verify/registry (verify/verifier actors))]
+                          (verify/seed! reg (:digest reg) [leaf])))]
+      (is (= 1 (seeded)))
+      (windowed actors ["claude" key until-noon])
+      (is (zero? (seeded)))
+      (windowed actors ["claude" key "namespaces=\"kajero\""] ["seb" (keys/key-file) "valid-after=\"20260101Z\""])
+      (is (zero? (seeded)) "whoever's line has it"))))
+
+(deftest a-signer-is-retired-when-no-line-grants-its-key-for-good
+  (when-let [{:keys [key actors]} (keys/keypair "claude")]
+    (let [r (signed key rec)
+          retired (fn [v r] (verify/retired-signer v (verify/registry v) r (verify/verdict v r)))
+          fresh #(retired (verify/verifier actors) r)]
+      (is (nil? (fresh)) "a key without an end")
+      (windowed actors ["claude" key until-noon])
+      (is (= {:actor "claude" :at (Instant/parse (:at rec))} (dissoc (fresh) :key :sample)))
+      (let [v (verify/verifier actors)]
+        (is (some? (retired v (legacy-signed key rec))))
+        (is (nil? (retired v rec)) "an unsigned record")
+        (is (nil? (retired v (assoc r :body "changed"))) "a signature that does not verify"))
+      (windowed actors ["claude" key until-noon] ["claude" key "namespaces=\"kajero\""])
+      (is (nil? (fresh)) "a second line grants it without an end")
+      (windowed actors ["claude" key until-noon] ["claude" key "namespaces=\"tik-event\""])
+      (is (some? (fresh)) "a second line for another namespace does not")
+      (windowed actors ["claude" key until-noon] ["seb" key "namespaces=\"kajero\""])
+      (is (some? (fresh)) "nor does another actor's"))))
+
+(deftest a-grant-is-asked-once-per-instant
+  (when-let [{:keys [key actors]} (keys/keypair "claude")]
+    (windowed actors ["claude" key until-noon])
+    (let [[v calls] (counting actors)
+          r (signed key rec)
+          reg (verify/registry v)
+          signer (verify/retired-signer v reg r (verify/verdict v reg r nil))
+          asked #(verify/granted-at? v reg signer (Instant/parse %))]
+      (is (= [until-noon] (map #(str "namespaces=\"kajero\",valid-before=\"" % "\"") (verify/valid-before reg "claude" (:key signer)))))
+      (reset! calls 0)
+      (dotimes [_ 3]
+        (is (true? (asked "2026-11-26T12:00:00.500Z")))
+        (is (false? (asked "2026-11-26T12:00:01Z"))))
+      (is (= 2 @calls)))))

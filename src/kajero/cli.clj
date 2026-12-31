@@ -27,7 +27,9 @@
                      where retained anchors live and the witnesses file
                      that pins the witness keys - see kajero.anchor;
                      `anchor make` copies the latest checkpoint valid
-                     under KAJERO_CHECKPOINT_PUBKEY into a new anchor
+                     under KAJERO_CHECKPOINT_PUBKEY into a new anchor;
+                     the notebook commands compare the records of retired
+                     keys with the anchors - see kajero.cutover
      KAJERO_RECHECKS the EDN file configuring the re-checks entries may name
                      (see kajero.recheck.config); `recheck run` runs the
                      due ones as its actor, and writes come back with a
@@ -429,17 +431,20 @@
    store, and the coverage of its latest checkpoint, with the reasons it
    fails under :checkpoint :failures - see checkpoint-failures. A
    checkpoint key is pinned when the notebook was opened with checkpoint
-   settings."
+   settings. Records of retired keys that no anchor vouches for are
+   reported under :backdating and fail nothing, since one synced late reads
+   as one dated back - see kajero.core/backdating."
   [nb]
   (let [s (index/inner (:store nb))
         checked (layout/check s (verify/verifier (:actors nb)))
         ck (k/checkpoint-status nb)
         failures (checkpoint-failures ck (some? (:checkpoints nb)))
-        report (assoc checked :checkpoint
-                      (cond-> (select-keys ck [:enabled? :records :covered :missing :root :latest :warnings])
-                        (and (int? (:records ck)) (int? (:covered ck)))
-                        (assoc :uncovered (- (long (:records ck)) (long (:covered ck))))
-                        (seq failures) (assoc :failures failures)))]
+        report (cond-> (assoc checked :checkpoint
+                              (cond-> (select-keys ck [:enabled? :records :covered :missing :root :latest :warnings])
+                                (and (int? (:records ck)) (int? (:covered ck)))
+                                (assoc :uncovered (- (long (:records ck)) (long (:covered ck))))
+                                (seq failures) (assoc :failures failures)))
+                 (:backdating ck) (assoc :backdating (:backdating ck)))]
     (exit-unless report (and (zero? (long (:problems checked)))
                              (zero? (long (get-in checked [:signatures :bad-signature] 0)))
                              (empty? failures)))))
@@ -615,7 +620,8 @@
                               ;; reading checkpoints needs no signing key, and
                               ;; only KAJERO_CHECKPOINT_PUBKEY pins the key they
                               ;; are read under
-                              :checkpoint (checkpoint/settings #(when-not (= "KAJERO_CHECKPOINT_KEY" %) (env %)) store)))]
+                              :checkpoint (checkpoint/settings #(when-not (= "KAJERO_CHECKPOINT_KEY" %) (env %)) store)
+                              :anchors (anchor/settings env store)))]
     (try (let [r (run-notebook nb parsed)]
            (print (kp/pretty r))
            (flush)

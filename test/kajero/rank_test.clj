@@ -23,7 +23,7 @@
   (is (= ["ingress" "nginx"] (select/text-terms "ingress ~nginx")))
   (is (= ["nginx"] (select/text-terms "label:system=dns not ~legacy nginx not disputed")))
   (is (= ["JumpHost"] (select/text-terms "~JumpHost")) "as typed")
-  (is (= [] (select/text-terms "label:kind actor=seb ticket=x disputed stale unsigned superseded retired outdated-schema")))
+  (is (= [] (select/text-terms "label:kind actor=seb ticket=x disputed stale unsigned superseded retired outdated-schema missing-records unanchored")))
   (is (= [] (select/text-terms "")))
   (is (= [] (select/text-terms nil))))
 

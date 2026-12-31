@@ -156,6 +156,15 @@
       (is (= {:refused :key-not-granted :id (:id a) :actor "agent-a"} (auth (bearer (:token a)))))
       (is (= "agent-b" (get-in (auth (bearer (:token b))) [:writer :actor]))))))
 
+(deftest a-token-of-a-retired-key-is-refused
+  (when-let [s (setup)]
+    (let [a (issue! s "agent-a" (:ka s))
+          auth (authenticator s)]
+      (is (some? (:writer (auth (bearer (:token a))))))
+      (spit (:actors s) (str (str/replace (keys/actors-line "agent-a" (:ka s)) "\"kajero\"" "\"kajero\",valid-before=\"20260101000000Z\"") "\n"))
+      (is (= :key-not-granted (:refused (auth (bearer (:token a))))))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"does not grant" (issue! s "agent-a" (:ka s)))))))
+
 (deftest an-unreadable-store-admits-no-token-but-the-legacy-one
   (when-let [s (setup)]
     (let [a (issue! s "agent-a" (:ka s))

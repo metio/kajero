@@ -573,6 +573,7 @@ the same:
 | `:signing` | `KAJERO_SIGNING` |
 | `:tik-root`, `:evidence` | `KAJERO_TIK_ROOT`, `KAJERO_EVIDENCE` |
 | `:checkpoint-key`, `:checkpoint-pubkey`, `:checkpoint-dir`, `:checkpoint-interval`, `:checkpoint-writes`, `:checkpoint-keep` | `KAJERO_CHECKPOINT_*` |
+| `:anchor-dir`, `:anchor-witnesses` | `KAJERO_ANCHOR_DIR`, `KAJERO_ANCHOR_WITNESSES` |
 | `:actor`, `:key` | `KAJERO_ACTOR`, `KAJERO_KEY`, the pages' writer |
 | `:mcp-tokens` | `KAJERO_MCP_TOKENS` |
 | `:mcp-actor`, `:mcp-key` | `KAJERO_MCP_ACTOR`, `KAJERO_MCP_KEY`, who signs the skill manifest |
@@ -590,10 +591,11 @@ single token of `KAJERO_MCP_TOKEN_FILE` has no place on a server of several
 notebooks: there every token is a per-agent token in one notebook's token
 store.
 
-Each notebook keeps its own store, actors file, token store, usage counts
-and checkpoints, and the server keeps its index, its caches, its rate limits
-and its metrics registry apart. The file is refused when two notebooks would
-share any of those files, when one lies inside another notebook's directory,
+Each notebook keeps its own store, actors file, token store, usage counts,
+checkpoints and anchors, and the server keeps its index, its caches, its
+rate limits and its metrics registry apart. Notebooks may share a witnesses
+file. The configuration file is refused when two notebooks would share any
+other of those files, when one lies inside another notebook's directory,
 or when two names are links to one file. The file decides which directories
 the server reads and writes, so it must belong to the service user, and
 neither it nor its directory may be writable by anybody else.
@@ -836,7 +838,7 @@ Every variable kajero reads, and where it is described:
 | `KAJERO_EVIDENCE` | | [Git commits and digest-pinned URLs as evidence](#git-commits-and-digest-pinned-urls-as-evidence) |
 | `KAJERO_RECHECKS` | | [Re-checks](#re-checks) |
 | `KAJERO_CHECKPOINT_KEY`, `KAJERO_CHECKPOINT_PUBKEY`, `KAJERO_CHECKPOINT_DIR`, `KAJERO_CHECKPOINT_INTERVAL`, `KAJERO_CHECKPOINT_WRITES`, `KAJERO_CHECKPOINT_KEEP` | | [Signed checkpoints](#signed-checkpoints) |
-| `KAJERO_ANCHOR_DIR`, `KAJERO_ANCHOR_WITNESSES` | | [Retained anchors](#retained-anchors) |
+| `KAJERO_ANCHOR_DIR`, `KAJERO_ANCHOR_WITNESSES` | | [Retained anchors](#retained-anchors), [Retiring a signing key](#retiring-a-signing-key) |
 
 ### Upgrades
 
@@ -1222,9 +1224,9 @@ record that can not be read names no entry and refuses it as before.
 Retired entries travel only with a selector that names `retired`, so a
 split that keeps them runs a second sync with `retired` added. The report
 carries how many entries were picked as `:selected`. A selector can not use
-`never-returned`, `returned-unopened` or `missing-records`, since the usage
-counts and checkpoints they read belong to a running notebook, not to its
-records.
+`never-returned`, `returned-unopened`, `missing-records` or `unanchored`,
+since the usage counts, checkpoints and anchors they read belong to a
+running notebook, not to its records.
 
 A flat-file notebook in git also replicates with `git pull` and `git push`,
 since two copies never write the same file with different bytes.
@@ -1375,7 +1377,10 @@ word alone; `kajero_checkpoint` and the home page say the notebook is
 warming up, missing records are pending, a `missing-records` search is
 refused (HTTP 503 on the pages), and no checkpoint is signed, at shutdown
 neither. Records written meanwhile join the tree before the warm-up ends. A record edited in place has another hash and is judged again. A
-changed actors file invalidates every checkpoint's verdicts. A checkpoint
+changed actors file invalidates every checkpoint's verdicts, and while a
+line of the actors file has `valid-before` or `valid-after` no verdict is
+taken from a checkpoint: every start judges every signature again, in the
+background. A checkpoint
 whose signature, format or digests do not hold is ignored whole, with a
 warning, and nothing of it is used.
 
@@ -1455,7 +1460,68 @@ signature from every pinned witness.
 A witness key that the actors file also names for a record signer pins
 nothing, and neither does a key named on two lines. Anchors sit beside the
 store, like checkpoints, so neither a sync nor a backup carries them; keep
-them, and publish each digest the day it is made.
+them, and publish each digest the day it is made. The server and the
+notebook commands read both variables too, once a key is retired.
+
+## Retiring a signing key
+
+A signature is judged at the time its record names. An actor's OpenSSH key
+therefore ends with `valid-before` on its line of the actors file: the
+records dated up to that second keep verifying, later ones read as
+`bad-signature`, and the key signs no new record and opens no token.
+
+Whoever kept a copy of the key can still sign a record and date it before
+the end. The anchor made right after the key ended, its cutover anchor,
+tells such a record from the honest ones: `kajero checkpoint`,
+`kajero_checkpoint`, `kajero store verify` and the home page list under
+`:backdating` every verified record of a retired key that the cutover anchor
+does not hold, and the selector term `unanchored` picks their entries.
+
+1. Turn on [signed checkpoints](#signed-checkpoints) and set
+   `KAJERO_ANCHOR_WITNESSES`.
+2. Upgrade every kajero that reads the notebook or syncs with it. An older
+   one reads every record of a key with an end as `bad-signature`.
+3. Stop the actor's writer, sync its last records in and destroy the key.
+4. Write the end on the key's line, in full, in UTC and not in the future:
+
+   ```
+   claude namespaces="kajero",valid-before="20261215093000Z" ssh-ed25519 AAAA...
+   ```
+
+   The check of a token's key remembers its answer until a file changes, so
+   an end in the future would pass unnoticed there.
+5. Restart the server.
+6. Wait until `kajero checkpoint` shows `:actors-match? true` and an `:at`
+   under `:latest` in a later second than the end. `anchor make` takes the
+   latest checkpoint, also one from before. If the checkpoint fell into the
+   very second of the end, write any record and wait for the next one.
+7. `kajero anchor make`, then `kajero anchor sign` with every witness key.
+8. `kajero checkpoint` shows the key as `:checked` under `:backdating`.
+
+The cutover anchor of a record is the first one whose checkpoint is later
+than the record's time and was signed when the actors file no longer granted
+the key. When that anchor or any before it is missing, damaged or lacks a
+witness's signature, `:state` is `:unknown` with the reason, and an
+`unanchored` search is refused: a later anchor may already hold a forgery,
+so it never takes the place. An unknown state never means that there are no
+such records.
+
+What the check can not show:
+
+- A forgery that was in the store when the cutover anchor's checkpoint was
+  signed. Each key shows its `:valid-before` and `:checkpoint-at`; the span
+  between them is when one could have slipped in, so keep it short.
+- Whether a listed record is forged. One written on another copy before the
+  end and synced after the cutover is listed too, so nothing fails because
+  of it: `store verify` keeps its exit status.
+- Anything on a copy without the anchors, which answers `:unknown`. Neither
+  a sync nor a backup carries them.
+
+A sync accepts a record dated back, since its signature verifies. A witness
+added later must sign every earlier anchor, or the answer becomes
+`:unknown`. Skill manifests are judged at the current time, so a manifest
+signed with a retired key no longer verifies. Composite keys take no
+`valid-before`.
 
 ## Selectors
 
@@ -1482,6 +1548,7 @@ label:system=calico label:kind not disputed ~apiservices
 | `retired` | that somebody retired |
 | `missed` | whose current revision a search missed: they need better titles or labels |
 | `missing-records` | with a record that the latest signed checkpoint held and the store no longer does |
+| `unanchored` | with a verified record of a [retired key](#retiring-a-signing-key) that the key's cutover anchor does not hold |
 | `coverage` | labelled `kind=coverage`: the records of questions asked |
 | `never-returned` | that no search returned since the counting began |
 | `never-returned=YYYY-MM-DD` | that no search returned on that day or later |
@@ -1680,7 +1747,9 @@ bb kajero recheck due                              # see Re-checks
 signature verdicts against `KAJERO_ACTORS`, every record whose name does not
 fit its content or whose signature does not verify, the forked entries, and
 how much of the store the latest checkpoint covers; it exits 1 on any
-problem, a bad signature or a missing record.
+problem, a bad signature or a missing record. It also lists the records of
+[retired keys](#retiring-a-signing-key) that may be dated back, which does
+not change its exit status.
 
 `observe-many` records one observation per item and judges each on its own:
 the result lists the observation and new standing of each recorded item and
@@ -1881,6 +1950,13 @@ and ignores `KAJERO_CHECKPOINT_KEY`, which on its own used to turn its
 checkpoints off with a warning. `kajero sync` to object storage uploads up to 8 records at
 once (`KAJERO_S3_UPLOAD_PARALLELISM`); set it to 1 to upload one at a time
 as before.
+
+A signature is judged at its record's `:at`, so a signed record without one,
+or with one that is no instant, reads as `bad-signature`. kajero writes a
+time into every record; only a record another program made can lack it.
+Records signed with an RSA or ECDSA key are judged by the host's `ssh-keygen`,
+which must know the option `-Overify-time`; one that does not reads them all
+as `bad-signature`.
 
 `kajero serve` rate limits `/mcp` per actor and the pages as a whole by
 default (see [Rate limits](#rate-limits)). A client over a budget gets 429 or

@@ -13,9 +13,16 @@
                       file does not give to that actor, a changed body, an
                       actor removed from the file, or no actors file at all
 
+   A signature is judged at the time the record names as its :at, so a
+   key whose line ends with valid-before keeps vouching for the records
+   dated inside its window and for no later one. A signed record without
+   a time a signature can be judged at is :bad-signature; the wall clock
+   never stands in for it.
+
    A verdict is a pure function of the record, its signature and the text
-   of the actors file, so it is cached under [record hash, sha256 of the
-   signature, sha256 of the actors file]. Every judgement looks at the
+   of the actors file - :at is among the hashed bytes - so it is cached
+   under [record hash, sha256 of the signature, sha256 of the actors
+   file]. Every judgement looks at the
    actors file's status - its change time, which only the kernel sets,
    size, inode and modification time - and reads the file again when any
    of them moved; the text is kept in memory while its digest stays the
@@ -29,10 +36,13 @@
   (:require [briko.ssh-sign :as sign]
             [briko.sshsig :as sshsig]
             [clojure.java.io :as io]
+            [clojure.string :as str]
             [kajero.record :as record])
   (:import (java.nio.file Files LinkOption NoSuchFileException Path)
            (java.nio.file.attribute BasicFileAttributes)
-           (java.util ArrayList)
+           (java.time Instant)
+           (java.time.format DateTimeParseException)
+           (java.util ArrayList Base64)
            (java.util.concurrent ConcurrentHashMap)
            (java.util.function Consumer Function)))
 
@@ -41,19 +51,31 @@
    file whose text is `text` and whose path is `path`. Ed25519 is judged in
    process from the text; a key type briko.sshsig does not implement falls
    back to ssh-keygen over the file at `path`. An actor that is not a
-   non-blank string is nobody's signature, whatever the file grants."
-  [{:keys [text path]} ^bytes message ^bytes sig actor]
-  (if-not (record/principal? actor)
-    false
-    (let [verdict (sshsig/verify text message sig actor record/signature-namespace)]
-      (if (sshsig/unsupported? verdict)
-        (boolean (and path (true? (sign/verify-bytes path message sig actor record/signature-namespace))))
-        (true? verdict)))))
+   non-blank string is nobody's signature, whatever the file grants.
+   `verify-time`, a sshsig/verify-time?, is the instant a line's validity
+   window is judged at, the current time when it is nil or left out."
+  ([reg message sig actor] (check-signature reg message sig actor nil))
+  ([{:keys [text path]} ^bytes message ^bytes sig actor verify-time]
+   (if-not (record/principal? actor)
+     false
+     (let [opts (when verify-time {:verify-time verify-time})
+           verdict (sshsig/verify text message sig actor record/signature-namespace opts)]
+       (if (sshsig/unsupported? verdict)
+         (boolean (and path (true? (sign/verify-bytes path message sig actor record/signature-namespace opts))))
+         (true? verdict))))))
+
+(defn record-time
+  "The Instant the record names as its :at, or nil when that is no text of
+   an instant or none a signature can be judged at. Never throws."
+  ^Instant [{:keys [at]}]
+  (when (string? at)
+    (when-let [t (try (Instant/parse at) (catch DateTimeParseException _ nil))]
+      (when (sshsig/verify-time? t) t))))
 
 (defn verifier
   "A verifier of signatures against the actors file at `actors`, which may
-   be nil for a notebook without one. :check replaces check-signature,
-   for tests."
+   be nil for a notebook without one. :check replaces check-signature and
+   is called with all five of its arguments, for tests."
   ([actors] (verifier actors {}))
   ([actors {:keys [check] :or {check check-signature}}]
    {:path (some-> actors str)
@@ -79,19 +101,43 @@
   (try (Files/readAllBytes p)
        (catch NoSuchFileException _ nil)))
 
+(defn- signer-lines
+  "The lines of the actors file text `text` that name a key."
+  [text]
+  (keep sshsig/parse-signer-line (str/split-lines text)))
+
+(defn- option
+  "The value of the option `k` of a parsed line, or nil."
+  [line k]
+  (some (fn [[o v]] (when (= k o) v)) (:options line)))
+
+(defn- windows
+  "What the lines of the actors file say about validity: :windowed?,
+   whether any has a bound, and :bounded, the lines with valid-before."
+  [text]
+  (let [lines (signer-lines text)]
+    {:windowed? (boolean (some #(or (option % "valid-before") (option % "valid-after")) lines))
+     :bounded (filterv #(option % "valid-before") lines)}))
+
 (defn- load-registry
   [path ^Path p status previous]
   (when-let [b (read-actors p)]
     (let [digest (record/sha256 b)]
       (if (= digest (:digest previous))
         (assoc previous :status status)
-        {:path path :status status :digest digest :text (String. b "UTF-8")
-         :verdicts (ConcurrentHashMap.)}))))
+        (let [text (String. b "UTF-8")]
+          (merge {:path path :status status :digest digest :text text
+                  :verdicts (ConcurrentHashMap.)
+                  :samples (ConcurrentHashMap.) :grants (ConcurrentHashMap.)}
+                 (windows text)))))))
 
 (defn registry
-  "The actors file as it is now: {:path :text :digest :verdicts}, where
-   :verdicts is the cache of judgements made under that text. The text and
-   the cache are kept while the file's digest stays the same; nil when the
+  "The actors file as it is now: {:path :text :digest :verdicts :samples
+   :grants :windowed? :bounded}, where :verdicts is the cache of judgements
+   made under that text, :samples and :grants what `retired-signer` and
+   `granted-at?` remember, :windowed? whether any line has a validity
+   window and :bounded the parsed lines with valid-before. The text and the
+   caches are kept while the file's digest stays the same; nil when the
    verifier has no readable actors file."
   [{:keys [path registry]}]
   (when path
@@ -112,13 +158,16 @@
 
 (defn- judge
   [check reg rec ^bytes canonical ^bytes sig]
-  (let [actor (:actor rec)]
+  (let [actor (:actor rec)
+        at (record-time rec)]
     (cond
-      (and actor (check reg canonical sig actor))
+      (nil? at) {:signature :bad-signature}
+
+      (and actor (check reg canonical sig actor at))
       {:signature :verified :form :canonical}
 
       (when-let [legacy (and actor (record/legacy-bytes rec canonical))]
-        (check reg legacy sig actor))
+        (check reg legacy sig actor at))
       {:signature :verified :form :legacy}
 
       :else {:signature :bad-signature})))
@@ -147,8 +196,72 @@
                                  (apply [_ _]
                                    (judge check reg rec (or canonical (record/->bytes rec)) sig))))))))))
 
+(def ^:private end-of-time
+  "The latest instant a signature can be judged at."
+  (Instant/parse "9999-12-31T23:59:59Z"))
+
+(defn- fingerprint
+  "The public key bytes `b` as ssh-keygen -l prints them."
+  [^bytes b]
+  (str "SHA256:" (.encodeToString (.withoutPadding (Base64/getEncoder))
+                                  (.digest (java.security.MessageDigest/getInstance "SHA-256") b))))
+
+(defn- names-actor?
+  "Whether a parsed line may name `actor`. A pattern counts as naming
+   everybody: ssh-keygen matches patterns, and the signature check decides."
+  [actor line]
+  (boolean (some #(or (= actor %) (re-find #"[*?]" %)) (:principals line))))
+
+(defn valid-before
+  "The valid-before texts of the actors file's lines that bound the key
+   with the fingerprint `k` for `actor`, in file order."
+  [reg actor k]
+  (into [] (comp (filter #(and (names-actor? actor %) (= k (fingerprint (:blob %)))))
+                 (map #(option % "valid-before")))
+        (:bounded reg)))
+
+(defn granted-at?
+  "Whether the actors file of `reg` grants the key of `signer`, as
+   `retired-signer` returned it, to its actor at `instant`. A signature of
+   that key which verified at its record's time is judged again at
+   `instant`, so the answer is the one a record dated then would get;
+   remembered per actor, key and instant."
+  [{:keys [check]} reg {[message sig] :sample :keys [actor key]} ^Instant instant]
+  (let [^ConcurrentHashMap grants (:grants reg)
+        k [actor key instant]
+        held (.get grants k)]
+    (if (some? held)
+      held
+      (.computeIfAbsent grants k
+                        (reify Function
+                          (apply [_ _] (boolean (check reg message sig actor instant))))))))
+
+(defn retired-signer
+  "The signer {:actor :key :at :sample} of the record `rec` when its verdict under
+   `reg` is `verdict`, its signature verifies and its key is retired: a
+   line with valid-before names the actor, and the signature would not
+   verify at the end of time, so no other line grants the key without an
+   end. :key is the fingerprint of the key inside the signature, :at the
+   record's time and :sample the message and signature `granted-at?` judges
+   again, one pair shared by every record of the key. nil for every other
+   record."
+  [v reg rec verdict]
+  (let [actor (:actor rec)]
+    (when (and (= :verified (:signature verdict))
+               (some #(names-actor? actor %) (:bounded reg)))
+      (when-let [{:keys [public-key]} (some-> (sshsig/unarmor (String. ^bytes (:sig rec) "UTF-8")) sshsig/parse)]
+        (let [k (fingerprint public-key)
+              sample (.computeIfAbsent ^ConcurrentHashMap (:samples reg) [actor k]
+                                       (reify Function
+                                         (apply [_ _]
+                                           [(if (= :legacy (:form verdict)) (record/legacy-bytes rec) (record/->bytes rec))
+                                            (:sig rec)])))
+              signer {:actor actor :key k :at (record-time rec) :sample sample}]
+          (when-not (granted-at? v reg signer end-of-time)
+            signer))))))
+
 (defn verified?
-  "Whether the record's signature verifies now."
+  "Whether the record's signature verifies under the actors file read now."
   [v rec]
   (= :verified (:signature (verdict v rec))))
 
@@ -203,11 +316,13 @@
   "Remembers verdicts judged earlier under the actors file whose digest is
    `actors`, from `leaves` of {:hash :sig :verdict} with :sig the sha256 of
    the signature, so judging those records again is a cache hit. Nothing
-   is remembered unless `reg` is the registry of that same actors file, and
-   a verdict already judged in this process is kept. Leaves without a
-   signature need no judgement and are skipped. Returns the number taken."
+   is remembered unless `reg` is the registry of that same actors file, nor
+   while that file has a validity window: a leaf does not say at which time
+   its verdict was judged, and under a window the time decides. A verdict
+   already judged in this process is kept. Leaves without a signature need
+   no judgement and are skipped. Returns the number taken."
   [reg actors leaves]
-  (if-not (and reg actors (= actors (:digest reg)))
+  (if-not (and reg actors (= actors (:digest reg)) (not (:windowed? reg)))
     0
     (let [^ConcurrentHashMap cache (:verdicts reg)]
       (reduce (fn [n {:keys [hash sig verdict]}]

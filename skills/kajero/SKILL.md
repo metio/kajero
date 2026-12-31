@@ -166,7 +166,8 @@ verify against the actors file), `unverified` (either), `superseded`,
 `forked` (several heads, see Revising),
 `retired`, `missed` (entries a search missed), `missing-records` (a record
 of the entry that the latest signed checkpoint held is gone from the
-store), `coverage` (the records of questions asked), `never-returned` and
+store), `unanchored` (a record of the entry may be dated back, see
+below), `coverage` (the records of questions asked), `never-returned` and
 `returned-unopened` (see below), and `~text` (or a bare word) for title,
 body, labels and data. It is tik's `--where` grammar. Retired entries are
 left out unless the selector names `retired`.
@@ -247,9 +248,11 @@ the current revision wrong; `stale` means nobody confirmed it for longer
 than its kind allows; a high `held` count from several actors with recent
 dates is the strongest signal there is. An entry is a lead to verify, not a
 fact to repeat. Its `signature` says whether the current revision's
-signature verifies against the actors file now: `verified`, `unsigned`, or
+signature verifies against the actors file as it is now, judged at the time
+the revision names: `verified`, `unsigned`, or
 `bad-signature`, which means no registered actor vouches for those bytes -
-a foreign key, a body changed after signing, or an actor since removed.
+a foreign key, a body changed after signing, a date after the key ended, or
+an actor since removed.
 `signed?` is true only for `verified`.
 
 A record with `for` was written by a person logged in to the pages: its
@@ -269,6 +272,18 @@ starts, `kajero_checkpoint` may report its warm-up as `warming` and
 `missing` as `pending`, and a `missing-records` search is refused with
 `warming-up`: nothing is known about missing records yet, so ask again in a
 few seconds instead of reading the refusal as "none".
+
+Once a signing key was retired, `kajero_checkpoint` carries `backdating`:
+`unanchored-records` lists the verified records of that key which the anchor
+made at its retirement does not hold, and `unanchored` selects their
+entries. Such a record may have been signed later by somebody who kept the
+key and dated back, or it was written on another copy in time and synced
+late. It is a suspicion, not a bad signature: tell the user, and check what
+the entry says before relying on it. `state` `unknown` means the anchors can
+not tell, for the `reason` given, and an `unanchored` search is then refused
+with `cutover-unknown` (or `warming-up` right after the start). Report the
+reason; asking again changes nothing until the operator mends the anchors,
+and the refusal never means "none".
 
 ## Writing an entry
 
@@ -453,7 +468,7 @@ longer list is named under `truncated`, with its `total`, the number
 using a schema. The other tools answer within a bound of their own:
 `kajero_verify_citations` takes at most 100 citations and
 `kajero_observe_many` at most 500 observations, `kajero_checkpoint` lists
-at most 100 missing records with their count, `kajero_rechecks` lists the
+at most 100 missing and 100 unanchored records with their counts, `kajero_rechecks` lists the
 checks the operator configured, and every other write answers about the
 one record it wrote. A migration that writes answers one short row per
 entry it converted, since it converts all of them in one call.

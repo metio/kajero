@@ -52,7 +52,7 @@
             [kajero.checkpoint :as checkpoint]
             [kajero.merkle :as merkle]
             [kajero.record :as record])
-  (:import (java.io File)
+  (:import (java.io File IOException)
            (java.nio.charset StandardCharsets)
            (java.nio.file Files)
            (java.time Instant ZoneOffset)
@@ -280,23 +280,33 @@
           [fingerprint
            (cond
              (not (.isFile side)) :missing
-             (composite/verify scheme public-key context b (read-bytes side)) :verified
+             (some->> (try (read-bytes side) (catch IOException _ nil))
+                      (composite/verify scheme public-key context b)) :verified
              :else :bad-signature)])))
 
-(defn verify-dir
-  "Every anchor in `dir` judged against `witnesses`, oldest first:
-   [{:file :digest :root :at :anchored :previous :signatures :problems}].
-   :problems is empty when the anchor is valid, names the digest of the
-   anchor before it as its predecessor (nil for the first) and carries a
-   verifying signature of every witness. With no witness pinned, every
-   anchor has a problem, as nothing vouches for it."
+(defn- held
+  "The records an anchor holds, or carries as missing: record hash to the
+   set of the signature digests it holds the record under, nil among them
+   for an unsigned one."
+  [{:keys [leaves missing-leaves]}]
+  (reduce (fn [m {:keys [hash sig]}] (update m hash (fnil conj #{}) sig))
+          {}
+          (concat leaves missing-leaves)))
+
+(defn judged-dir
+  "Every anchor in `dir` judged against `witnesses`, oldest first, as
+   `verify-dir` answers it, each readable one with its records under :held:
+   a map of record hash to the set of signature digests it holds the record
+   under."
   [dir witnesses]
   (loop [[^File f & more] (anchor-files dir) prev-digest nil out []]
     (if (nil? f)
       out
-      (let [b (read-bytes f)
-            d (digest b)
-            {:keys [header error]} (read-anchor b)
+      (let [[b unreadable] (try [(read-bytes f) nil]
+                                (catch IOException e
+                                  [nil (str "unreadable: " (.getSimpleName (class e)))]))
+            d (some-> b digest)
+            {:keys [header error] :as anchor} (if b (read-anchor b) {:error unreadable})
             sigs (if error {} (judge-one witnesses f b))
             problems (cond-> []
                        error (conj error)
@@ -307,6 +317,20 @@
                        :always (into (for [[fpr v] sigs :when (not= :verified v)]
                                        (str "the signature of witness " fpr
                                             (if (= :missing v) " is missing" " does not verify")))))]
-        (recur more d (conj out (cond-> {:file (.getName f) :digest d
-                                         :signatures sigs :problems problems}
-                                  header (merge (select-keys header [:root :at :anchored :previous])))))))))
+        (recur more d (conj out (cond-> {:file (.getName f) :signatures sigs :problems problems}
+                                  d (assoc :digest d)
+                                  header (merge (select-keys header [:root :at :anchored :previous])
+                                                {:held (held anchor)}))))))))
+
+(defn verify-dir
+  "Every anchor in `dir` judged against `witnesses`, oldest first:
+   [{:file :digest :root :at :anchored :previous :signatures :problems}].
+   :problems is empty when the anchor is valid, names the digest of the
+   anchor before it as its predecessor (nil for the first) and carries a
+   verifying signature of every witness. With no witness pinned, every
+   anchor has a problem, as nothing vouches for it. An anchor file that
+   can not be read has that problem and no :digest, so the anchor after it
+   names a wrong predecessor too; a signature that can not be read is one
+   that does not verify."
+  [dir witnesses]
+  (mapv #(dissoc % :held) (judged-dir dir witnesses)))

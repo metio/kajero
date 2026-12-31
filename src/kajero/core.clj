@@ -12,6 +12,7 @@
   (:require [clojure.string :as str]
             [kajero.checkpoint :as checkpoint]
             [kajero.cite :as cite]
+            [kajero.cutover :as cutover]
             [kajero.data :as data]
             [kajero.log :as log]
             [kajero.data-query :as dq]
@@ -63,13 +64,20 @@
   "The Merkle leaves of records, for the index - see kajero.index/indexed:
    every record judged under one reading of the actors file, in parallel,
    so a verdict a checkpoint seeded is a cache hit and only the others are
-   checked."
+   checked. The leaf of a record signed with a retired key carries its
+   signer (kajero.verify/retired-signer) as the metadata
+   :kajero.cutover/signer, which no digest covers."
   [dc verifier]
   (fn [records]
     (let [reg (verify/registry verifier)
           judged (verify/judge-all verifier reg (map second records) #(derived/hash-of dc %))]
       {:actors (:digest reg)
-       :leaves (mapv (fn [[kind rec] [h v]] (checkpoint/leaf kind rec h v)) records judged)})))
+       :leaves (mapv (fn [[kind rec] [h v]]
+                       (let [leaf (checkpoint/leaf kind rec h v)]
+                         (if-let [signer (and reg (verify/retired-signer verifier reg rec v))]
+                           (with-meta leaf {:kajero.cutover/signer signer})
+                           leaf)))
+                     records judged)})))
 
 (defn- log!
   [& xs]
@@ -148,6 +156,9 @@
    warm-up! - before it is returned, unless :warm-up is :background, which
    leaves it to verify-in-background!, so a server answers at once.
 
+   :anchors, the settings of kajero.anchor/settings, names the retained
+   anchors `backdating` compares the records of retired keys with.
+
    Searches and reads made through search! and open! are counted beside
    the notebook - see kajero.usage: in the database's usage tables, or in
    <dir>.usage.edn next to a flat-file notebook. The counts are held in
@@ -162,7 +173,7 @@
    :scans, a kajero.scans budget the process shares among its notebooks,
    makes every whole-notebook scan take one of its permits, refusing as
    :kajero/busy when none is free; without it a scan takes none."
-  [{:keys [signing actors tik-root tik-status tik-verify dir refresh-ms index? check checkpoint warm-up
+  [{:keys [signing actors tik-root tik-status tik-verify dir refresh-ms index? check checkpoint warm-up anchors
            evidence-config resolvers rechecks rechecks-scheduled? scans]
     :or {signing :optional index? true tik-verify :background} :as opts}]
   (let [resolvers (or resolvers (evidence-config/resolvers (evidence-config/config evidence-config)
@@ -188,6 +199,8 @@
             :signing signing :actors actors
             :verifier verifier
             :checkpoints ck
+            :anchors anchors
+            :backdating (atom nil)
             :citations (atom nil)
             :usage (usage/recorder (if dir (usage/file-log (usage/beside dir)) (usage/sqlite-log (:conn s))))
             :tik-status (or tik-status (when tik-root (tik/cached (tik/store-lookup tik-root {:verify tik-verify}))))
@@ -483,24 +496,116 @@
   "The most missing records a status lists one by one."
   100)
 
+(defn- refuse-backdating
+  "The backdating answer that nothing is known, and why."
+  [reason]
+  {:state :unknown :reason reason})
+
+(defn- compare-with-anchors
+  "The backdating answer over the tree `t`, whose leaves were judged under
+   the registry `reg`, and what kajero.cutover/read-anchors answered. The
+   entries of every unanchored record are under :entries."
+  [verifier reg t {:keys [anchors reason]}]
+  (if reason
+    (refuse-backdating reason)
+    (let [ks (cutover/report anchors (merkle/leaves t) #(:kajero.cutover/signer (meta %))
+                             #(verify/granted-at? verifier reg %1 %2))
+          records (into [] (mapcat :unanchored) ks)
+          unknown (some :reason ks)
+          ;; a count of nothing next to :unknown would read as a clean answer
+          counted (fn [m n] (if (and (zero? (long n)) (= :unknown (:state m))) (dissoc m :unanchored) (assoc m :unanchored n)))]
+      (-> {:state (if unknown :unknown :checked)
+           :unanchored-records (vec (take missing-shown records))
+           :keys (mapv #(-> %
+                            (assoc :valid-before (verify/valid-before reg (:actor %) (:key %)))
+                            (counted (count (:unanchored %))))
+                       ks)
+           :entries (into #{} (mapcat :entries) records)}
+          (cond-> unknown (assoc :reason unknown))
+          (counted (count records))))))
+
+(defn- judged-backdating
+  "`backdating` with the entries of every unanchored record under :entries,
+   and :warming? while the notebook warms up. The tree is read once and
+   judged by its own :ready?, since a warm-up that ends in between would
+   vouch for a tree read before it. Whatever fails on the way to the
+   answer, such as reading an anchor or running ssh-keygen, leaves it
+   unknown."
+  [{:keys [checkpoints store verifier anchors] cache :backdating :as nb}]
+  (let [reg (registry nb)]
+    (when (seq (:bounded reg))
+      (if-not (and checkpoints (:config @checkpoints))
+        (refuse-backdating "checkpoints are off, so the records are not compared with an anchor")
+        (let [{:keys [merkle] :as t} (index/tree store)]
+          (cond
+            (not (and (:ready? t) (warm? checkpoints store)))
+            (assoc (refuse-backdating "the notebook is warming up") :warming? true)
+
+            (not= (:digest reg) (tree-actors t (:digest reg)))
+            (refuse-backdating "the records are not all judged under the actors file as it is now")
+
+            :else
+            (try
+              (locking cache
+                (let [files (cutover/state-key anchors (:digest reg))
+                      k [files (merkle/digest merkle)]
+                      held @cache]
+                  (if (= k (:key held))
+                    (:answer held)
+                    (let [read (if (= files (first (:key held)))
+                                 (:read held)
+                                 (cutover/read-anchors anchors (:text reg)))
+                          answer (compare-with-anchors verifier reg merkle read)]
+                      (reset! cache {:key k :read read :answer answer})
+                      answer))))
+              (catch Exception e
+                (let [why (or (ex-message e) (.getName (class e)))]
+                  (log! "comparing the records with the anchors failed -" why)
+                  (refuse-backdating (str "comparing the records with the anchors failed: " why)))))))))))
+
+(defn backdating
+  "The verified records of retired keys that the store took in after the
+   key was retired - see kajero.cutover: nil when no line of the actors
+   file has valid-before, else
+
+     {:state :checked|:unknown :reason why :unanchored n
+      :unanchored-records [{:hash :kind :entries :actor :at} ...]
+      :keys [{:actor :key :valid-before :records :state :reason :anchor
+              :checkpoint-at :unanchored} ...]}
+
+   :state is :unknown, with the :reason, when any retired key has a record
+   whose cutover anchor is not known; what the other keys show stays
+   listed, and :unanchored is left out rather than zero. At most
+   `missing-shown` records are listed. The records a key signed between
+   its :valid-before and :checkpoint-at would not be found. The anchors are
+   read again only when they, their signatures, the witnesses or the actors
+   file change. An unanchored record is a suspicion: its signature
+   verifies."
+  [nb]
+  (some-> (judged-backdating nb) (dissoc :entries :warming?)))
+
+(defn- unanchored-entries
+  "The ids of the entries with an unanchored record - see `backdating`.
+   Refuses while that is not known."
+  [nb]
+  (let [{:keys [state reason entries warming?]} (judged-backdating nb)]
+    (cond
+      (not= :unknown state) (or entries #{})
+      warming?
+      (refuse! :kajero/warming-up
+               (str "unanchored is pending: the notebook is still judging its records; "
+                    "ask again once kajero_checkpoint reports the warm-up ready")
+               {})
+      :else (refuse! :kajero/cutover-unknown (str "unanchored is not known: " reason) {}))))
+
 (defn- warm-up-status
   [{:keys [phase started finished error]}]
   (cond-> {:state phase}
     (and started finished) (assoc :seconds (/ (quot (- (long finished) (long started)) 1000000) 1000.0))
     error (assoc :error error)))
 
-(defn checkpoint-status
-  "Where the notebook's checkpoints stand: whether they are on and this
-   process signs them, where the warm-up - see warm-up! - stands, the root
-   of the records as they are now, the latest valid checkpoint with its
-   root, time and age, how many records it covers unchanged, the records
-   it held that are missing now (the first `missing-shown` of them
-   listed), the writes since it was signed, the checkpoints newer than it
-   that were ignored because they are not valid under the pinned key
-   ({:file :reason} under :ignored), and every warning about the
-   checkpoint key or a checkpoint that was ignored. While the notebook
-   warms up, :missing is :pending and nothing is said about the root, the
-   records covered or the missing records."
+(defn- checkpoint-standing
+  "checkpoint-status without :backdating."
   [nb]
   (if-let [ck (:checkpoints nb)]
     (let [{:keys [config latest warnings writes seeded] :as c} @ck
@@ -529,6 +634,24 @@
                                :leaves (:leaves h) :missing (:missing h)
                                :actors-match? (= (:actors h) (:digest reg))})))
     {:enabled? false}))
+
+(defn checkpoint-status
+  "Where the notebook's checkpoints stand: whether they are on and this
+   process signs them, where the warm-up - see warm-up! - stands, the root
+   of the records as they are now, the latest valid checkpoint with its
+   root, time and age, how many records it covers unchanged, the records
+   it held that are missing now (the first `missing-shown` of them
+   listed), the writes since it was signed, the checkpoints newer than it
+   that were ignored because they are not valid under the pinned key
+   ({:file :reason} under :ignored), and every warning about the
+   checkpoint key or a checkpoint that was ignored. While the notebook
+   warms up, :missing is :pending and nothing is said about the root, the
+   records covered or the missing records. :backdating is what `backdating`
+   answers, left out when no key has an end."
+  [nb]
+  (let [b (backdating nb)]
+    (cond-> (checkpoint-standing nb)
+      b (assoc :backdating b))))
 
 (defn sign-checkpoint!
   "Signs a checkpoint of the records the index holds now, unless the
@@ -772,6 +895,7 @@
    :retired? #(some? (:retired (:rev %)))
    ;; search replaces this with one comparison for all entries
    :missing-records? (fn [{:keys [nb id]}] (contains? (missing-entry-ids nb) id))
+   :unanchored? (fn [{:keys [nb id]}] (contains? (unanchored-entries nb) id))
    :usage (fn [{:keys [counts id]}] (when counts (usage/of-entry counts id)))})
 
 (deftype ^:private Row [facts fields ^java.util.HashMap memo]
@@ -896,7 +1020,9 @@
    terms, each summary carries as :rows the elements of its data they pick
    together - see kajero.data-query. Retired entries are left out unless the selector names `retired`.
    A missing-records term refuses with :kajero/warming-up while the
-   notebook warms up, since no comparison with the checkpoint has run.
+   notebook warms up, since no comparison with the checkpoint has run. An
+   unanchored term refuses the same way then, and with
+   :kajero/cutover-unknown while `backdating` answers :unknown.
    A never-returned or returned-unopened term reads the usage counts, and
    refuses with :kajero/usage-unreadable when they can not be read. A
    search counts nothing; search! does.
@@ -935,7 +1061,10 @@
                                          (str "missing-records is pending: the notebook is still comparing its records "
                                               "with the latest checkpoint; ask again once kajero_checkpoint reports the warm-up ready")
                                          {})))
-                  fields (cond-> fields missing (assoc :missing-records? (fn [{:keys [id]}] (contains? missing id))))
+                  unanchored (when (contains? fields :unanchored?) (unanchored-entries nb))
+                  fields (cond-> fields
+                           missing (assoc :missing-records? (fn [{:keys [id]}] (contains? missing id)))
+                           unanchored (assoc :unanchored? (fn [{:keys [id]}] (contains? unanchored id))))
                   counts (when (select/reads-usage? selector) (usage/counts (:usage nb)))
                   terms (select/text-terms selector)
                   compiled (when (seq terms) (rank/compile-terms terms))
@@ -972,15 +1101,15 @@
 (defn check-bare-selector!
   "`selector` when it can pick entries of a bare store, which keeps no
    usage counts and no checkpoint: it compiles - see kajero.select - and
-   names no never-returned, returned-unopened or missing-records term,
-   anywhere, which is refused with :kajero/bad-selector."
+   names no never-returned, returned-unopened, missing-records or
+   unanchored term, anywhere, which is refused with :kajero/bad-selector."
   [selector]
   (select/compile selector)
   (let [alternatives (mapcat #(str/split % #"\|") (str/split (str/trim (str selector)) #"\s+"))]
-    (when (or (select/reads-usage? selector) (some #{"missing-records"} alternatives))
+    (when (or (select/reads-usage? selector) (some #{"missing-records" "unanchored"} alternatives))
       (refuse! :kajero/bad-selector
                (str "a selector over a bare store can not read usage counts or checkpoints: "
-                    "never-returned, returned-unopened and missing-records name nothing there")
+                    "never-returned, returned-unopened, missing-records and unanchored name nothing there")
                {:selector selector})))
   selector)
 
