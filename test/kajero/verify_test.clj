@@ -314,7 +314,7 @@
       (is (zero? @calls) "no time stands in for the one that is missing")
       (is (= [:bad-signature :verified]
              (distinct (map (comp :signature second)
-                            (verify/judge-all v (verify/registry v) (revisions (conj bad good)) nil))))
+                            (verify/judge-all v (verify/registry v) (revisions (conj bad good))))))
           "and judging many records at once goes on"))))
 
 (deftest verdicts-are-seeded-only-without-a-window

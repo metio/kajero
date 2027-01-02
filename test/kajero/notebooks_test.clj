@@ -18,6 +18,7 @@
             [kajero.notebooks :as notebooks]
             [kajero.ops :as ops]
             [kajero.sessions :as sessions]
+            [kajero.store :as store]
             [kajero.test-keys :as keys]
             [kajero.test-temp :as temp]
             [kajero.tokens :as tokens]
@@ -155,22 +156,23 @@
 
 ;; ----------------------------------------------------- per-notebook caches
 
-(deftest each-notebook-keeps-its-own-derived-caches
-  (let [na (k/notebook {:dir (str (temp/temp-dir) "/a")})
-        nb (k/notebook {:dir (str (temp/temp-dir) "/b")})
+(deftest each-notebook-computes-what-it-derives-itself
+  (let [rec {:entry "e" :seq 1 :base nil :title "shared" :body "the same revision" :labels {"kind" "fact"}
+             :evidence [] :actor "a" :at "2026-12-06T00:00:00Z"}
+        open #(let [where {:dir (str (temp/temp-dir) "/" %)}]
+                (store/append! (store/open where) :revision rec nil)
+                (k/notebook where))
+        na (open "a")
+        nb (open "b")
         computed (atom 0)
-        f #(swap! computed inc)]
-    (is (some? (:derived na)))
-    (is (not (identical? (:derived na) (:derived nb))))
-    (is (identical? (:derived na) (:derived (deref (:state (:store na))))) "the index remembers hashes in its notebook's caches")
-    (derived/of-revision (:derived na) :probe "sha256-x" f)
-    (derived/of-revision (:derived na) :probe "sha256-x" f)
-    (is (= 1 @computed) "a notebook finds what it computed")
-    (derived/of-revision (:derived nb) :probe "sha256-x" f)
-    (is (= 2 @computed) "another notebook does not: a hit would tell it the first holds the same revision")
-    (is (= 3 (do (derived/of-revision nil :probe "sha256-x" f) @computed)) "no caches compute afresh"))
+        search-text derived/search-text]
+    (with-redefs [derived/search-text (fn [rev] (swap! computed inc) (search-text rev))]
+      (dotimes [_ 2] (is (= ["e"] (map :entry (k/search na "~shared")))))
+      (is (= 1 @computed) "a notebook finds what it computed")
+      (dotimes [_ 2] (is (= ["e"] (map :entry (k/search nb "~shared")))))
+      (is (= 2 @computed) "another notebook does not: a hit would tell it the first holds the same revision")))
   (is (some? (index/add-record {} [:page {:name "p" :title "t" :selector "" :actor "a" :at "2026-12-06T00:00:00Z"}]))
-      "an index state without caches computes hashes afresh"))
+      "a bare index state takes a record without its hash"))
 
 ;; ------------------------------------------------------------ the server
 

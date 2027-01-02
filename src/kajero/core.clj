@@ -52,13 +52,13 @@
 (defn- warm-on-append
   "What a notebook computes for a record it has just written: every value
    a search derives from a revision, and the revision's signature verdict,
-   so the first search after a write finds them remembered. `after`, when
+   so the first search after a write finds them computed. `after`, when
    given, runs last with the kind and the record."
-  [dc verifier after]
-  (fn [kind rec]
-    (if (= :revision kind)
-      (verify/verdict verifier kind rec (derived/warm-revision! dc rec))
-      (derived/hash-of dc rec))
+  [verifier after]
+  (fn [kind rec hash values]
+    (when (= :revision kind)
+      (some-> values derived/realise!)
+      (verify/verdict verifier kind rec hash))
     (when after (after kind rec))))
 
 (defn- leaves-fn
@@ -71,10 +71,10 @@
    record signed with a retired key carries its signer
    (kajero.verify/retired-signer) as the metadata :kajero.cutover/signer,
    which no digest covers."
-  [dc verifier]
+  [verifier]
   (fn [records]
     (let [reg (verify/registry verifier)
-          judged (verify/judge-all verifier reg records #(derived/hash-of dc %))]
+          judged (verify/judge-all verifier reg records)]
       (when-let [why (some (comp :unjudged second) judged)]
         (throw (ex-info (str "a signature could not be judged: " why) {:reason :kajero/signature-unjudged})))
       {:actors (:digest reg)
@@ -186,8 +186,6 @@
   (let [resolvers (or resolvers (evidence-config/resolvers (evidence-config/config evidence-config)
                                                            {:verify tik-verify}))
         s (store/open opts)
-        ;; this notebook's own caches, shared with no other notebook
-        dc (derived/caches)
         verifier (verify/verifier actors (cond-> {}
                                            check (assoc :check check)
                                            check-composite (assoc :check-composite check-composite)))
@@ -199,12 +197,10 @@
                     (when (and on-threshold (>= (long writes) (long (:writes config))))
                       (on-threshold)))))
         st (if index?
-             (index/indexed s (cond-> {:refresh-ms refresh-ms :on-append (warm-on-append dc verifier after)
-                                       :derived dc}
-                                trees? (assoc :leaves (leaves-fn dc verifier))))
+             (index/indexed s (cond-> {:refresh-ms refresh-ms :on-append (warm-on-append verifier after)}
+                                trees? (assoc :leaves (leaves-fn verifier))))
              s)
         nb {:store st
-            :derived dc
             :signing signing :actors actors
             :verifier verifier
             :checkpoints ck
@@ -394,6 +390,20 @@
   [nb entry]
   (store/heads (:store nb) entry))
 
+(defn- values-of
+  "The values derived from the revision `rev` of `entry` - see
+   kajero.derived/values: those the store keeps while `rev` is a head, else
+   fresh ones that only the caller holds, so a reader still holding a
+   revision superseded a moment ago gets its own values."
+  [nb entry rev]
+  (or (store/head-values (:store nb) entry rev) (derived/values rev)))
+
+(defn- current-hash
+  "The hash of the entry's current revision, or nil without one."
+  [nb entry]
+  (when-let [rev (current nb entry)]
+    @(:hash (values-of nb entry rev))))
+
 (defn- entry-ids [nb] (store/entries (:store nb)))
 
 (defn reference-resolver
@@ -427,8 +437,9 @@
   [nb]
   (let [s (:store nb)]
     (verify/warm! (:verifier nb)
-                  (keep #(when-let [head (store/head s %)] [:revision head]) (store/entries s))
-                  #(derived/hash-of (:derived nb) %))))
+                  (keep #(when-let [head (store/head s %)]
+                           [:revision head (some-> (store/head-values s % head) :hash deref)])
+                        (store/entries s)))))
 
 (defn verify-in-background!
   "Runs warm-up! and then verify-current! on a daemon thread, so a server
@@ -769,26 +780,30 @@
   "Every observation a later one corrected, oldest first:
    {:observation :outcome :revision :actor :at} of the corrected one with
    :corrected-by, :correction (the later outcome, or withdrawn) and the
-   :evidence the correction gave. `dc` holds the notebook's caches."
-  [dc observations]
-  (let [by-hash (into {} (map (juxt #(derived/hash-of dc %) identity)) observations)]
-    (->> observations
-         (filter :corrects)
-         (keep (fn [c]
+   :evidence the correction gave. `hashed` is the entry's observations as
+   kajero.store/hashed-observations answers them."
+  [hashed]
+  (let [by-hash (into {} hashed)]
+    (->> hashed
+         (filter (comp :corrects second))
+         (keep (fn [[h c]]
                  (when-let [o (by-hash (:corrects c))]
                    {:observation (:corrects c) :outcome (:outcome o) :revision (:revision o)
                     :actor (:actor o) :at (:at o)
-                    :corrected-by (derived/hash-of dc c) :correction (:outcome c)
+                    :corrected-by h :correction (:outcome c)
                     :corrector (:actor c) :corrected-at (:at c) :evidence (:evidence c)})))
          (sort-by :at)
          vec)))
 
 (defn- counted
   "The observations that count toward a standing: not withdrawn, and not
-   corrected by a later observation. `dc` holds the notebook's caches."
-  [dc observations]
-  (let [corrected (into #{} (keep :corrects) observations)]
-    (remove #(or (= "withdrawn" (:outcome %)) (corrected (derived/hash-of dc %))) observations)))
+   corrected by a later observation. `hashed` is the entry's observations
+   as kajero.store/hashed-observations answers them."
+  [hashed]
+  (let [corrected (into #{} (keep (comp :corrects second)) hashed)]
+    (for [[h o] hashed
+          :when (not (or (= "withdrawn" (:outcome o)) (corrected h)))]
+      o)))
 
 (defn- missed
   "The searches that did not find the revision although it held the answer:
@@ -805,19 +820,22 @@
   "What a read may need about the entry `id`, each value computed on first
    use and then kept for the rest of the read: `rev` is its current
    revision, `reg` the actors file of the request, `at` the instant the
-   standing is derived for, and `counts` the usage counts when the read
-   needs them."
-  [nb reg at counts id rev]
-  (let [dc (:derived nb)
-        h (delay (derived/hash-of dc rev))
+   standing is derived for, `counts` the usage counts when the read needs
+   them, and `hash-of-current` gives the hash of an entry's current
+   revision, as `current-hash` does."
+  [nb reg at counts hash-of-current id rev]
+  (let [values (delay (values-of nb id rev))
+        h (delay @(:hash @values))
         links (delay (links-of nb id))
-        all-observations (delay (observations-of nb id))
-        of-current (delay (let [rh @h] (filter #(= rh (:revision %)) (counted dc @all-observations))))
+        hashed-observations (delay (store/hashed-observations (:store nb) id))
+        all-observations (delay (mapv second @hashed-observations))
+        of-current (delay (let [rh @h] (filter #(= rh (:revision %)) (counted @hashed-observations))))
         authorship (delay (store/authorship (:store nb) id))
         state (delay (:signature (signature nb reg :revision rev @h)))
         hs (delay (heads nb id))]
     {:nb nb :id id :rev rev :counts counts
-     :hash h :links links :all-observations all-observations :of-current of-current
+     :hash h :values values
+     :links links :hashed-observations hashed-observations :of-current of-current
      :authorship authorship :state state
      :heads hs
      :forked? (delay (revs/forked? @hs))
@@ -826,7 +844,7 @@
      :missed (delay (missed @of-current))
      :superseded? (delay (boolean (seq (superseders nb id @links))))
      :outdated-schema? (delay (boolean (when-let [{schema-entry :entry pinned :revision} (:schema rev)]
-                                         (not= pinned (some->> (current nb schema-entry) (derived/hash-of dc))))))
+                                         (not= pinned (hash-of-current schema-entry)))))
      :actors (delay (into (:actors @authorship) (map :actor) @all-observations))
      :ticket-ids (delay (into (set (tik/ticket-ids (:evidence @authorship)))
                               (mapcat (comp tik/ticket-ids :evidence)) @all-observations))}))
@@ -834,7 +852,7 @@
 (defn- view
   [nb reg id]
   (let [rev (current nb id)
-        f (facts nb reg (now) nil id rev)
+        f (facts nb reg (now) nil #(current-hash nb %) id rev)
         state @(:state f)
         links @(:links f)]
     {:entry id
@@ -860,7 +878,7 @@
      :heads (revs/head-hashes @(:heads f))
      :retired (:retired rev)
      :outdated-schema? @(:outdated-schema? f)
-     :corrections (corrections (:derived nb) @(:all-observations f))
+     :corrections (corrections @(:hashed-observations f))
      :actors @(:actors f)
      :ticket-ids @(:ticket-ids f)}))
 
@@ -912,8 +930,8 @@
    :outdated-schema? #(deref (:outdated-schema? %))
    :actors #(deref (:actors %))
    :tickets #(deref (:ticket-ids %))
-   :paths (fn [{:keys [nb rev hash]}] (derived/cited-paths (:derived nb) @hash rev))
-   :text (fn [{:keys [nb rev hash]}] (derived/search-text (:derived nb) @hash rev))
+   :paths #(deref (:paths @(:values %)))
+   :text #(deref (:text @(:values %)))
    :disputed? #(:disputed? @(:standing %))
    :stale? #(:stale? @(:standing %))
    :missed? #(boolean (seq @(:missed %)))
@@ -1101,17 +1119,19 @@
                   data-terms (not-empty (select/data-terms selector))
                   reg (registry nb)
                   at (now)
+                  ;; many entries share one schema
+                  hash-of-current (memoize #(current-hash nb %))
                   matched (into []
                                 (keep (fn [id]
-                                        (let [f (facts nb reg at counts id (current nb id))
+                                        (let [f (facts nb reg at counts hash-of-current id (current nb id))
                                               r (row fields f)]
                                           (when (and (or retired? (not (:retired? r))) (pred r))
                                             f))))
                                 (entry-ids nb))
                   cited (when (seq terms) (citations nb))
-                  scored (mapv (fn [{:keys [id rev hash] :as f}]
+                  scored (mapv (fn [{:keys [id rev values] :as f}]
                                  (if (seq terms)
-                                   (let [text (derived/search-text (:derived nb) @hash rev)
+                                   (let [text @(:text @values)
                                          score (rank/score-compiled text compiled)
                                          n (get cited id 0)]
                                      {:facts f :at (:at rev) :text text :score score :citations n
@@ -1151,7 +1171,6 @@
   [s actors selector]
   (check-bare-selector! selector)
   (let [nb {:store s
-            :derived (derived/caches)
             :verifier (verify/verifier actors)
             :actors actors
             :citations (atom nil)}]
@@ -1223,11 +1242,11 @@
                     (keep (fn [id]
                             (let [rev (current nb id)]
                               (when (and rev (nil? (:retired rev)) (recheck/named (:labels rev)))
-                                (let [h (derived/hash-of (:derived nb) rev)
-                                      observed (->> (observations-of nb id)
-                                                    (filter #(and (= h (:revision %)) (= actor (:actor %))))
-                                                    (filter #(= :verified (:signature (signature nb reg :observation % (derived/hash-of (:derived nb) %)))))
-                                                    (keep #(instant-or-nil (:at %)))
+                                (let [h @(:hash (values-of nb id rev))
+                                      observed (->> (store/hashed-observations (:store nb) id)
+                                                    (filter (fn [[_ o]] (and (= h (:revision o)) (= actor (:actor o)))))
+                                                    (filter (fn [[oh o]] (= :verified (:signature (signature nb reg :observation o oh)))))
+                                                    (keep (fn [[_ o]] (instant-or-nil (:at o))))
                                                     (reduce (fn [^Instant a ^Instant b] (if (or (nil? a) (.isAfter b a)) b a)) nil))]
                                   {:entry id
                                    :revision h
@@ -1304,24 +1323,24 @@
           :unknown-entry (assoc asked :status :unknown-entry :message "no entry has this id")
           :ambiguous-entry (assoc asked :status :ambiguous-entry
                                   :message (str "the prefix " entry-ref " fits several entries; cite the full id"))
-          (let [revs (revisions-of nb id)
+          (let [hashed (mapv (juxt record/hash-of identity) (revisions-of nb id))
                 hs (heads nb id)
                 cur (revs/current hs)
-                cur-hash (derived/hash-of (:derived nb) cur)
+                cur-hash @(:hash (values-of nb id cur))
                 entry-facts {:entry id
                              :current-revision cur-hash
                              :retired? (boolean (:retired cur))
                              :superseded-by-entries (superseders nb id (links-of nb id))}
-                rec (some #(when (= revision (derived/hash-of (:derived nb) %)) %) revs)]
+                rec (some (fn [[h r]] (when (= revision h) r)) hashed)]
             (if-not rec
               (merge asked entry-facts {:status :unknown-revision
                                         :message "the entry has no revision with this hash"})
               (let [{state :signature} (signature nb reg :revision rec revision)
-                    of-rev (filter #(= revision (:revision %)) (counted (:derived nb) (observations-of nb id)))]
+                    of-rev (filter #(= revision (:revision %)) (counted (store/hashed-observations (:store nb) id)))]
                 (merge asked entry-facts
                        (when (revs/forked? hs) {:forked? true :heads (revs/head-hashes hs)})
                        {:status (if (contains? hs revision) :current :superseded)
-                        :superseded-by (provenance/successors revs #(derived/hash-of (:derived nb) %) revision)
+                        :superseded-by (provenance/successors (map (fn [[h r]] (assoc r :hash h)) hashed) :hash revision)
                         :actor (:actor rec)
                         :at (:at rec)
                         :signature state
