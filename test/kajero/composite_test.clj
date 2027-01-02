@@ -197,7 +197,7 @@
         down (atom true)
         v (verify/verifier (actors! (keys/composite-line "claude" ck)) {:check-composite (failing-while down)})
         signed (into {} (for [[kind rec] records] [kind (keys/composite-signed ck kind rec)]))
-        [judged lines] (logged #(verify/judge-all v (verify/registry v) signed nil))]
+        [judged lines] (logged #(verify/judge-all v (verify/registry v) signed))]
     (is (= 4 (count judged)) "every record has an answer")
     (is (every? #(= {:signature :bad-signature :unjudged "the backend is down"} (second %)) judged))
     (is (= 1 (count lines)) "logged once")

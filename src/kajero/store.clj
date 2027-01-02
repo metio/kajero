@@ -112,6 +112,23 @@
   (heads [store entry] (revs/heads record/hash-of (revisions store entry)))
   (authorship [store entry] (summarize (revisions store entry))))
 
+(defprotocol Derived
+  (head-values [store entry rev]
+    "The values derived from `rev` - see kajero.derived/values - that the
+     store keeps while `rev` is a head of the entry, or nil when it keeps
+     none. Only the very record the store answers as a head has them: an
+     equal one, or one superseded since it was read, gets nil and never
+     the values of another record.")
+  (hashed-observations [store entry]
+    "[[hash observation] ...] of the entry's observations, in the order
+     `observations` gives them."))
+
+(extend-protocol Derived
+  Object
+  (head-values [_ _ _] nil)
+  (hashed-observations [store entry]
+    (mapv (juxt record/hash-of identity) (observations store entry))))
+
 (extend-protocol Inventory
   Object
   (inventory [store]

@@ -1215,8 +1215,10 @@ with the same number.
 A running notebook holds an in-memory index in front of its store: the
 current revision of every entry, the actors and evidence of all its
 revisions, its observations, every link by source and target, and every
-page. Searches, the label counts and the entry pages read the index; the
-history of an entry is read from the store. A write goes to the store
+page. What a search derives from a revision - its hash, its searched text
+and the paths it cites - is held for current revisions only and leaves
+memory with them. Searches, the label counts and the entry pages read the
+index; the history of an entry is read from the store. A write goes to the store
 first and joins the index once it landed, so the store alone decides
 whether a revision built on a superseded head is refused. Records another process
 writes - the command line, a `git pull` of a flat-file notebook, a second

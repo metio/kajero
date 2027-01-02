@@ -127,9 +127,3 @@
           (is (= 12 (:score hit)) term)
           (is (= [{:term term :field "title"}] (map #(select-keys % [:term :field]) (:matches hit))) term))
         (is (empty? hits) term)))))
-
-(deftest the-caches-hold-paths-and-text-only
-  (let [nb (k/notebook {:dir (str (temp/temp-dir) "/notes")})]
-    (k/write! nb {:title "cached" :body "x" :labels {"kind" "fact"} :actor "claude"})
-    (k/search nb "~cached")
-    (is (= #{:paths :text} (set (keys @(:by-revision (:derived nb))))))))

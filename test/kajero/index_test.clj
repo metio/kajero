@@ -63,6 +63,7 @@
   {:entries (set (store/entries s))
    :revisions (into {} (for [e ["a" "b" "c"]] [e (store/revisions s e)]))
    :observations (into {} (for [e ["a" "b" "c"]] [e (set (store/observations s e))]))
+   :hashed-observations (into {} (for [e ["a" "b" "c"]] [e (set (store/hashed-observations s e))]))
    :links (into {} (for [e ["a" "b" "c"]] [e (set (store/links s e))]))
    :heads (into {} (for [e ["a" "b" "c"]] [e (store/head s e)]))
    :authorship (into {} (for [e ["a" "b"]] [e (store/authorship s e)]))
@@ -217,6 +218,7 @@
                        [:revision (assoc rec :sig nil)] [:observation (assoc obs :sig nil)] [:link (assoc link :sig nil)]])]
     (is (identical? sig (get-in state [:entries "a" :head :sig])))
     (is (= [sig] (map :sig (get-in state [:entries "a" :observations]))))
+    (is (= [[(record/hash-of obs) sig]] (map (juxt first (comp :sig second)) (get-in state [:entries "a" :hashed-observations]))))
     (is (= [sig] (map :sig (get-in state [:links "a"]))))
     (is (= [sig] (map :sig (get-in state [:links "b"]))))))
 
@@ -411,7 +413,7 @@
           (is (zero? @checked) "the signature verdict was judged when the revision was written"))))))
 
 (deftest a-failure-after-a-write-landed-does-not-fail-the-write
-  (let [s (index/indexed (store/open (location)) {:on-append (fn [_ _] (throw (ex-info "boom" {})))})
+  (let [s (index/indexed (store/open (location)) {:on-append (fn [_ _ _ _] (throw (ex-info "boom" {})))})
         rec {:entry "a" :seq 1 :title "A" :actor "claude" :evidence [] :at "2026-11-26T10:00:00Z"}]
     (binding [*err* (java.io.StringWriter.)]
       (is (= (record/hash-of rec) (store/append! s :revision rec nil))))

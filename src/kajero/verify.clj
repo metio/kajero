@@ -368,34 +368,32 @@
   (= :verified (:signature (verdict v kind rec))))
 
 (defn judge-all
-  "[hash verdict] of every record of `records`, [[kind record] ...], in
-   their order, judged under the registry `reg` on the common fork-join
-   pool. `hash-of` gives a record's hash, record/hash-of unless the caller
-   remembers hashes."
-  [v reg records hash-of]
+  "[hash verdict] of every record of `records`, each [kind record] or
+   [kind record hash], in their order, judged under the registry `reg` on
+   the common fork-join pool, which also computes the hashes the caller
+   did not give."
+  [v reg records]
   (let [recs (vec records)
         out (object-array (count recs))]
     (.forEach (.parallel (java.util.stream.IntStream/range 0 (count recs)))
               (reify java.util.function.IntConsumer
                 (accept [_ i]
-                  (let [[kind rec] (nth recs i)
-                        h ((or hash-of record/hash-of) rec)]
+                  (let [[kind rec hash] (nth recs i)
+                        h (or hash (record/hash-of rec))]
                     (aset out i [h (verdict v reg kind rec h)])))))
     (vec out)))
 
 (defn warm!
-  "Judges every record of `records`, [[kind record] ...], under one
-   reading of the actors file, on the common fork-join pool, so later judgements are cache hits.
-   `hash-of` gives a record's hash, record/hash-of unless the caller
-   remembers hashes. Returns the number judged."
-  ([v records] (warm! v records nil))
-  ([v records hash-of]
-   (let [reg (registry v)
-         recs (ArrayList. ^java.util.Collection (vec records))]
-     (.forEach (.parallelStream recs)
-               (reify Consumer
-                 (accept [_ [kind rec]] (verdict v reg kind rec (when hash-of (hash-of rec))))))
-     (.size recs))))
+  "Judges every record of `records`, each [kind record] or [kind record
+   hash], under one reading of the actors file, on the common fork-join
+   pool, so later judgements are cache hits. Returns the number judged."
+  [v records]
+  (let [reg (registry v)
+        recs (ArrayList. ^java.util.Collection (vec records))]
+    (.forEach (.parallelStream recs)
+              (reify Consumer
+                (accept [_ [kind rec hash]] (verdict v reg kind rec hash))))
+    (.size recs)))
 
 (defn verdict->str
   "A verdict as one word: verified:canonical or verified:legacy for an

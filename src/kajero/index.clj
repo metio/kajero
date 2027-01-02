@@ -5,12 +5,18 @@
    makes for every entry from memory.
 
    Records are written once and never change, so a record read once stays
-   right. The index holds, per entry, its current revision, the actors and
-   evidence of all its revisions, and its observations; every link, by
-   source and by target; and every page version. Of earlier revisions only
-   their hashes and the bases they name are held, which is what the heads
-   of an entry are derived from (kajero.revisions); the history of one
-   entry is read from the store when asked for.
+   right. The index holds, per entry, its heads, the actors and evidence
+   of all its revisions, and its observations with their hashes; every
+   link, by source and by target; and every page version. Of earlier
+   revisions only their hashes, the bases they name, their actors and
+   their evidence are held, which is what the heads and the authorship of
+   an entry are derived from (kajero.revisions); the history of one entry
+   is read from the store when asked for.
+
+   Beside each head the index holds the values derived from it
+   (kajero.derived/values). They come with the head and go with it, in the
+   same swap, so nothing derived from a superseded revision is held and
+   dropping a revision from the index drops all of it.
 
    Writes go through to the store, which alone decides whether they land:
    a revision that does not build on the entry's heads is refused there,
@@ -49,6 +55,7 @@
             [kajero.derived :as derived]
             [kajero.log :as log]
             [kajero.merkle :as merkle]
+            [kajero.record :as record]
             [kajero.revisions :as revs]
             [kajero.store :as store])
   (:import (java.util.concurrent.locks ReentrantLock)))
@@ -64,9 +71,9 @@
    :generation 0})
 
 (def ^:private empty-entry
-  {:head nil :heads {} :known #{} :named #{}
+  {:head nil :heads {} :values {} :known #{} :named #{}
    :authorship {:actors #{} :evidence []} :evidence-by-seq (sorted-map)
-   :observations [] :observation-hashes #{}})
+   :observations [] :hashed-observations [] :observation-hashes {}})
 
 (defn- signed-copy?
   "Whether `rec` is `held` read again with the signature `held` lacked."
@@ -75,77 +82,83 @@
 
 (defn- replace-signed
   "`records` with the one whose hash is `h` replaced by `rec` when `rec`
-   carries the signature it lacked; `dc` holds the notebook's caches."
-  [records dc h rec]
-  (mapv #(if (and (signed-copy? % rec) (= h (derived/hash-of dc %))) rec %) records))
+   carries the signature it lacked. Only records held without one are
+   hashed."
+  [records h rec]
+  (mapv #(if (and (signed-copy? % rec) (= h (record/hash-of %))) rec %) records))
 
 (defn- add-heads
   "The entry state `e` with the revision `rec`, whose hash is `h`, among
    its heads unless a revision it holds names it, and with every revision
-   `rec` names taken out of them. The result does not depend on the order
-   revisions arrive in, and adding one twice changes nothing but a
-   signature it lacked."
+   `rec` names taken out of them. :values holds the derived values of
+   exactly the heads; a signed copy of a head keeps them, as it has the
+   same content. The result does not depend on the order revisions arrive
+   in, and adding one twice changes nothing but a signature it lacked."
   [e h rec]
   (if (contains? (:known e) h)
     (if (and (contains? (:heads e) h) (signed-copy? (get-in e [:heads h]) rec)) (assoc-in e [:heads h] rec) e)
     (let [bases (revs/bases-of rec)
           named (into (:named e) bases)
-          hs (cond-> (apply dissoc (:heads e) bases)
-               (not (contains? named h)) (assoc h rec))]
-      (assoc e :known (conj (:known e) h) :named named :heads hs))))
+          head? (not (contains? named h))]
+      (assoc e
+             :known (conj (:known e) h)
+             :named named
+             :heads (cond-> (apply dissoc (:heads e) bases) head? (assoc h rec))
+             :values (cond-> (apply dissoc (:values e) bases) head? (assoc h (derived/values rec h)))))))
 
 (defn- add-revision
-  [state rec]
-  (let [h (derived/hash-of (:derived state) rec)]
-    (update-in state [:entries (:entry rec)]
-               (fn [e]
-                 (let [e (add-heads (or e empty-entry) h rec)
-                       by-seq (assoc (:evidence-by-seq e) [(long (or (:seq rec) 0)) h] (:evidence rec))]
-                   (-> e
-                       (assoc :head (revs/current (:heads e)))
-                       (update-in [:authorship :actors] conj (:actor rec))
-                       (assoc :evidence-by-seq by-seq)
-                       (assoc-in [:authorship :evidence] (store/ordered-evidence (vals by-seq)))))))))
+  [state rec h]
+  (update-in state [:entries (:entry rec)]
+             (fn [e]
+               (let [e (add-heads (or e empty-entry) h rec)
+                     by-seq (assoc (:evidence-by-seq e) [(long (or (:seq rec) 0)) h] (:evidence rec))]
+                 (-> e
+                     (assoc :head (revs/current (:heads e)))
+                     (update-in [:authorship :actors] conj (:actor rec))
+                     (assoc :evidence-by-seq by-seq)
+                     (assoc-in [:authorship :evidence] (store/ordered-evidence (vals by-seq))))))))
 
 (defn- add-observation
-  [state rec]
-  (let [h (derived/hash-of (:derived state) rec)]
-    (update-in state [:entries (:entry rec)]
-               (fn [e]
-                 (let [e (or e empty-entry)]
-                   (if (contains? (:observation-hashes e) h)
-                     (update e :observations replace-signed (:derived state) h rec)
-                     (-> e
-                         (update :observations conj rec)
-                         (update :observation-hashes (fnil conj #{}) h))))))))
+  [state rec h]
+  (update-in state [:entries (:entry rec)]
+             (fn [e]
+               (let [{:keys [observations observation-hashes] :as e} (or e empty-entry)
+                     held (get observation-hashes h)
+                     i (or held (count observations))]
+                 (if (or (nil? held) (signed-copy? (nth observations i) rec))
+                   (-> e
+                       (assoc-in [:observations i] rec)
+                       (assoc-in [:hashed-observations i] [h rec])
+                       (assoc-in [:observation-hashes h] i))
+                   e)))))
 
 (defn- add-link
-  [state rec]
-  (let [h (derived/hash-of (:derived state) rec)]
-    (if (contains? (:link-hashes state) h)
-      (reduce (fn [s id] (update-in s [:links id] replace-signed (:derived state) h rec))
-              state
-              (distinct [(:source rec) (:target rec)]))
-      (reduce (fn [s id] (update-in s [:links id] (fnil conj []) rec))
-              (update state :link-hashes (fnil conj #{}) h)
-              (distinct [(:source rec) (:target rec)])))))
+  [state rec h]
+  (if (contains? (:link-hashes state) h)
+    (reduce (fn [s id] (update-in s [:links id] replace-signed h rec))
+            state
+            (distinct [(:source rec) (:target rec)]))
+    (reduce (fn [s id] (update-in s [:links id] (fnil conj []) rec))
+            (update state :link-hashes (fnil conj #{}) h)
+            (distinct [(:source rec) (:target rec)]))))
 
 (defn- add-page
-  [state rec]
-  (let [h (derived/hash-of (:derived state) rec)]
-    (if (contains? (:page-hashes state) h)
-      (update state :pages replace-signed (:derived state) h rec)
-      (-> state (update :pages (fnil conj []) rec) (update :page-hashes (fnil conj #{}) h)))))
+  [state rec h]
+  (if (contains? (:page-hashes state) h)
+    (update state :pages replace-signed h rec)
+    (-> state (update :pages (fnil conj []) rec) (update :page-hashes (fnil conj #{}) h))))
 
 (defn add-record
-  "`state` with the record `rec` of `kind` in it. Adding a record the
-   state already holds changes nothing."
-  [state [kind rec]]
-  (case kind
-    :revision (add-revision state rec)
-    :observation (add-observation state rec)
-    :link (add-link state rec)
-    :page (add-page state rec)))
+  "`state` with the record `rec` of `kind` in it, whose hash is computed
+   unless the caller gives it. Adding a record the state already holds
+   changes nothing."
+  [state [kind rec hash]]
+  (let [h (or hash (record/hash-of rec))]
+    (case kind
+      :revision (add-revision state rec h)
+      :observation (add-observation state rec h)
+      :link (add-link state rec h)
+      :page (add-page state rec h))))
 
 (def ^:private kind-rank {:revision 0 :observation 1 :link 2 :page 3})
 
@@ -184,8 +197,9 @@
                                     :actors (conj (or actors #{}) (:actors computed)))))))
 
 (defn- leaves-of
-  "The leaves of `records`, [[kind record] ...], computed by the index's
-   leaf function, or nil when it keeps no tree or there are none."
+  "The leaves of `records`, each [kind record] or [kind record hash],
+   computed by the index's leaf function, or nil when it keeps no tree or
+   there are none."
   [{:keys [leaves]} records]
   (when (and leaves (seq records))
     (leaves records)))
@@ -228,9 +242,12 @@
       (swap! state #(if (= ::failed late) (assoc-in % [:tree :stale?] true) (add-leaves % late))))))
 
 (defn- refresh-held!
-  "Reads the store's changes into the index; the caller holds the lock."
+  "Reads the store's changes into the index; the caller holds the lock.
+   Every record is hashed once, before the swap, and its hash travels with
+   it."
   [{:keys [inner state] :as idx}]
   (let [{:keys [cursor records]} (store/changes inner (:cursor @state))
+        records (mapv (fn [[kind rec]] [kind rec (record/hash-of rec)]) records)
         computed (leaves-when-ready idx records)
         [_ after] (swap-vals! state (fn [s] (-> (reduce add-record s records)
                                                 (into-tree records computed)
@@ -276,17 +293,18 @@
                      (refresh! this))
                    (throw e)))]
       (let [held (assoc rec :sig sig)
-            records [[kind held]]
+            records [[kind held h]]
             computed (leaves-when-ready this records)
             [_ after] (swap-vals! state #(-> %
-                                             (add-record [kind held])
+                                             (add-record (first records))
                                              (into-tree records computed)
                                              (update :generation inc)))]
         (add-late-leaves! this records computed after)
         (when on-append
           ;; the record has landed, so a failure here must not report the
           ;; write as failed; what it would have computed is computed on read
-          (try (on-append kind held)
+          (try (on-append kind held h (when (= :revision kind)
+                                        (get-in after [:entries (:entry held) :values h])))
                (catch Exception e
                  (log/message! "warning" "values of a written record not computed -" (ex-message e))))))
       h))
@@ -306,27 +324,31 @@
       (get-in @state [:entries entry :heads])
       {}))
   (authorship [this entry]
-    (get-in (held this) [:entries entry :authorship] {:actors #{} :evidence #{}})))
+    (get-in (held this) [:entries entry :authorship] {:actors #{} :evidence #{}}))
+  store/Derived
+  (head-values [_ entry rev]
+    ;; without a refresh, which could supersede the head the caller holds
+    (let [{:keys [heads values]} (get-in @state [:entries entry])]
+      (some (fn [[h head]] (when (identical? head rev) (get values h))) heads)))
+  (hashed-observations [this entry]
+    (get-in (held this) [:entries entry :hashed-observations] [])))
 
 (defn indexed
   "The store `inner` behind an index, loaded with every record it holds.
    :refresh-ms is how old the index may get before a read refreshes it;
-   :on-append, a function of a kind and a record, runs after each write
-   through the index landed, with the record as the index holds it.
+   :on-append runs after each write through the index landed, with the
+   kind, the record as the index holds it, its hash, and the values the
+   index keeps with it when it is a head, else nil.
 
-   :leaves, a function of records [[kind record] ...] returning {:actors
-   digest :leaves [leaf ...]} - one kajero.merkle leaf per record, judged
-   under the actors file of that digest - makes the index keep a Merkle
-   tree over every record; without it the index keeps none. The tree is
-   building until build-tree! has run: loading queues the records instead
-   of judging them.
-
-   :derived, the caches of kajero.derived, is where the index remembers
-   the hashes of the records it holds: the notebook's own caches, so no
-   other notebook of the process shares them."
-  [inner & [{:keys [refresh-ms on-append leaves derived]}]]
+   :leaves, a function of records, each [kind record] or [kind record
+   hash], returning {:actors digest :leaves [leaf ...]} - one kajero.merkle
+   leaf per record, judged under the actors file of that digest - makes
+   the index keep a Merkle tree over every record; without it the index
+   keeps none. The tree is building until build-tree! has run: loading
+   queues the records instead of judging them."
+  [inner & [{:keys [refresh-ms on-append leaves]}]]
   (doto (->Indexed inner
-                   (atom (cond-> (assoc empty-state :derived derived)
+                   (atom (cond-> empty-state
                            leaves (assoc :tree {:merkle merkle/empty-tree :actors #{} :ready? false :pending []})))
                    (ReentrantLock.) (long (or refresh-ms default-refresh-ms)) on-append leaves (ReentrantLock.))
     refresh!))

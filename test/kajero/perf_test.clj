@@ -56,7 +56,7 @@
       (let [ids (generate! (store/open where))
             nb (k/notebook where)]
         (is (= entries (count (k/search nb ""))))
-        ;; the first search fills the caches of derived values
+        ;; the first search computes the derived values of every head
         (k/search nb "~coredns")
         (let [times {:empty (ms #(k/search nb ""))
                      :text (ms #(k/search nb "~coredns gateway|velero"))

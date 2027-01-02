@@ -31,13 +31,13 @@
 (defn- counted
   [observations]
   (let [corrected (into #{} (keep :corrects) observations)]
-    (remove #(or (= "withdrawn" (:outcome %)) (corrected (derived/hash-of nil %))) observations)))
+    (remove #(or (= "withdrawn" (:outcome %)) (corrected (record/hash-of %))) observations)))
 
 (defn- reference-view
   [nb entry]
   (let [rev (k/current nb entry)
         authorship (store/authorship (:store nb) entry)
-        rev-hash (derived/hash-of nil rev)
+        rev-hash (record/hash-of rev)
         all-observations (store/observations (:store nb) entry)
         of-current (filter #(= rev-hash (:revision %)) (counted all-observations))
         links (store/links (:store nb) entry)
@@ -53,7 +53,7 @@
                                  links))
      :retired (:retired rev)
      :outdated-schema? (boolean (when-let [{schema-entry :entry pinned :revision} (:schema rev)]
-                                  (not= pinned (some->> (k/current nb schema-entry) (derived/hash-of nil)))))
+                                  (not= pinned (some->> (k/current nb schema-entry) (record/hash-of)))))
      :actors (into (:actors authorship) (map :actor) all-observations)
      :ticket-ids (into (set (tik/ticket-ids (:evidence authorship)))
                        (mapcat (comp tik/ticket-ids :evidence)) all-observations)}))
@@ -67,8 +67,8 @@
    :outdated-schema? outdated-schema?
    :actors actors
    :tickets ticket-ids
-   :paths (derived/cited-paths nil (:revision v) v)
-   :text (derived/search-text nil (:revision v) v)
+   :paths (derived/cited-paths v)
+   :text (derived/search-text v)
    :disputed? (:disputed? standing)
    :stale? (:stale? standing)
    :missed? (boolean (seq missed))
@@ -91,7 +91,7 @@
         views (mapv #(reference-view nb %) (store/entries (:store nb)))
         citations (when (seq terms) (cite/incoming views))
         ranked (fn [v] (if (seq terms)
-                         (let [text (derived/search-text nil (:revision v) v)
+                         (let [text (derived/search-text v)
                                score (rank/score text terms)
                                cited (get citations (:entry v) 0)]
                            (assoc v :score score :citations cited :rank (+ score (cite/boost cited))
