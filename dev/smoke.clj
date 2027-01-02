@@ -44,8 +44,11 @@
      the session, writes an entry from the form as the server's actor for
      the logged-in person, refuses a subject the users file does not name,
      and answers /healthz and /readyz on its operator listener;
+   - a sync from an https S3 endpoint offers the key exchange groups of
+     kajero.tls/named-groups in their order;
    - serve with a certificate of its own, made with openssl, answers its
-     pages and its operator listener over https and nothing in plain text;
+     pages and its operator listener over https and nothing in plain text,
+     and both listeners accept the group SecP384r1MLKEM1024;
    - a key ended with valid-before on its line of the actors file keeps
      vouching for the record it signed before, which reads as verified, and
      signs no new one;
@@ -412,10 +415,129 @@
         (deref server 10000 nil))
       (finally ((:stop provider))))))
 
+(def ^:private named-groups
+  "The key exchange groups kajero offers, in order, with their TLS code points."
+  [["SecP384r1MLKEM1024" 0x11ed] ["X25519MLKEM768" 0x11ec] ["x25519" 0x001d]
+   ["secp384r1" 0x0018] ["secp256r1" 0x0017] ["secp521r1" 0x0019]])
+
+(defn- u16
+  "The two bytes of `n`, high byte first."
+  [n]
+  [(bit-shift-right n 8) (bit-and n 0xff)])
+
+(defn- at16
+  "The 16-bit number at index `i` of the byte values `v`."
+  [v i]
+  (+ (* 256 (nth v i)) (nth v (inc i))))
+
+(defn- read-record
+  "The next TLS record of the stream `in`: its content type and its payload
+   as a vector of byte values."
+  [in]
+  (let [in (java.io.DataInputStream. in)
+        type (.readUnsignedByte in)
+        _version (.readUnsignedShort in)
+        payload (byte-array (.readUnsignedShort in))]
+    (.readFully in payload)
+    {:type type :payload (mapv #(bit-and % 0xff) payload)}))
+
+(defn- extensions
+  "The extensions of a hello message from index `i` of `v`, where their
+   total length stands: extension type to its byte values."
+  [v i]
+  (let [end (+ i 2 (at16 v i))]
+    (loop [i (+ i 2) found {}]
+      (if (>= i end)
+        found
+        (let [from (+ i 4)
+              to (+ from (at16 v (+ i 2)))]
+          (recur to (assoc found (at16 v i) (subvec v from to))))))))
+
+(defn- offered-groups
+  "The code points of the supported_groups extension of the ClientHello in
+   the handshake payload `v`, in order."
+  [v]
+  ;; message type, length, version and random take 38 bytes; the session
+  ;; id, the cipher suites and the compression methods follow
+  (let [suites (+ 39 (nth v 38))
+        compression (+ suites 2 (at16 v suites))
+        groups (get (extensions v (+ compression 1 (nth v compression))) 10)]
+    (mapv #(at16 groups %) (range 2 (count groups) 2))))
+
+(defn- check-offered-groups!
+  "The groups of the TLS connections kajero opens: a sync from an https S3
+   endpoint on loopback, whose ClientHello is read before the connection is
+   closed. The sync fails and tries again, so connections are taken until
+   it ends. The binary has its groups from its build and ignores
+   JDK_JAVA_OPTIONS, which hands them to a kajero on a JVM."
+  [run env tmp]
+  (with-open [listener (java.net.ServerSocket. 0 50 (java.net.InetAddress/getByName "127.0.0.1"))]
+    (let [hello (promise)
+          _ (future
+              (try
+                (while true
+                  (with-open [s (.accept listener)]
+                    (.setSoTimeout s 10000)
+                    (try (deliver hello (offered-groups (:payload (read-record (.getInputStream s)))))
+                         (catch Exception e (deliver hello (str "no readable ClientHello: " (ex-message e)))))))
+                ;; closing the listener ends the loop
+                (catch java.io.IOException _ nil)))
+          target (str (fs/create-dir (fs/path tmp "offered-groups")))
+          senv (-> env
+                   (dissoc "KAJERO_DIR" "AWS_SESSION_TOKEN" "AWS_PROFILE")
+                   (assoc "KAJERO_S3_ENDPOINT" (str "https://127.0.0.1:" (.getLocalPort listener))
+                          "KAJERO_S3_REGION" "us-east-1" "AWS_ACCESS_KEY_ID" "smoke" "AWS_SECRET_ACCESS_KEY" "smoke"
+                          "JDK_JAVA_OPTIONS" (str "-Djdk.tls.namedGroups=" (str/join "," (map first named-groups)))))
+          proc (run {:env senv :out :string :err :string} "sync" "s3://smoke/notes" target "--dry-run")
+          ended (deref proc 60000 nil)
+          offered (deref hello 0 nil)]
+      (check! ended "a sync from an S3 endpoint that closes every connection ends")
+      (check! (= (map second named-groups) offered)
+              "a TLS connection kajero opens offers" (str/join ", " (map first named-groups))
+              (when-not (= (map second named-groups) offered)
+                (str "but offered " (pr-str offered) " " (:err ended)))))))
+
+(def ^:private retry-random
+  "The random of a ServerHello that is a HelloRetryRequest (RFC 8446, 4.1.3)."
+  "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+
+(defn- answer-to-group
+  "What the TLS listener on loopback `port` answers a TLS 1.3 ClientHello
+   that lists only the group `code` and brings no key share, so that no
+   cryptography is needed here: [:retry group] from a listener that
+   supports the group and asks for its share, [:alert description] from one
+   that does not."
+  [port code]
+  (let [extension (fn [type body] (concat (u16 type) (u16 (count body)) body))
+        exts (concat (extension 43 [2 3 4])                        ; supported_versions: TLS 1.3
+                     (extension 10 (concat [0 2] (u16 code)))      ; supported_groups
+                     (extension 13 [0 6 4 3 5 3 8 4])              ; signature_algorithms
+                     (extension 51 [0 0]))                         ; key_share: none
+        body (concat [3 3] (repeatedly 32 #(rand-int 256))
+                     [0]                                           ; session id
+                     [0 4 0x13 1 0x13 2]                           ; cipher suites
+                     [1 0]                                         ; compression methods
+                     (u16 (count exts)) exts)
+        message (concat [1 0] (u16 (count body)) body)]
+    (with-open [s (java.net.Socket. "127.0.0.1" (int port))]
+      (.setSoTimeout s 10000)
+      (doto (.getOutputStream s)
+        (.write (byte-array (map unchecked-byte (concat [22 3 1] (u16 (count message)) message))))
+        (.flush))
+      (let [{:keys [type payload]} (read-record (.getInputStream s))]
+        (cond
+          (= 21 type) [:alert (second payload)]
+          (= retry-random (str/join (map #(format "%02x" %) (subvec payload 6 38))))
+          ;; the session id, the cipher suite and the compression method
+          ;; stand before the extensions
+          [:retry (at16 (get (extensions payload (+ 39 (nth payload 38) 3)) 51) 0)]
+          :else [:record type])))))
+
 (defn- check-tls!
   "The TLS check: serve with a certificate of its own on loopback, made
    for the run with openssl, answers its pages and its operator listener
-   over https. Skipped with a line when openssl is missing."
+   over https, and both accept SecP384r1MLKEM1024. Skipped with a line
+   when openssl is missing."
   [run env tmp]
   (let [cert (str (fs/path tmp "tls-cert.pem"))
         key (str (fs/path tmp "tls-key.pem"))
@@ -452,6 +574,11 @@
         (check! (nil? (try (http/get (str "http://127.0.0.1:" port "/") {:throw false :timeout 1000})
                            (catch Exception _ nil)))
                 "and nothing in plain text")
+        (let [[group code] (first named-groups)]
+          (doseq [[what p] [["its pages" port] ["its operator listener" ops-port]]
+                  :let [answer (answer-to-group p code)]]
+            (check! (= [:retry code] answer) "and accepts" group "on" what
+                    (when-not (= [:retry code] answer) (pr-str answer)))))
         (p/destroy server)
         (deref server 10000 nil)))))
 
@@ -858,6 +985,7 @@
           (check! (= [entry] (map :entry (edn/read-string (:out found)))) "missing-records finds its entry" (:err found))))
       (check-composite-records! run env tmp)
       (check-oidc-login! run env tmp)
+      (check-offered-groups! run env tmp)
       (check-tls! run env tmp)
       (check-git-evidence! run env tmp)
       (check-retired-key! run env tmp)
