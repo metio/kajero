@@ -36,6 +36,10 @@
 # a process whose heap ran out would otherwise stay up and answer -32603
 # to every request after it; exiting lets the service manager restart it.
 #
+# JSSE reads jdk.tls.namedGroups while the image is built, so the option
+# below fixes the key exchange groups of every TLS connection the binary
+# opens, in this order. It is the list of kajero.tls/named-groups.
+#
 # NATIVE_IMAGE_OPTS adds options, such as -Ob for a quicker build while
 # developing, or --gc=G1.
 set -eu
@@ -58,6 +62,7 @@ native-image \
   --no-fallback \
   --enable-native-access=ALL-UNNAMED \
   -march=compatibility \
+  -Djdk.tls.namedGroups=SecP384r1MLKEM1024,X25519MLKEM768,x25519,secp384r1,secp256r1,secp521r1 \
   --features=clj_easy.graal_build_time.InitClojureClasses \
   --initialize-at-build-time=com.fasterxml.jackson \
   --initialize-at-build-time=org.commonmark \
