@@ -5,8 +5,10 @@
    runtime options, so its heap cap is fixed when it is built, and a search
    whose selector picks most of a notebook of 1500 entries needs more than
    128 MB of it."
-  (:require [clojure.string :as str]
-            [clojure.test :refer [deftest is]]))
+  (:require [clojure.edn :as edn]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
+            [kajero.tls :as tls]))
 
 (def ^:private script (slurp "dev/build-native.sh"))
 
@@ -24,3 +26,14 @@
   ;; every request after it instead of being restarted.
   (is (= ["-R:+ExitOnOutOfMemoryError"] (re-seq #"-R:[+-]ExitOnOutOfMemoryError" script)))
   (is (str/includes? (slurp "README.md") "it exits with code 3 when that heap runs out")))
+
+(deftest every-copy-of-the-tls-groups-is-the-list-of-kajero-tls
+  (let [groups tls/named-groups
+        ;; the lists of the -Djdk.tls.namedGroups options in `text`
+        options (fn [text] (map #(str/split (second %) #",") (re-seq #"-Djdk\.tls\.namedGroups=([\w,]+)" text)))]
+    (is (= [groups] (options script)))
+    (doseq [alias [:run :web :mcp]
+            :let [opts (get-in (edn/read-string (slurp "deps.edn")) [:aliases alias :jvm-opts])]]
+      (is (= [groups] (options (str/join " " opts))) alias))
+    (is (= [groups] (options (slurp "README.md"))))
+    (is (= groups (map second (re-seq #"\[\"(\w+)\" 0x[0-9a-f]{4}\]" (slurp "dev/smoke.clj")))))))
