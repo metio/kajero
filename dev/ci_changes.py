@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: The kajero Authors
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Decide which jobs of the Verify workflow a pull request needs.
+"""Decide which jobs of the Verify workflow a pull request reaches.
 
 Each changed path takes the jobs of the first rule whose pattern it matches.
 A path no rule names runs every job, so a new kind of file is tested until a
-rule says otherwise. The workflow runs every job outside pull requests, and
-every job when this script fails, so it never decides a merge-queue run.
+rule says otherwise. The merge queue runs every job regardless. On the pull
+request itself the aarch64 answer decides whether the macOS job runs, which it
+also does when this script fails; the other jobs wait for the merge queue, and
+the summary names them so the author knows which checks the change can break.
 
     dev/ci_changes.py --base REV --head REV   # compare two revisions
     dev/ci_changes.py PATH...                 # explain the given paths
@@ -163,8 +165,14 @@ def main(argv: list[str]) -> int:
     sys.stdout.write(lines)
     _append("GITHUB_OUTPUT", lines)
 
-    summary = ["## Jobs this pull request runs", ""]
-    summary += [f"- {job}: {'runs' if run[job] else 'skipped'}" for job in JOBS]
+    summary = [
+        "## Jobs this pull request reaches",
+        "",
+        "The merge queue runs every job; "
+        "the pull request itself runs only the macOS build, for aarch64.",
+        "",
+    ]
+    summary += [f"- {job}: {'reached' if run[job] else 'not reached'}" for job in JOBS]
     if reasons:
         summary += ["", "| Path | Rule | Jobs |", "| --- | --- | --- |"]
         summary += [

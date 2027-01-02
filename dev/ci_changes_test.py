@@ -87,19 +87,22 @@ class Rules(unittest.TestCase):
 
 
 class Workflow(unittest.TestCase):
-    def test_every_job_has_an_output_and_a_gated_job(self):
+    def job_condition(self, job: str) -> str:
         text = WORKFLOW.read_text(encoding="utf-8")
+        found = re.search(rf"\n  {re.escape(job)}:\n(?:    .*\n)*?    if: (.*)\n", text)
+        self.assertIsNotNone(found, job)
+        return found.group(1)
+
+    def test_jobs_verify_needs_run_in_the_merge_group_only(self):
         for job in ci_changes.JOBS:
-            self.assertIn(
-                f"{job}: ${{{{ steps.detect.outcome == 'success' && steps.detect.outputs.{job} || 'true' }}}}",
-                text,
-                job,
-            )
-            self.assertRegex(
-                text,
-                rf"\n  {re.escape(job)}:\n(?:    .*\n)*?    if: needs\.changes\.outputs\.{re.escape(job)} == 'true'\n",
-                job,
-            )
+            self.assertEqual(self.job_condition(job), "github.event_name == 'merge_group'", job)
+
+    def test_macos_runs_when_the_change_reaches_aarch64(self):
+        self.assertEqual(self.job_condition("aarch64-macos"), "needs.changes.outputs.aarch64 == 'true'")
+        self.assertIn(
+            "aarch64: ${{ steps.detect.outcome == 'success' && steps.detect.outputs.aarch64 || 'true' }}",
+            WORKFLOW.read_text(encoding="utf-8"),
+        )
 
     def test_verify_waits_for_changes(self):
         text = WORKFLOW.read_text(encoding="utf-8")
