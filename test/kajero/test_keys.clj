@@ -37,14 +37,15 @@
 
 (defn composite-key
   "A fresh composite key in a new owner-only file: {:key-file :public-key
-   :fingerprint :signer}, :signer as kajero.signature/composite-signer
-   makes it."
+   :pubkey :fingerprint :signer}, :pubkey its public key line and :signer
+   as kajero.signature/composite-signer makes it."
   []
   (let [{:keys [private-key public-key]} (composite/generate-key signature/scheme)
         f (str (temp/temp-dir) "/composite.pem")]
     (composite/write-private-key! signature/scheme f private-key)
     {:key-file f
      :public-key public-key
+     :pubkey (signers/public-key-line public-key)
      :fingerprint (signers/fingerprint public-key)
      :signer (signature/composite-signer f)}))
 

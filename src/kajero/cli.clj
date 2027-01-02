@@ -30,9 +30,11 @@
                      where retained anchors live and the witnesses file
                      that pins the witness keys - see kajero.anchor;
                      `anchor make` copies the latest checkpoint valid
-                     under KAJERO_CHECKPOINT_PUBKEY into a new anchor;
-                     the notebook commands compare the records of retired
-                     keys with the anchors - see kajero.cutover
+                     under KAJERO_CHECKPOINT_PUBKEY into a new anchor,
+                     and `anchor make` and `anchor verify` refuse a
+                     checkpoint key that is also a witness; the notebook
+                     commands compare the records of retired keys with the
+                     anchors - see kajero.cutover
      KAJERO_RECHECKS the EDN file configuring the re-checks entries may name
                      (see kajero.recheck.config); `recheck run` runs the
                      due ones as its actor, and writes come back with a
@@ -51,6 +53,8 @@
    `store migrate` and `sync` open the notebooks they name as stores, with
    no index, checkpoint or usage counting, and never create one."
   (:require [briko.cli :as cli]
+            [briko.composite :as composite]
+            [briko.composite.signers :as signers]
             [kajero.anchor :as anchor]
             [briko.fs :as bfs]
             [briko.json :as bj]
@@ -142,7 +146,10 @@
     :desc (str "check citations <entry>@<revision> (at most 100, separated by spaces or commas): whether each"
                " revision exists and is current, its signature and standing; exits 1 unless every one is intact")}
    {:path ["checkpoint"] :max-args 0 :options []
-    :desc "the latest signed checkpoint: its root, age, the records it covers and those now missing"}
+    :desc "the latest signed checkpoint: its root, age, key type, the records it covers and those now missing"}
+   {:path ["key" "generate"] :args "FILE" :max-args 1 :options []
+    :desc (str "a new mldsa87-p384 composite checkpoint key in the new owner-only file FILE; prints the public"
+               " key line to pin as KAJERO_CHECKPOINT_PUBKEY and its fingerprint, and opens no notebook")}
    {:path ["anchor" "make"] :max-args 0 :options []
     :desc (str "a retained anchor of the latest checkpoint valid under KAJERO_CHECKPOINT_PUBKEY, unsigned,"
                " naming the newest anchor as its predecessor; prints its file and digest, which readers pin")}
@@ -477,6 +484,19 @@
                              (zero? (long (get-in checked [:signatures :bad-signature] 0)))
                              (empty? failures)))))
 
+(defn- refuse-witness-checkpoint-key!
+  "Refuses the pinned checkpoint key `pubkey` when the witnesses file text
+   `witnesses-text` names it: the online key that signs checkpoints must
+   never also be an offline witness. A refusal and not a dropped witness,
+   because a witness that pins nothing lowers the signatures an anchor
+   needs."
+  [pubkey witnesses-text]
+  (when-let [fpr (checkpoint/fingerprint pubkey)]
+    (when (some #(= fpr (:fingerprint %)) (:witnesses (anchor/parse-witnesses witnesses-text)))
+      (throw (ex-info (str "the checkpoint key " fpr " is also a witness of KAJERO_ANCHOR_WITNESSES;"
+                           " the key that signs checkpoints must never witness an anchor")
+                      {:reason :anchor/checkpoint-key-is-witness})))))
+
 (defn- run-anchor
   "The result of the parsed anchor command. `getenv` reads the
    environment. `make` and `verify` read files beside the notebook
@@ -484,10 +504,14 @@
    the anchor file and the key."
   [getenv [command pos flags]]
   (let [store {:dir (getenv "KAJERO_DIR") :path (or (getenv "KAJERO_DB") "notes.db")}
-        {:keys [dir witnesses-file]} (anchor/settings getenv store)]
+        {:keys [dir witnesses-file]} (anchor/settings getenv store)
+        ;; a pin may be the path of a file, which only make and verify read
+        read-pin #(checkpoint/settings (fn [v] (when-not (= "KAJERO_CHECKPOINT_KEY" v) (getenv v))) store)]
     (case (second (:path command))
-      "make" (let [cfg (checkpoint/prepare (checkpoint/settings #(when-not (= "KAJERO_CHECKPOINT_KEY" %) (getenv %)) store)
-                                           (some-> (getenv "KAJERO_ACTORS") slurp))
+      "make" (let [pin-settings (read-pin)
+                   _ (when witnesses-file
+                       (refuse-witness-checkpoint-key! (:pubkey pin-settings) (slurp witnesses-file)))
+                   cfg (checkpoint/prepare pin-settings (some-> (getenv "KAJERO_ACTORS") slurp))
                    c (or (:config cfg)
                          (throw (ex-info (str "KAJERO_CHECKPOINT_PUBKEY must pin the checkpoint key an anchor is made under"
                                               (when (seq (:warnings cfg)) (str ": " (str/join "; " (:warnings cfg)))))
@@ -498,7 +522,9 @@
       "sign" (let [f (or (first pos) (throw (ex-info "kajero anchor sign needs FILE" {:reason :kajero/usage})))
                    k (or (one flags :key) (throw (ex-info "kajero anchor sign needs --key" {:reason :kajero/usage})))]
                (anchor/sign! f k))
-      "verify" (let [{:keys [witnesses warnings]}
+      "verify" (let [_ (when witnesses-file
+                         (refuse-witness-checkpoint-key! (:pubkey (read-pin)) (slurp witnesses-file)))
+                     {:keys [witnesses warnings]}
                      (if witnesses-file
                        (anchor/prepare (slurp witnesses-file) (some-> (getenv "KAJERO_ACTORS") slurp))
                        {:witnesses [] :warnings ["KAJERO_ANCHOR_WITNESSES names no witnesses file"]})
@@ -512,6 +538,34 @@
    `run-anchor`."
   [getenv args]
   (run-anchor getenv (parse (cons "anchor" args))))
+
+(defn key-generate!
+  "Writes a new composite checkpoint key to the new file `file`,
+   rw------- from the start, and returns {:file :public-key :fingerprint},
+   the public key line to pin as KAJERO_CHECKPOINT_PUBKEY. Refuses with
+   :kajero/key-exists when anything is at `file`, a symbolic link
+   included."
+  [file]
+  (let [scheme composite/mldsa87-ecdsa-p384-sha512
+        p (.toPath (io/file file))]
+    (when (java.nio.file.Files/exists p (into-array java.nio.file.LinkOption [java.nio.file.LinkOption/NOFOLLOW_LINKS]))
+      (throw (ex-info (str file " exists already") {:reason :kajero/key-exists})))
+    (let [{sk :private-key pk :public-key} (composite/generate-key scheme)]
+      (try
+        (try (composite/write-private-key! scheme (str file) sk)
+             (catch clojure.lang.ExceptionInfo e
+               (if (= :briko.fs/exists (:type (ex-data e)))
+                 (throw (ex-info (str file " exists already") {:reason :kajero/key-exists} e))
+                 (throw e))))
+        {:file (str file)
+         :public-key (signers/public-key-line pk checkpoint/signature-namespace)
+         :fingerprint (signers/fingerprint pk)}
+        (finally (java.util.Arrays/fill ^bytes sk (byte 0)))))))
+
+(defn- run-key
+  "The result of the parsed key command, which opens no notebook."
+  [[_ pos]]
+  (key-generate! (or (first pos) (throw (ex-info "kajero key generate needs FILE" {:reason :kajero/usage})))))
 
 (defn- run-store
   "The result of `kajero store migrate`, on the notebook the environment
@@ -691,6 +745,11 @@
           (shutdown-agents)
           (when (= 1 (:kajero/exit (meta result)))
             (System/exit 1)))
+        ;; nor does a key command: the key is a file of its own
+        "key"
+        (do (print (kp/pretty (run-key parsed)))
+            (flush)
+            (shutdown-agents))
         ;; nor does a token command: the token store lives outside it
         "token"
         (do (print (kp/pretty (run-token env parsed)))

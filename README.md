@@ -93,8 +93,10 @@ reason. `ssh-keygen` skips these lines.
 
 The command line signs with a composite key when `KAJERO_KEY` names one, as
 an unencrypted PKCS#8 PEM file only its owner may read. The servers, agent
-tokens, re-checks and `kajero skill manifest` sign with OpenSSH keys and
-refuse a composite key file by name.
+tokens and re-checks sign records with OpenSSH keys, as `kajero skill
+manifest` signs its manifest, and refuse a composite key file by name. The
+key a server signs [checkpoints](#signed-checkpoints) with may be a
+composite one.
 
 **Upgrade every copy first.** Before the first composite record is written,
 every kajero that reads or syncs the notebook must know the type. An older
@@ -1385,7 +1387,7 @@ Restore into an empty directory, check it, then serve it:
 
 ```sh
 kajero sync s3://kajero-backups/team ~/restore/notes
-KAJERO_DIR=~/restore/notes KAJERO_CHECKPOINT_PUBKEY=~/.config/kajero/checkpoint_ed25519.pub \
+KAJERO_DIR=~/restore/notes KAJERO_CHECKPOINT_PUBKEY='mldsa87-p384 <base64> kajero-checkpoint' \
   kajero store verify
 ```
 
@@ -1402,7 +1404,8 @@ With `KAJERO_CHECKPOINT_PUBKEY` set, `store verify` exits 1, naming the
 reasons under `:checkpoint :failures`, unless a checkpoint vouches for the
 store:
 
-- the pinned key is usable: an ed25519 key the actors file does not grant;
+- the pinned key is usable: an ssh-ed25519 or mldsa87-p384 key the actors
+  file does not grant;
 - a checkpoint valid under the pinned key exists;
 - no checkpoint newer than that one was ignored because it does not
   verify under the pinned key;
@@ -1461,16 +1464,33 @@ fresh checkpoint.
 
 | Variable | Meaning |
 | --- | --- |
-| `KAJERO_CHECKPOINT_KEY` | the private key that signs checkpoints, used by `serve` and `mcp` only |
-| `KAJERO_CHECKPOINT_PUBKEY` | the pinned public key, as its line or a file holding it; defaults to the signing key's own |
+| `KAJERO_CHECKPOINT_KEY` | the private key that signs checkpoints, used by `serve` and `mcp` only: an OpenSSH Ed25519 key or a composite PEM key from `kajero key generate` |
+| `KAJERO_CHECKPOINT_PUBKEY` | the pinned public key, `ssh-ed25519 …` or `mldsa87-p384 <base64> [comment]`, as its line or a file holding it; defaults to the signing key's own |
 | `KAJERO_CHECKPOINT_DIR` | where checkpoints live, by default `<KAJERO_DIR>.checkpoints` or `<KAJERO_DB>.checkpoints` |
 | `KAJERO_CHECKPOINT_INTERVAL` | seconds between checkpoints, 600 |
 | `KAJERO_CHECKPOINT_WRITES` | writes that cause a checkpoint, 64 |
 | `KAJERO_CHECKPOINT_KEEP` | how many checkpoints are kept, 8 |
 
-The checkpoint key must be a dedicated ed25519 key that signs no records: a
-key the actors file grants is refused, and checkpoint signatures use their
-own namespace, `kajero-checkpoint`. The server signs a checkpoint once warm,
+The checkpoint key must be a dedicated key that signs no records: a key the
+actors file grants is refused. Its type alone decides how checkpoints are
+signed and read, with no setting of its own:
+
+| Pinned key | Signature | File beside the checkpoint |
+| --- | --- | --- |
+| `ssh-ed25519 …` | Ed25519 SSHSIG under the namespace `kajero-checkpoint` | `<time>-<root>.checkpoint.sig` |
+| `mldsa87-p384 <base64>` | RFC 10073 composite `id-MLDSA87-ECDSA-P384-SHA512` under the context `kajero-checkpoint` | `<time>-<root>.checkpoint.csig` |
+
+Both sign the same header bytes, and a checkpoint file is the same under
+either key. Both halves of the composite must verify, so a forger has to
+break ML-DSA-87 and ECDSA P-384: a quantum computer that breaks Ed25519
+breaks P-384 too, and ML-DSA-87 still holds. Whoever forges the checkpoint
+key's signature and can write the checkpoint directory makes records read
+as verified or as bad, so a notebook whose records must outlast Ed25519
+pins a composite key. A pin never reads the
+other type's signature: under a composite pin, Ed25519 checkpoints are
+ignored with one warning that counts them, and the reverse. `kajero
+checkpoint`, `kajero_checkpoint` and the home page report the pinned key's
+`:key-type`. The server signs a checkpoint once warm,
 every interval, after the given number of writes and when it stops; a
 notebook whose root did not change signs none. Checkpoints sit beside the
 store, never in it, so neither `git` nor a sync between two directories or
@@ -1480,16 +1500,41 @@ The command line reads checkpoints with `KAJERO_CHECKPOINT_PUBKEY` set, and
 never signs one.
 
 ```sh
-ssh-keygen -t ed25519 -N '' -C kajero-checkpoint -f ~/.config/kajero/checkpoint_ed25519
-export KAJERO_CHECKPOINT_KEY=~/.config/kajero/checkpoint_ed25519
-export KAJERO_CHECKPOINT_PUBKEY=~/.config/kajero/checkpoint_ed25519.pub
+kajero key generate ~/.config/kajero/checkpoint.pem
+# prints {:file … :public-key "mldsa87-p384 <base64> kajero-checkpoint" :fingerprint …}
+export KAJERO_CHECKPOINT_KEY=~/.config/kajero/checkpoint.pem
+export KAJERO_CHECKPOINT_PUBKEY='mldsa87-p384 <base64> kajero-checkpoint'
 ```
+
+`kajero key generate` refuses a path where anything exists, a symbolic link
+included, writes the key rw------- from the start, opens no notebook and
+writes no public key file: paste the printed line into
+`KAJERO_CHECKPOINT_PUBKEY` in the service's unit or plist, where the
+service cannot change it. The server reads the composite key anew for every
+checkpoint, and only from a regular file its own user owns that group and
+others cannot read. A file replaced by another composite key signs nothing: the
+server logs the refusal and keeps the checkpoints it has. A Kubernetes secret volume mounts each key as a
+root-owned symbolic link, so copy it into place with mode 0600 when the
+container starts.
+
+To move a notebook from an Ed25519 checkpoint key to a composite one:
+
+1. `kajero checkpoint` shows `:missing 0`, or record the missing records it
+   lists: they are not carried across the change.
+2. `kajero anchor make` and `kajero anchor sign` retain the last Ed25519
+   checkpoint, its missing records included, under the composite witnesses
+   (see [Retained anchors](#retained-anchors)).
+3. Generate the composite key and pin it.
+4. Restart the server. It ignores the Ed25519 checkpoints, judges every
+   record once and signs a `.csig` checkpoint; until then `kajero store
+   verify` with the new pin exits 1, as for any fresh key.
+5. `kajero checkpoint` shows `:key-type "mldsa87-p384"` and a checkpoint
+   covering every record. The old checkpoints are pruned over time.
 
 
 ## Retained anchors
 
-Checkpoints are a cache: the newest few are kept, under an ed25519 key that
-a quantum computer breaks. A retained anchor is the notebook's long-lived
+Checkpoints are a cache: only the newest few are kept. A retained anchor is the notebook's long-lived
 root. It holds one checkpoint's header and leaves, so every record hash and
 verdict of that moment, and is never pruned. tik's witness keys sign it
 with the RFC 10073 composite `id-MLDSA87-ECDSA-P384-SHA512` under the
@@ -1501,7 +1546,7 @@ A reader pins an anchor by its digest, which involves no signature.
 
 ```sh
 # where the notebook is, with the checkpoint key pinned
-KAJERO_DIR=~/notes KAJERO_CHECKPOINT_PUBKEY=~/.config/kajero/checkpoint_ed25519.pub \
+KAJERO_DIR=~/notes KAJERO_CHECKPOINT_PUBKEY='mldsa87-p384 <base64> kajero-checkpoint' \
   kajero anchor make
 # where the offline witness key is
 kajero anchor sign ~/notes.anchors/20261221T101500000Z-1a2b3c4d5e6f7a8b.anchor --key witness.pem
@@ -1524,7 +1569,10 @@ signature from every pinned witness.
 | `KAJERO_ANCHOR_WITNESSES` | the witnesses file: one `<name> mldsa87-p384 <base64>` line per witness key, the canonical base64 of the 2689-byte key, the name letters, digits and `._@+-` |
 
 A witness key that the actors file also names for a record signer pins
-nothing, and neither does a key named on two lines. Anchors sit beside the
+nothing, and neither does a key named on two lines. `anchor make` and
+`anchor verify` refuse, with `:anchor/checkpoint-key-is-witness`, a
+witnesses file that names the pinned composite checkpoint key: the online
+key that signs checkpoints must never also be an offline witness. Anchors sit beside the
 store, like checkpoints, so neither a sync nor a backup carries them; keep
 them, and publish each digest the day it is made. The server and the
 notebook commands read both variables too, once a key is retired.
@@ -1803,6 +1851,7 @@ bb kajero revise <id> --base <revision> --body-append - < addendum.md
 bb kajero labels
 bb kajero usage
 bb kajero checkpoint
+bb kajero key generate ~/.config/kajero/checkpoint.pem   # see Signed checkpoints
 bb kajero verify-citations 0d3606b0@sha256-<64 hex digits> <entry>@<revision>
 bb kajero store verify
 bb kajero store migrate            # what --apply would change

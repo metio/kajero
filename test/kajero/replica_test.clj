@@ -9,6 +9,7 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
+            [kajero.blob :as blob]
             [kajero.cli :as cli]
             [kajero.core :as k]
             [kajero.record :as record]
@@ -280,3 +281,26 @@
       (let [r (sync! a b actors)]
         (is (= {:revision 1} (:added r)) "the next sync copies it with its signature")
         (is (zero? (:signed r)))))))
+
+(deftest the-newest-checkpoint-travels-with-either-signature
+  (let [from (blob/directory (str (temp/temp-dir) "/from"))
+        to (blob/directory (str (temp/temp-dir) "/to"))
+        a "20261201T000000000Z-0123456789abcdef.checkpoint"
+        b "20261202T000000000Z-fedcba9876543210.checkpoint"
+        c "20261203T000000000Z-00112233445566ff.checkpoint"]
+    (blob/put-blob! from (str a ".sig") (.getBytes "ed") false)
+    (blob/put-blob! from a (.getBytes "a") false)
+    (blob/put-blob! from (str b ".csig") (.getBytes "pq") false)
+    (blob/put-blob! from b (.getBytes "b") false)
+    (blob/put-blob! from c (.getBytes "unsigned") false)
+    (testing "a .csig-only checkpoint is chosen, one without a signature is not"
+      (is (= b (replica/newest-checkpoint from))))
+    (testing "it arrives with its .csig"
+      (is (= {:checkpoint b :copied true} (replica/sync-checkpoint! from to b {})))
+      (is (= "pq" (String. ^bytes (blob/fetch to (str b ".csig")))))
+      (is (nil? (blob/fetch to (str b ".sig")))))
+    (testing "every signature present travels"
+      (blob/put-blob! from (str a ".csig") (.getBytes "pq2") false)
+      (replica/sync-checkpoint! from to a {})
+      (is (= "ed" (String. ^bytes (blob/fetch to (str a ".sig")))))
+      (is (= "pq2" (String. ^bytes (blob/fetch to (str a ".csig"))))))))

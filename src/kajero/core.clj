@@ -110,7 +110,15 @@
         latest (:latest loaded)
         actors (get-in latest [:header :actors])
         seeded (if latest (verify/seed! reg actors (:leaves latest)) 0)
-        warnings (cond-> (mapv #(str "checkpoint " (:file %) " ignored: " (:reason %)) (:warnings loaded))
+        {other true own false} (group-by #(some? (:other-key-type %)) (:warnings loaded))
+        warnings (cond-> (mapv #(str "checkpoint " (:file %) " ignored: " (:reason %)) own)
+                   (seq other)
+                   (conj (str (count other) (if (= 1 (count other)) " checkpoint is" " checkpoints are") " signed under an " (:other-key-type (first other))
+                              " key while the pinned checkpoint key is " (get-in @ck [:config :key-type])
+                              (if (= 1 (count other)) "; it is ignored" "; they are ignored")
+                              (when-not latest
+                                (str ", every record is judged again, and the next checkpoint is signed"
+                                     " under the pinned key"))))
                    (and latest (not= actors (:digest reg)))
                    (conj (str "the actors file changed since checkpoint " (:file latest)
                               ", so every signature is judged again")))]
@@ -659,6 +667,7 @@
                :signing? (boolean (:key config))
                :warnings warnings}
         config (assoc :dir (:dir config)
+                      :key-type (:key-type config)
                       :ignored (vec (:ignored c))
                       :warm-up (warm-up-status c)
                       :seeded seeded
@@ -678,8 +687,8 @@
 
 (defn checkpoint-status
   "Where the notebook's checkpoints stand: whether they are on and this
-   process signs them, where the warm-up - see warm-up! - stands, the root
-   of the records as they are now, the latest valid checkpoint with its
+   process signs them, the type of the pinned key, where the warm-up -
+   see warm-up! - stands, the root of the records as they are now, the latest valid checkpoint with its
    root, time and age, how many records it covers unchanged, the records
    it held that are missing now (the first `missing-shown` of them
    listed), the writes since it was signed, the checkpoints newer than it

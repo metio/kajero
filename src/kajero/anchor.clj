@@ -4,11 +4,11 @@
   "Retained anchors: the long-lived root of a notebook's records and
    their signature verdicts.
 
-   A checkpoint (kajero.checkpoint) is a cache. It is signed with an
-   Ed25519 key, kept only among the newest few and spares a start from
-   judging again what it covers. An anchor says what a checkpoint says,
-   for as long as the anchor is kept, under a signature that a quantum
-   computer does not break: it carries one checkpoint's header and
+   A checkpoint (kajero.checkpoint) is a cache. It is kept only among
+   the newest few and spares a start from judging again what it covers.
+   An anchor says what a checkpoint says, for as long as the anchor is
+   kept, under signatures of offline witnesses that a quantum computer
+   does not break: it carries one checkpoint's header and
    leaves, is never pruned, and each witness signs it with the RFC 10073
    composite id-MLDSA87-ECDSA-P384-SHA512 under the context string
    `kajero-anchor`. The witness keys are tik's witness keys; the context

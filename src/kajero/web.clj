@@ -483,10 +483,10 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
    checkpoint is still being compared while the notebook warms up, an
    alert naming the records of the latest checkpoint that are gone and
    every warning about a checkpoint, else one line with the latest
-   checkpoint's root and age, and what is known about backdated records of
+   checkpoint's root, age and key type, and what is known about backdated records of
    retired keys; nothing when checkpoints are off and no key has an end."
   [nb]
-  (let [{:keys [enabled? warnings latest covered records missing missing-records warm-up backdating]} (k/checkpoint-status nb)
+  (let [{:keys [enabled? warnings key-type latest covered records missing missing-records warm-up backdating]} (k/checkpoint-status nb)
         gone (if (number? missing) (long missing) 0)]
     (when (or enabled? (seq warnings) backdating)
       [:div
@@ -512,7 +512,7 @@ var r=(!isNaN(na)&&!isNaN(nc))?na-nc:a.localeCompare(c);return asc?r:-r});rows.f
             [:ul (for [w warnings] [:li w])])])
        (when (and latest (number? missing))
          [:p.meta (str "Checkpoint " (subs (:root latest) 0 19) "… signed " (when-str (:at latest))
-                       ", covering " covered " of " records " records.")])])))
+                       " under the pinned " key-type " key, covering " covered " of " records " records.")])])))
 
 (defn- home
   "The home page: the saved pages and the recently changed entries."
