@@ -52,11 +52,17 @@
          :jvm-opts ["--enable-native-access=ALL-UNNAMED"]
          :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}}
          :main-opts ["-m" "kaocha.runner"]}
-  :web {:jvm-opts ["--enable-native-access=ALL-UNNAMED"]
+  ;; :web, :mcp and :run offer the key exchange groups of
+  ;; kajero.tls/named-groups on the TLS connections they open. :test leaves
+  ;; the property out, so its TLS tests see what kajero.tls sets itself
+  :web {:jvm-opts ["--enable-native-access=ALL-UNNAMED"
+                   "-Djdk.tls.namedGroups=SecP384r1MLKEM1024,X25519MLKEM768,x25519,secp384r1,secp256r1,secp521r1"]
         :main-opts ["-m" "kajero.web"]}
-  :mcp {:jvm-opts ["--enable-native-access=ALL-UNNAMED"]
+  :mcp {:jvm-opts ["--enable-native-access=ALL-UNNAMED"
+                   "-Djdk.tls.namedGroups=SecP384r1MLKEM1024,X25519MLKEM768,x25519,secp384r1,secp256r1,secp521r1"]
         :main-opts ["-m" "kajero.mcp"]}
-  :run {:jvm-opts ["--enable-native-access=ALL-UNNAMED"]
+  :run {:jvm-opts ["--enable-native-access=ALL-UNNAMED"
+                   "-Djdk.tls.namedGroups=SecP384r1MLKEM1024,X25519MLKEM768,x25519,secp384r1,secp256r1,secp521r1"]
         :main-opts ["-m" "kajero.cli"]}
   :eastwood {:extra-paths ["test"]
              :jvm-opts ["--enable-native-access=ALL-UNNAMED"]

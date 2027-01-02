@@ -444,6 +444,11 @@ server's own or a reverse proxy that terminates TLS:
 | `KAJERO_TLS_CERT`, `KAJERO_TLS_KEY` | a PEM certificate chain and its unencrypted PKCS#8 key (owner-only); TLS 1.3 and 1.2. A renewed certificate takes effect at the next restart |
 | `KAJERO_TRUSTED_PROXIES` | the addresses or networks (`10.0.0.5`, `fd00::/8`) of the reverse proxies, comma-separated |
 
+The server's own TLS accepts the hybrid post-quantum key exchange groups
+SecP384r1MLKEM1024 and X25519MLKEM768, and the classical x25519, secp384r1,
+secp256r1 and secp521r1 for clients without a hybrid. The client chooses among
+them: the server takes the first key share the client sends that it supports.
+
 Without TLS of its own, a server on a network address answers only its trusted
 proxies (403 to anybody else), so nobody reaches it in plain text around the
 proxy. `X-Forwarded-For` and `X-Forwarded-Host` count only from a trusted
@@ -828,8 +833,10 @@ run time, which `MemoryDenyWriteExecute=yes` forbids; remove that line for a
 
 Caddy terminates TLS, obtains and renews the certificate, and forwards the
 client's address in `X-Forwarded-For` and the public host in
-`X-Forwarded-Host`, which kajero reads from a trusted proxy only. With Caddy and
-kajero on the same machine, kajero stays on loopback:
+`X-Forwarded-Host`, which kajero reads from a trusted proxy only. The key
+exchange groups of a client's TLS connection are Caddy's to choose, since that
+connection ends there. With Caddy and kajero on the same machine, kajero stays
+on loopback:
 
 ```
 kajero.example.org {
@@ -1948,6 +1955,21 @@ argument to kajero, an argument beginning with `-X`, `-XX:` or `-D`
 included, and takes no runtime options; its heap is capped at 512 MB when
 it is built, and it exits with code 3 when that heap runs out, so systemd
 or launchd restarts it. The uberjar takes the JVM's options as usual.
+
+On the TLS connections it opens, to GitHub, cited URLs, the OpenID provider
+and S3, the binary offers the key exchange groups SecP384r1MLKEM1024,
+X25519MLKEM768, x25519, secp384r1, secp256r1 and secp521r1 in this order, fixed
+when it is built. The uberjar offers the JDK's own default unless the option
+names the same list:
+
+```sh
+java --enable-native-access=ALL-UNNAMED \
+  -Djdk.tls.namedGroups=SecP384r1MLKEM1024,X25519MLKEM768,x25519,secp384r1,secp256r1,secp521r1 \
+  -jar kajero.jar serve
+```
+
+The two hybrid groups need JDK 25.0.5 or later; an older JDK drops their names
+without a message and offers the classical ones only.
 
 To build both locally, with the toolchain from breto and a static zlib
 (`zlib1g-dev` on Debian and Ubuntu, `zlib-ng-compat-static` on Fedora):
