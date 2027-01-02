@@ -39,7 +39,7 @@
   ([kind]
    (when-let [{:keys [key actors]} (keys/keypair "claude")]
      (when-let [[ck pub] (if (= :composite kind)
-                           ((juxt :key :pubkey) (keys/composite-key-file))
+                           ((juxt :key-file :pubkey) (keys/composite-key))
                            (when-let [ck (keys/key-file)] [ck (str/trim (slurp (str ck ".pub")))]))]
        (let [notes (str (temp/temp-dir) "/notes")
              cfg (merge checkpoint/defaults {:dir (str notes ".checkpoints") :key ck :pubkey pub})
@@ -225,6 +225,28 @@
               (is (str/includes? (ex-message e) (checkpoint/fingerprint (:pubkey s))))))))
       (finally (k/close! (:nb s))))))
 
+(deftest an-anchor-states-the-composite-verdicts-of-its-checkpoint
+  (when-let [s (setup)]
+    (try
+      (let [writer (keys/composite-key)
+            w (witness! "witness")]
+        (spit (:actors s) (str (keys/composite-line "claude" writer) "\n") :append true)
+        (k/write! (:nb s) {:title "by composite" :labels {"kind" "fact"} :actor "claude" :key (:signer writer)})
+        (write-and-checkpoint! s "by SSHSIG")
+        (witnesses-file! s w)
+        (let [made (run s "make")
+              path (str (:notes s) ".anchors/" (:file made))]
+          (is (= {"verified:canonical" 1 "verified:mldsa87-p384" 1}
+                 (frequencies (map :verdict (:leaves (anchor/read-anchor (Files/readAllBytes (.toPath (io/file path)))))))))
+          (run s "sign" path "--key" (:key-file w))
+          (is (zero? (exit (run s "verify")))))
+        (testing "a writer's composite key pins no witness"
+          (let [line (str "w " anchor/key-type " " (.encodeToString (Base64/getEncoder) ^bytes (:public-key writer)))
+                {:keys [witnesses warnings]} (anchor/prepare line (keys/composite-line "claude" writer [:observation]))]
+            (is (empty? witnesses))
+            (is (= 1 (count warnings))))))
+      (finally (k/close! (:nb s))))))
+
 (deftest make-needs-a-pinned-checkpoint-key
   (when-let [s (setup)]
     (try
@@ -238,3 +260,32 @@
     (spit f "{:format 1}\n")
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not valid" (anchor/sign! f (:key-file w))))
     (is (not (.exists (io/file (str f ".csig." (:fingerprint w))))))))
+
+(deftest an-anchor-or-signature-that-can-not-be-read-is-reported
+  (when-let [s (setup)]
+    (try
+      (let [w (witness! "witness")
+            _ (witnesses-file! s w)
+            dir (str (:notes s) ".anchors/")
+            made (vec (for [t ["first" "second" "third"]]
+                        (do (write-and-checkpoint! s t)
+                            (let [m (run s "make")]
+                              (run s "sign" (str dir (:file m)) "--key" (:key-file w))
+                              m))))
+            problems #(mapv :problems (:anchors (run s "verify")))
+            unreadable! (fn [f] (Files/setPosixFilePermissions (.toPath (io/file f)) #{}))]
+        (is (= [[] [] []] (problems)))
+        (is (= #{:file :digest :root :at :anchored :previous :signatures :problems}
+               (set (keys (first (:anchors (run s "verify")))))))
+        ;; root reads every file, whatever its mode
+        (when-not (= "root" (System/getProperty "user.name"))
+          (unreadable! (str dir (anchor/sidecar-name (:file (made 2)) (:fingerprint w))))
+          (is (= :bad-signature (-> (run s "verify") :anchors last :signatures (get (:fingerprint w)))))
+          (unreadable! (str dir (:file (made 1))))
+          (let [[a b c] (problems)]
+            (is (= [] a))
+            (is (= 1 (count b)))
+            (is (str/starts-with? (first b) "unreadable: "))
+            (is (some #(str/includes? % "predecessor") c)))
+          (is (not (contains? (second (:anchors (run s "verify"))) :digest)))))
+      (finally (k/close! (:nb s))))))

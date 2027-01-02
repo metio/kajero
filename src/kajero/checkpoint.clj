@@ -54,6 +54,7 @@
             [clojure.string :as str]
             [kajero.merkle :as merkle]
             [kajero.record :as record]
+            [kajero.signature :as signature]
             [kajero.verify :as verify])
   (:import (java.io File)
            (java.net URLDecoder URLEncoder)
@@ -215,16 +216,6 @@
     "mldsa87-p384" (contains? (signers/named-keys actors-text) (fingerprint pubkey))
     true))
 
-(defn- composite-key-file?
-  "Whether the key file at `path` starts with the PEM label of a composite
-   private key. It only picks the reader; the key read grants nothing
-   until its public key passes the same checks as a pin."
-  [path]
-  (try
-    (with-open [r (io/reader (io/file path))]
-      (= (str "-----BEGIN" " PRIVATE KEY-----") (some-> (.readLine ^java.io.BufferedReader r) str/trim)))
-    (catch Exception _ false)))
-
 (defn- composite-pubkey
   "The public key line of the composite private key in the file at `path`."
   [path]
@@ -234,12 +225,12 @@
 
 (defn- derive-pubkey
   "The public key line of the signing key at `path`, read as the type of
-   the pin `pin`, or by the key file's own label without a pin."
+   the pin `pin`, or as what the key file holds without a pin."
   [path pin]
   (if (case (key-type pin)
         "mldsa87-p384" true
         "ssh-ed25519" false
-        (composite-key-file? path))
+        (signature/composite-key-file? path))
     (composite-pubkey path)
     (sign/pubkey path)))
 

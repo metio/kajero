@@ -7,6 +7,7 @@
             [clojure.test :refer [deftest is testing use-fixtures]]
             [kajero.core :as k]
             [kajero.index :as index]
+            [kajero.merkle :as merkle]
             [kajero.paths :as paths]
             [kajero.print :as print]
             [kajero.record :as record]
@@ -62,6 +63,7 @@
   {:entries (set (store/entries s))
    :revisions (into {} (for [e ["a" "b" "c"]] [e (store/revisions s e)]))
    :observations (into {} (for [e ["a" "b" "c"]] [e (set (store/observations s e))]))
+   :hashed-observations (into {} (for [e ["a" "b" "c"]] [e (set (store/hashed-observations s e))]))
    :links (into {} (for [e ["a" "b" "c"]] [e (set (store/links s e))]))
    :heads (into {} (for [e ["a" "b" "c"]] [e (store/head s e)]))
    :authorship (into {} (for [e ["a" "b"]] [e (store/authorship s e)]))
@@ -99,7 +101,9 @@
       (is (= (shape a) (set (map (juxt :source :type :target) (store/links (index/inner s) a))))
           "the store behind it agrees"))
     (is (:superseded? (k/entry nb a)))
-    (is (= #{b c d} (ids (k/search nb "not superseded"))))))
+    (is (= #{b c d} (ids (k/search nb "not superseded"))))
+    (k/retire! nb c {:base (:revision (k/entry nb c)) :reason "a link set by mistake" :actor "claude"})
+    (is (= #{a b d} (ids (k/search nb "not superseded"))) "a retired source supersedes nothing")))
 
 (deftest a-self-link-is-held-once
   (let [nb (k/notebook (location))
@@ -214,8 +218,32 @@
                        [:revision (assoc rec :sig nil)] [:observation (assoc obs :sig nil)] [:link (assoc link :sig nil)]])]
     (is (identical? sig (get-in state [:entries "a" :head :sig])))
     (is (= [sig] (map :sig (get-in state [:entries "a" :observations]))))
+    (is (= [[(record/hash-of obs) sig]] (map (juxt first (comp :sig second)) (get-in state [:entries "a" :hashed-observations]))))
     (is (= [sig] (map :sig (get-in state [:links "a"]))))
     (is (= [sig] (map :sig (get-in state [:links "b"]))))))
+
+(defn- orders
+  "Every order of `xs`."
+  [xs]
+  (if (empty? xs) [[]] (for [i (range (count xs)) p (orders (concat (take i xs) (drop (inc i) xs)))] (cons (nth xs i) p))))
+
+(deftest one-hash-under-several-kinds-gives-one-tree-in-every-order
+  (let [h (str "sha256-" (str/join (repeat 64 "a")))
+        leaf (fn [kind sig verdict] {:hash h :sig (when sig (str "sha256-" (str/join (repeat 64 sig)))) :verdict verdict
+                                     :kind kind :entries []})
+        kept (fn [leaves]
+               (let [trees (concat (map #(#'index/merge-leaves merkle/empty-tree %) (orders leaves))
+                                   ;; and leaf by leaf, as later refreshes add them
+                                   (map #(reduce (fn [t l] (#'index/merge-leaves t [l])) merkle/empty-tree %) (orders leaves)))]
+                 (is (= 1 (count (set (map merkle/digest trees)))))
+                 (merkle/lookup (first trees) h)))
+        good (leaf :link "1" "verified:mldsa87-p384")]
+    (is (= good (kept [(leaf :revision "1" "bad-signature") (leaf :observation "1" "bad-signature") good
+                       (leaf :page nil "unsigned")])))
+    (is (= :observation (:kind (kept [(leaf :page "1" "bad-signature") (leaf :observation "2" "bad-signature")
+                                      (leaf :revision nil "unsigned")]))))
+    (is (= :revision (:kind (kept [(leaf :page "1" "verified:canonical") (leaf :revision "1" "verified:canonical")
+                                   (leaf :link "1" "verified:legacy")]))))))
 
 (deftest a-signature-written-after-its-record-shows-on-the-entry
   (when-let [{:keys [key actors]} (and (= :files *backend*) (keys/keypair "seb"))]
@@ -385,7 +413,7 @@
           (is (zero? @checked) "the signature verdict was judged when the revision was written"))))))
 
 (deftest a-failure-after-a-write-landed-does-not-fail-the-write
-  (let [s (index/indexed (store/open (location)) {:on-append (fn [_ _] (throw (ex-info "boom" {})))})
+  (let [s (index/indexed (store/open (location)) {:on-append (fn [_ _ _ _] (throw (ex-info "boom" {})))})
         rec {:entry "a" :seq 1 :title "A" :actor "claude" :evidence [] :at "2026-11-26T10:00:00Z"}]
     (binding [*err* (java.io.StringWriter.)]
       (is (= (record/hash-of rec) (store/append! s :revision rec nil))))

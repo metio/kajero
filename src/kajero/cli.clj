@@ -10,7 +10,10 @@
      KAJERO_SIGNING  required or optional (default optional)
      KAJERO_ACTORS   the allowed-signers file signatures are checked against
      KAJERO_ACTOR    the actor a write names
-     KAJERO_KEY      the private key a write is signed with
+     KAJERO_KEY      the private key a write is signed with: an OpenSSH key,
+                     or a composite key file (ML-DSA-87 with P-384, PEM) that
+                     only its owner may read, whose public key KAJERO_ACTORS
+                     grants on an mldsa87-p384 line (see kajero.signature)
      KAJERO_TIK_ROOT the tik store whose tickets evidence cites as tik:<id>;
                      `get` shows a cited ticket as :verification :pending
                      unless --verify makes it wait for the verdicts
@@ -29,7 +32,9 @@
                      `anchor make` copies the latest checkpoint valid
                      under KAJERO_CHECKPOINT_PUBKEY into a new anchor,
                      and `anchor make` and `anchor verify` refuse a
-                     checkpoint key that is also a witness
+                     checkpoint key that is also a witness; the notebook
+                     commands compare the records of retired keys with the
+                     anchors - see kajero.cutover
      KAJERO_RECHECKS the EDN file configuring the re-checks entries may name
                      (see kajero.recheck.config); `recheck run` runs the
                      due ones as its actor, and writes come back with a
@@ -70,6 +75,7 @@
             [kajero.recheck.scheduler :as scheduler]
             [kajero.replica :as replica]
             [kajero.s3 :as s3]
+            [kajero.signature :as signature]
             [kajero.skills :as skills]
             [kajero.store :as store]
             [kajero.tokens :as tokens]
@@ -82,6 +88,9 @@
    stdin after parsing (`one`), so briko.cli sees it as an ordinary value."
   {:body {:name :body :ref "B"}
    :data {:name :data :ref "EDN"}
+   :data-patch {:name :data-patch :ref "EDN"}
+   :body-edits {:name :body-edits :ref "EDN"}
+   :body-append {:name :body-append :ref "TEXT"}
    :label {:name :label :ref "K=V" :repeat? true}
    :evidence {:name :evidence :ref "E" :repeat? true}
    :base {:name :base :ref "REV"}
@@ -117,9 +126,10 @@
    {:path ["labels"] :max-args 0 :options [] :desc "labels in use, with counts"}
    {:path ["write"] :args "TITLE" :max-args 1 :options [:body :data :label :evidence]
     :desc "a new entry; it needs at least one --label"}
-   {:path ["revise"] :args "ID" :max-args 1 :options [:base :bases :title :body :data :label :evidence]
+   {:path ["revise"] :args "ID" :max-args 1 :options [:base :bases :title :body :body-edits :body-append :data :data-patch :label :evidence]
     :desc (str "a new revision of an entry; --base names its current revision, and for a forked entry"
-               " --bases names every head, once each")}
+               " --bases names every head, once each; --data-patch, --body-edits and --body-append"
+               " change part of the current data or body")}
    {:path ["observe"] :args "ID held|failed|missed" :max-args 2 :options [:revision :selector :evidence]
     :desc "held or failed needs --evidence; missed needs --selector, the search that did not find the entry"}
    {:path ["observe-many"] :args "[FILE]" :max-args 1 :options []
@@ -199,7 +209,7 @@
    usage shows each command's synopsis."
   {:usage "kajero <command> [args]"
    :commands (mapv (fn [c] {:name (str/join "." (:path c)) :usage (synopsis c) :desc (:desc c)}) commands)
-   :notes (str "A value of - for --body, --data or another text option reads it from stdin; a value"
+   :notes (str "A value of - for --body, --data or another text option reads it from stdin, for one option at most; a value"
                " that starts with - is written --name=-value. Data is EDN; an entry labelled kind=schema holds"
                " a malli schema, and schema=ID checks data against one. An entry labelled kind=migration holds"
                " {:from SCHEMA :to SCHEMA :steps [...]}.")})
@@ -242,7 +252,9 @@
   "[command positional {option value}] read from args, the command's
    options parsed by briko.cli: an unknown option, a repeated one other
    than --label and --evidence, one without a value and more positionals
-   than the command takes are refused with the command's usage line."
+   than the command takes are refused with the command's usage line. So is
+   a second option whose value is -, because the first one read leaves
+   nothing on stdin for it."
   [args]
   (let [[command more] (command-of args)
         refuse #(throw (ex-info (str % "\nusage: kajero " (synopsis command)) {:reason :kajero/usage}))
@@ -251,6 +263,10 @@
     (when (and (:max-args command) (< (:max-args command) (count pos)))
       (refuse (str "kajero " (str/join " " (:path command)) " takes at most " (:max-args command)
                    " argument" (when (not= 1 (:max-args command)) "s"))))
+    (let [from-stdin (filter #(= "-" (get flags %)) (:options command))]
+      (when (next from-stdin)
+        (refuse (str "only one option may read stdin through -, not "
+                     (str/join " and " (map #(str "--" (name %)) from-stdin))))))
     [command pos flags]))
 
 (defn- env
@@ -274,10 +290,23 @@
   [flags]
   (when (contains? flags :data) {:data (data/read-edn (one flags :data))}))
 
+(defn- partial-of
+  "The partial changes of a revision the flags carry, as k/revise! takes
+   them: :data-patch and :body-edits read from EDN, :body-append as text."
+  [flags]
+  (cond-> {}
+    (contains? flags :data-patch) (assoc :data-patch (data/read-edn (one flags :data-patch)))
+    (contains? flags :body-edits) (assoc :body-edits (data/read-edn (one flags :body-edits)))
+    (contains? flags :body-append) (assoc :body-append (one flags :body-append))))
+
 (defn- writer
-  "The writer KAJERO_ACTOR and KAJERO_KEY name."
-  []
-  {:actor (env "KAJERO_ACTOR") :key (env "KAJERO_KEY")})
+  "The writer KAJERO_ACTOR and KAJERO_KEY name: :key is the path of an
+   OpenSSH key, or the signer of a composite key file."
+  ([] (writer env))
+  ([getenv]
+   (let [k (getenv "KAJERO_KEY")]
+     {:actor (getenv "KAJERO_ACTOR")
+      :key (if (signature/composite-key-file? k) (signature/composite-signer k) k)})))
 
 (defn- usage-report
   "The two lists of the usage counts, with the day the counting began."
@@ -317,6 +346,7 @@
   [getenv served [command pos flags]]
   (case (second (:path command))
     "manifest" (let [catalog (or @served (throw (ex-info "this build serves no skill" {:reason :kajero/no-skills})))]
+                 (signature/refuse-composite-key! (getenv "KAJERO_KEY") "KAJERO_KEY")
                  (skills/signed-entries catalog {:actor (getenv "KAJERO_ACTOR") :key (getenv "KAJERO_KEY")}))
     "verify" (let [f (first pos)
                    entries (read-entries (if (or (nil? f) (= "-" f)) (slurp *in*) (slurp f)))
@@ -436,17 +466,20 @@
    store, and the coverage of its latest checkpoint, with the reasons it
    fails under :checkpoint :failures - see checkpoint-failures. A
    checkpoint key is pinned when the notebook was opened with checkpoint
-   settings."
+   settings. Records of retired keys that no anchor vouches for are
+   reported under :backdating and fail nothing, since one synced late reads
+   as one dated back - see kajero.core/backdating."
   [nb]
   (let [s (index/inner (:store nb))
         checked (layout/check s (verify/verifier (:actors nb)))
         ck (k/checkpoint-status nb)
         failures (checkpoint-failures ck (some? (:checkpoints nb)))
-        report (assoc checked :checkpoint
-                      (cond-> (select-keys ck [:enabled? :records :covered :missing :root :latest :warnings])
-                        (and (int? (:records ck)) (int? (:covered ck)))
-                        (assoc :uncovered (- (long (:records ck)) (long (:covered ck))))
-                        (seq failures) (assoc :failures failures)))]
+        report (cond-> (assoc checked :checkpoint
+                              (cond-> (select-keys ck [:enabled? :records :covered :missing :root :latest :warnings])
+                                (and (int? (:records ck)) (int? (:covered ck)))
+                                (assoc :uncovered (- (long (:records ck)) (long (:covered ck))))
+                                (seq failures) (assoc :failures failures)))
+                 (:backdating ck) (assoc :backdating (:backdating ck)))]
     (exit-unless report (and (zero? (long (:problems checked)))
                              (zero? (long (get-in checked [:signatures :bad-signature] 0)))
                              (empty? failures)))))
@@ -622,7 +655,8 @@
                                                         :title (one flags :title)
                                                         :body (one flags :body) :labels (labels-of flags)
                                                         :evidence (get flags :evidence)}
-                                              (data-of flags)))
+                                              (data-of flags)
+                                              (partial-of flags)))
     "observe" (k/observe! nb (first pos) (merge (writer) {:outcome (second pos) :revision (one flags :revision)
                                                           :evidence (get flags :evidence)
                                                           :selector (one flags :selector)}))
@@ -667,7 +701,8 @@
                               ;; reading checkpoints needs no signing key, and
                               ;; only KAJERO_CHECKPOINT_PUBKEY pins the key they
                               ;; are read under
-                              :checkpoint (checkpoint/settings #(when-not (= "KAJERO_CHECKPOINT_KEY" %) (env %)) store)))]
+                              :checkpoint (checkpoint/settings #(when-not (= "KAJERO_CHECKPOINT_KEY" %) (env %)) store)
+                              :anchors (anchor/settings env store)))]
     (try (let [r (run-notebook nb parsed)]
            (print (kp/pretty r))
            (flush)

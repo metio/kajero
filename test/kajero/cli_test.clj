@@ -212,3 +212,46 @@
         (java.nio.file.Files/createSymbolicLink (.toPath (java.io.File. link)) (.toPath (java.io.File. (str d "/nowhere")))
                                                 (make-array java.nio.file.attribute.FileAttribute 0))
         (is (= :kajero/key-exists (:reason (ex-data (try (cli/key-generate! link) nil (catch clojure.lang.ExceptionInfo e e))))))))))
+
+;; ------------------------------------------------------- partial revisions
+
+(deftest revise-takes-a-partial-change
+  (let [nb (notebook)
+        {:keys [entry]} (k/write! nb {:title "hub" :labels {"kind" "fact"} :actor "seb" :body "three workers"
+                                      :data [{:id "q1" :status "open"} {:id "q2"}]})
+        current #(k/entry nb entry)
+        revise (fn [& args]
+                 (with-redefs [cli/writer (constantly {:actor "seb"})]
+                   (#'cli/run-command nb (into ["revise" entry "--base" (:revision (current))] args))))]
+    (testing "rows by key, and a new row"
+      (revise "--data-patch" "[[:assoc [{:id \"q1\"} :status] \"done\"] [:dissoc [{:id \"q2\"}]] [:append [] {:id \"q3\"}]]")
+      (is (= [{:id "q1" :status "done"} {:id "q3"}] (:data (current))))
+      (is (= "three workers" (:body (current)))))
+    (testing "body edits and appended text together"
+      (revise "--body-edits" "[{:old \"three\" :new \"four\"}]" "--body-append" ", all up")
+      (is (= "four workers, all up" (:body (current)))))
+    (testing "text from stdin"
+      (with-in-str "\nfrom stdin" (revise "--body-append" "-"))
+      (is (= "four workers, all up\nfrom stdin" (:body (current))))
+      (with-in-str "[{:old \"four\" :new \"five\"}]" (revise "--body-edits" "-"))
+      (is (= "five workers, all up\nfrom stdin" (:body (current))))
+      (with-in-str "[[:dissoc [{:id \"q3\"}]]]" (revise "--data-patch" "-"))
+      (is (= [{:id "q1" :status "done"}] (:data (current)))))
+    (testing "a refused change leaves the revision as it was"
+      (let [before (:revision (current))]
+        (doseq [[message args]
+                {"a revision takes either whole data or a data patch" ["--data" "{}" "--data-patch" "[]"]
+                 "a revision takes either a whole body or body edits" ["--body" "x" "--body-append" "y"]
+                 "a data patch is a vector" ["--data-patch" "nil"]
+                 "body edits are a vector" ["--body-edits" "nil"]
+                 "data patch operation 0 (:assoc [{:id \"q9\"} :status])" ["--data-patch" "[[:assoc [{:id \"q9\"} :status] 1]]"]}]
+          (is (str/starts-with? (str (refusal #(apply revise args))) message) (pr-str args)))
+        (is (= before (:revision (current))))))))
+
+(deftest only-one-option-reads-stdin
+  (doseq [[options args] {"--body and --data" ["write" "t" "--body" "-" "--data" "-" "--label" "kind=fact"]
+                          "--body-append and --data-patch" ["revise" "x" "--data-patch" "-" "--body-append" "-"]}
+          :let [m (str (refusal #(#'cli/parse args)))]]
+    (is (str/includes? m options))
+    (is (str/includes? m (str "usage: kajero " (first args)))))
+  (is (some? (#'cli/parse ["revise" "x" "--data-patch" "-" "--body-append" "y"]))))

@@ -6,6 +6,8 @@
             [briko.composite.signers :as signers]
             [briko.ssh-sign :as ssh-sign]
             [clojure.string :as str]
+            [kajero.record :as record]
+            [kajero.signature :as signature]
             [kajero.test-temp :as temp]))
 
 (defn key-file
@@ -33,18 +35,34 @@
   (when-let [k (key-file)]
     {:key k :actors (write-actors! (str (temp/temp-dir) "/actors") [[actor k]])}))
 
-(defn composite-key-file
-  "A fresh mldsa87-p384 composite private key file: {:key :pubkey
-   :fingerprint}, its path, public key line and fingerprint."
+(defn composite-key
+  "A fresh composite key in a new owner-only file: {:key-file :public-key
+   :pubkey :fingerprint :signer}, :pubkey its public key line and :signer
+   as kajero.signature/composite-signer makes it."
   []
-  (let [scheme composite/mldsa87-ecdsa-p384-sha512
-        {sk :private-key pk :public-key} (composite/generate-key scheme)
-        path (str (temp/temp-dir) "/composite.pem")]
-    (composite/write-private-key! scheme path sk)
-    {:key path :pubkey (signers/public-key-line pk) :fingerprint (signers/fingerprint pk)}))
+  (let [{:keys [private-key public-key]} (composite/generate-key signature/scheme)
+        f (str (temp/temp-dir) "/composite.pem")]
+    (composite/write-private-key! signature/scheme f private-key)
+    {:key-file f
+     :public-key public-key
+     :pubkey (signers/public-key-line public-key)
+     :fingerprint (signers/fingerprint public-key)
+     :signer (signature/composite-signer f)}))
 
-(defn composite-actors-line
-  "The actors file line that gives the composite public key line `pubkey`
-   to `actor` for kajero."
-  [actor pubkey]
-  (str actor " namespaces=\"kajero\" " pubkey))
+(defn composite-line
+  "The actors file line that gives the composite key `k` to `actor` for
+   records of `kinds`, by default every kind."
+  ([actor k] (composite-line actor k (keys signature/contexts)))
+  ([actor k kinds]
+   (signers/signers-line actor (map signature/contexts kinds) (:public-key k) (vals signature/contexts))))
+
+(defn write-lines!
+  "Writes `lines` as the actors file at `path`; returns the path."
+  [path & lines]
+  (spit path (str (str/join "\n" lines) "\n"))
+  path)
+
+(defn composite-signed
+  "`rec` of `kind` with the slot of a composite signature by `k`."
+  [k kind rec]
+  (assoc rec :sig ((:signer k) kind (record/->bytes rec))))

@@ -18,6 +18,7 @@
             [kajero.notebooks :as notebooks]
             [kajero.ops :as ops]
             [kajero.sessions :as sessions]
+            [kajero.store :as store]
             [kajero.test-keys :as keys]
             [kajero.test-temp :as temp]
             [kajero.tokens :as tokens]
@@ -56,7 +57,8 @@
 
 (deftest a-file-of-notebooks-names-each-with-its-own-variables
   (let [[a b] (two-notebooks)
-        p (write-config! {:kajero/notebooks 1 :notebooks [(assoc a :signing :required :rechecks "/srv/alpha/rechecks.edn") b]})
+        p (write-config! {:kajero/notebooks 1 :notebooks [(assoc a :signing :required :rechecks "/srv/alpha/rechecks.edn"
+                                                                 :anchor-dir "/srv/alpha/anchors" :anchor-witnesses "/srv/witnesses") b]})
         process {"KAJERO_PORT" "9999" "KAJERO_OIDC_USERS" "/process/users.edn" "KAJERO_RATE_PAGES" "off"}
         [na nb] (notebooks/read-config p process)]
     (is (= ["alpha" "beta"] [(:name na) (:name nb)]))
@@ -65,6 +67,7 @@
       (is (= "required" ((:env na) "KAJERO_SIGNING")))
       (is (= (:actors b) ((:env nb) "KAJERO_ACTORS")))
       (is (= (:mcp-tokens b) ((:env nb) "KAJERO_MCP_TOKENS")))
+      (is (= ["/srv/alpha/anchors" "/srv/witnesses"] (map (:env na) ["KAJERO_ANCHOR_DIR" "KAJERO_ANCHOR_WITNESSES"])))
       (is (= "/srv/alpha/rechecks.edn" ((:env na) "KAJERO_RECHECKS")) "each notebook schedules its own re-checks"))
     (testing "a variable a notebook leaves out is unset for it, never taken from the process"
       (is (nil? ((:env na) "KAJERO_DB")))
@@ -135,6 +138,11 @@
                                              :notebooks [(assoc a :checkpoint-key "/k" :checkpoint-dir ck)
                                                          (assoc b :checkpoint-key "/k" :checkpoint-dir ck)]})
                              no-env))))
+    (refused? (assoc b :anchor-dir (str (:dir a) ".anchors")) #"must not share files: the anchors")
+    (testing "the witnesses may be shared"
+      (is (= 2 (count (notebooks/read-config (write-config! {:kajero/notebooks 1
+                                                             :notebooks (mapv #(assoc % :anchor-witnesses "/w") [a b])})
+                                             no-env)))))
     (refused? (assoc b :dir (str (:dir a) "/../notes")) #"must not share files")
     (testing "a link to another notebook's file is that file"
       (let [link (str (temp/temp-dir) "/actors-link")]
@@ -148,22 +156,23 @@
 
 ;; ----------------------------------------------------- per-notebook caches
 
-(deftest each-notebook-keeps-its-own-derived-caches
-  (let [na (k/notebook {:dir (str (temp/temp-dir) "/a")})
-        nb (k/notebook {:dir (str (temp/temp-dir) "/b")})
+(deftest each-notebook-computes-what-it-derives-itself
+  (let [rec {:entry "e" :seq 1 :base nil :title "shared" :body "the same revision" :labels {"kind" "fact"}
+             :evidence [] :actor "a" :at "2026-12-06T00:00:00Z"}
+        open #(let [where {:dir (str (temp/temp-dir) "/" %)}]
+                (store/append! (store/open where) :revision rec nil)
+                (k/notebook where))
+        na (open "a")
+        nb (open "b")
         computed (atom 0)
-        f #(swap! computed inc)]
-    (is (some? (:derived na)))
-    (is (not (identical? (:derived na) (:derived nb))))
-    (is (identical? (:derived na) (:derived (deref (:state (:store na))))) "the index remembers hashes in its notebook's caches")
-    (derived/of-revision (:derived na) :probe "sha256-x" f)
-    (derived/of-revision (:derived na) :probe "sha256-x" f)
-    (is (= 1 @computed) "a notebook finds what it computed")
-    (derived/of-revision (:derived nb) :probe "sha256-x" f)
-    (is (= 2 @computed) "another notebook does not: a hit would tell it the first holds the same revision")
-    (is (= 3 (do (derived/of-revision nil :probe "sha256-x" f) @computed)) "no caches compute afresh"))
+        search-text derived/search-text]
+    (with-redefs [derived/search-text (fn [rev] (swap! computed inc) (search-text rev))]
+      (dotimes [_ 2] (is (= ["e"] (map :entry (k/search na "~shared")))))
+      (is (= 1 @computed) "a notebook finds what it computed")
+      (dotimes [_ 2] (is (= ["e"] (map :entry (k/search nb "~shared")))))
+      (is (= 2 @computed) "another notebook does not: a hit would tell it the first holds the same revision")))
   (is (some? (index/add-record {} [:page {:name "p" :title "t" :selector "" :actor "a" :at "2026-12-06T00:00:00Z"}]))
-      "an index state without caches computes hashes afresh"))
+      "a bare index state takes a record without its hash"))
 
 ;; ------------------------------------------------------------ the server
 

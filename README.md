@@ -37,7 +37,8 @@ kajero's own append-only store, so writing needs no checkout, branch or merge.
   30 days), when it last held, whether it is disputed, and whether it went
   unconfirmed for longer than its `kind` allows (90 days for a `fact`).
 - **Links** say that one entry `supersedes`, `contradicts` or is `see-also`
-  another.
+  another. A `supersedes` or `contradicts` link counts only while its source
+  entry is not retired.
 
 Which verb a judgement about an entry calls for:
 
@@ -68,6 +69,56 @@ takes effect on the next read. The canonical bytes are printed under fixed
 print settings; a record signed over the `#:ns{...}` rendering of a
 namespaced map, which the command line and the stdio MCP server printed
 before those settings were fixed, still verifies.
+
+### Composite signatures
+
+A record is signed with an OpenSSH key or with a composite one: ML-DSA-87
+and ECDSA P-384 together, the RFC 10073 composite
+`id-MLDSA87-ECDSA-P384-SHA512`, which holds while either of the two does. A
+record carries one signature, of either type, and both read as `verified`.
+An actor may have keys of both types at once. The actors file grants a
+composite key on a line of its own:
+
+```
+<actor> namespaces="kajero-revision,kajero-observation,kajero-link,kajero-page" mldsa87-p384 <base64>
+```
+
+The base64 is the canonical text of the 2689-byte public key, and the actor
+is letters, digits and `._@+-`. Each kind of record has its own namespace,
+so a line that lists only `kajero-observation` admits its actor to
+observations and nothing else. A line with any other namespace, `kajero`
+included, or with another option such as `valid-before` grants nothing, and
+so does a key named on two lines; kajero logs each such line with the
+reason. `ssh-keygen` skips these lines.
+
+The command line signs with a composite key when `KAJERO_KEY` names one, as
+an unencrypted PKCS#8 PEM file only its owner may read. The servers, agent
+tokens, re-checks and `kajero skill manifest` sign with OpenSSH keys and
+refuse a composite key file by name.
+
+**Upgrade every copy first.** Before the first composite record is written,
+every kajero that reads or syncs the notebook must know the type. An older
+one, a rollback included, reads those records as `bad-signature` and refuses
+to sync the notebook. It ignores a checkpoint that covers one as malformed,
+and reports a retained anchor that does as not valid. An older kajero also
+accepts an SSHSIG with other bytes before or after it in the `.sig`, which
+this one reads as `bad-signature`.
+
+**Rotate by adding.** Removing a composite line turns every record of its
+key into `bad-signature`, and one such record refuses a whole sync. To
+change keys, add a line for the new key and keep the old one. A compromised
+key leaves no such choice: make and sign a [retained anchor](#retained-anchors)
+while its good records still verify, then remove the line. From then on
+every full sync of the notebook is refused, because records are never
+deleted, and what still copies is a part chosen with `--selector` that
+leaves out the entries concerned.
+
+**What a composite does not promise.** While an actor also has an OpenSSH
+line, a composite record of that actor whose signature was replaced by a
+valid SSHSIG still verifies. And a composite has more than one valid form,
+because ECDSA accepts both `s` and `n-s`: two copies may hold different
+valid signatures of one record. Each keeps the one it received first, and
+their checkpoint roots then differ.
 
 ## Secrets on write
 
@@ -143,7 +194,8 @@ those checked against one revision, and a schema entry lists the entries
 using it.
 
 A schema labelled `deprecated` (with an optional reason as the value), or
-superseded by another entry through a `supersedes` link, takes no new
+superseded through a `supersedes` link by an entry that is not retired
+(the one with the smallest id names the successor), takes no new
 entries; revisions of existing entries still pass, with a warning, so they
 stay correctable until they move.
 
@@ -445,6 +497,37 @@ names, so one agent spending its budget leaves every other agent's alone.
   key a bucket on. At most 64 requests run on `/mcp` at once.
 - `/healthz`, `/readyz` and `/metrics` are never limited.
 
+### Scan budget
+
+A search, the labels in use, the label and similarity checks of a write, the
+users of a schema, a migration and the re-check scheduler's round each read
+every entry of the notebook and hold what they read on the heap until they
+answer. The process runs at most N such scans at once, from one fair budget
+that every notebook it serves shares, since they share one heap. A scan waits
+up to 2 seconds for a permit; one that gets none is refused as `busy` before it
+ran or wrote anything.
+
+N is computed when the server starts:
+
+    N = clamp(floor(max heap × 0.5 / 16 MiB), 1, 64)
+
+Half the heap is left to the notebook's standing data, which is not known
+before warm-up. 16 MiB is the estimate for one scan of a notebook of some 3000
+entries: a text scan of one is itself estimated at 5-10 MiB, and the rest is
+margin. A larger notebook needs more per scan. The native binary is built with
+a fixed 512 MiB heap, so it gets 16 permits; a JVM with `-Xmx128m` gets 4. The
+start line names N and where it came from.
+
+`KAJERO_SCAN_PERMITS` sets N, an integer from 1 to 1024, without a rebuild; any
+other value fails the start. Lower it when the server runs out of memory under
+concurrent searches, raise it when it refuses `busy` with heap to spare.
+
+- On MCP a refused call is a tool result with `isError`, `refused` `busy` and
+  `retry_after_seconds`.
+- The pages and their EDN answer 503 with `Retry-After` in seconds.
+- A round of the re-check scheduler that gets no permit runs nothing and logs
+  `recheck-busy`; the next round runs as planned.
+
 ### Health
 
 `GET /healthz` answers 200 while the server serves. `GET /readyz` answers 200
@@ -540,6 +623,7 @@ the same:
 | `:signing` | `KAJERO_SIGNING` |
 | `:tik-root`, `:evidence` | `KAJERO_TIK_ROOT`, `KAJERO_EVIDENCE` |
 | `:checkpoint-key`, `:checkpoint-pubkey`, `:checkpoint-dir`, `:checkpoint-interval`, `:checkpoint-writes`, `:checkpoint-keep` | `KAJERO_CHECKPOINT_*` |
+| `:anchor-dir`, `:anchor-witnesses` | `KAJERO_ANCHOR_DIR`, `KAJERO_ANCHOR_WITNESSES` |
 | `:actor`, `:key` | `KAJERO_ACTOR`, `KAJERO_KEY`, the pages' writer |
 | `:mcp-tokens` | `KAJERO_MCP_TOKENS` |
 | `:mcp-actor`, `:mcp-key` | `KAJERO_MCP_ACTOR`, `KAJERO_MCP_KEY`, who signs the skill manifest |
@@ -557,10 +641,11 @@ single token of `KAJERO_MCP_TOKEN_FILE` has no place on a server of several
 notebooks: there every token is a per-agent token in one notebook's token
 store.
 
-Each notebook keeps its own store, actors file, token store, usage counts
-and checkpoints, and the server keeps its index, its caches, its rate limits
-and its metrics registry apart. The file is refused when two notebooks would
-share any of those files, when one lies inside another notebook's directory,
+Each notebook keeps its own store, actors file, token store, usage counts,
+checkpoints and anchors, and the server keeps its index, its caches, its
+rate limits and its metrics registry apart. Notebooks may share a witnesses
+file. The configuration file is refused when two notebooks would share any
+other of those files, when one lies inside another notebook's directory,
 or when two names are links to one file. The file decides which directories
 the server reads and writes, so it must belong to the service user, and
 neither it nor its directory may be writable by anybody else.
@@ -781,7 +866,7 @@ Every variable kajero reads, and where it is described:
 | `KAJERO_NOTEBOOKS` | | [Several notebooks](#several-notebooks) |
 | `KAJERO_DB` | `notes.db` | [Storage](#storage) |
 | `KAJERO_DIR` | | [Storage](#storage) (flat files, for local testing) |
-| `KAJERO_ACTOR`, `KAJERO_KEY` | | [Pages](#pages), [Command line](#command-line) |
+| `KAJERO_ACTOR`, `KAJERO_KEY` | | [Pages](#pages), [Command line](#command-line), [Composite signatures](#composite-signatures) |
 | `KAJERO_ACTORS` | | [Per-agent tokens](#per-agent-tokens) |
 | `KAJERO_SIGNING` | `optional` | [Entries, revisions and observations](#entries-revisions-and-observations) |
 | `KAJERO_PORT` | `7270` | [Pages](#pages) |
@@ -795,6 +880,7 @@ Every variable kajero reads, and where it is described:
 | `KAJERO_MCP_TOKENS` | | [Per-agent tokens](#per-agent-tokens) |
 | `KAJERO_MCP_TOKEN_FILE`, `KAJERO_MCP_ACTOR`, `KAJERO_MCP_KEY` | | [The single token file](#the-single-token-file) |
 | `KAJERO_RATE_MCP_REQUESTS`, `KAJERO_RATE_MCP_WRITES`, `KAJERO_RATE_PAGES` | `600/m,burst=120`, `60/m,burst=30`, `600/m,burst=120` | [Rate limits](#rate-limits) |
+| `KAJERO_SCAN_PERMITS` | from the heap | [Scan budget](#scan-budget) |
 | `KAJERO_OPS_BIND`, `KAJERO_OPS_PORT` | `127.0.0.1`, none | [Health](#health) |
 | `KAJERO_METRICS_TOKEN_FILE` | | [Metrics](#metrics) |
 | `KAJERO_LOG_FORMAT` | `text` | [Log](#log) |
@@ -802,7 +888,7 @@ Every variable kajero reads, and where it is described:
 | `KAJERO_EVIDENCE` | | [Git commits and digest-pinned URLs as evidence](#git-commits-and-digest-pinned-urls-as-evidence) |
 | `KAJERO_RECHECKS` | | [Re-checks](#re-checks) |
 | `KAJERO_CHECKPOINT_KEY`, `KAJERO_CHECKPOINT_PUBKEY`, `KAJERO_CHECKPOINT_DIR`, `KAJERO_CHECKPOINT_INTERVAL`, `KAJERO_CHECKPOINT_WRITES`, `KAJERO_CHECKPOINT_KEEP` | | [Signed checkpoints](#signed-checkpoints) |
-| `KAJERO_ANCHOR_DIR`, `KAJERO_ANCHOR_WITNESSES` | | [Retained anchors](#retained-anchors) |
+| `KAJERO_ANCHOR_DIR`, `KAJERO_ANCHOR_WITNESSES` | | [Retained anchors](#retained-anchors), [Retiring a signing key](#retiring-a-signing-key) |
 
 ### Upgrades
 
@@ -1110,6 +1196,10 @@ notebook is created in layout 2.
 
 Each file holds one record as EDN, with its signature beside it in a `.sig`
 file, so a flat-file notebook can be read, diffed and grepped without kajero.
+A signature is an SSHSIG armor, or for a [composite](#composite-signatures)
+the line `mldsa87-p384 <fingerprint>`, naming the SHA-256 of the signer's
+public key, followed by the raw signature, which `tail -c +79` prints. The
+SQLite column and the objects of a bucket hold the same bytes.
 Both stores create files and rows once and never change them. kajero writes
 each file owner-only (`rw-------`), whole and forced to disk: a record is
 staged beside its name and hard-linked into place, a signature renamed into
@@ -1125,8 +1215,10 @@ with the same number.
 A running notebook holds an in-memory index in front of its store: the
 current revision of every entry, the actors and evidence of all its
 revisions, its observations, every link by source and target, and every
-page. Searches, the label counts and the entry pages read the index; the
-history of an entry is read from the store. A write goes to the store
+page. What a search derives from a revision - its hash, its searched text
+and the paths it cites - is held for current revisions only and leaves
+memory with them. Searches, the label counts and the entry pages read the
+index; the history of an entry is read from the store. A write goes to the store
 first and joins the index once it landed, so the store alone decides
 whether a revision built on a superseded head is refused. Records another process
 writes - the command line, a `git pull` of a flat-file notebook, a second
@@ -1188,9 +1280,9 @@ record that can not be read names no entry and refuses it as before.
 Retired entries travel only with a selector that names `retired`, so a
 split that keeps them runs a second sync with `retired` added. The report
 carries how many entries were picked as `:selected`. A selector can not use
-`never-returned`, `returned-unopened` or `missing-records`, since the usage
-counts and checkpoints they read belong to a running notebook, not to its
-records.
+`never-returned`, `returned-unopened`, `missing-records` or `unanchored`,
+since the usage counts, checkpoints and anchors they read belong to a
+running notebook, not to its records.
 
 A flat-file notebook in git also replicates with `git pull` and `git push`,
 since two copies never write the same file with different bytes.
@@ -1331,18 +1423,24 @@ verdict, its kind and the entries it belongs to. The tree is a trie on the
 record hashes whose shape depends only on the set of records, so two copies
 holding the same records have the same tree whichever order the records
 arrived in. A checkpoint signs `sha256(format, actors-file digest, tree)`.
+The verdict of a composite signature reads `verified:mldsa87-p384`, so a
+checkpoint, and an anchor made from it, says which records rest on one.
 
 At start, the server answers as soon as its index has loaded and warms up
 in the background: it reads the latest valid checkpoint, takes its verdicts
 for every record it covers with the same hash and signature under the same
 actors file, and judges only the records added or changed since, in
-parallel. Until the warm-up ends, a page or tool that needs a verdict judges
+parallel. It takes over only verdicts that say a signature verified; every
+bad signature is judged again at each start. Until the warm-up ends, a page or tool that needs a verdict judges
 the signature itself, so no record reads as verified on the checkpoint's
 word alone; `kajero_checkpoint` and the home page say the notebook is
 warming up, missing records are pending, a `missing-records` search is
 refused (HTTP 503 on the pages), and no checkpoint is signed, at shutdown
 neither. Records written meanwhile join the tree before the warm-up ends. A record edited in place has another hash and is judged again. A
-changed actors file invalidates every checkpoint's verdicts. A checkpoint
+changed actors file invalidates every checkpoint's verdicts, and while a
+line of the actors file has `valid-before` or `valid-after` no verdict is
+taken from a checkpoint: every start judges every signature again, in the
+background. A checkpoint
 whose signature, format or digests do not hold is ignored whole, with a
 warning, and nothing of it is used.
 
@@ -1465,7 +1563,68 @@ nothing, and neither does a key named on two lines. `anchor make` and
 witnesses file that names the pinned composite checkpoint key: the online
 key that signs checkpoints must never also be an offline witness. Anchors sit beside the
 store, like checkpoints, so neither a sync nor a backup carries them; keep
-them, and publish each digest the day it is made.
+them, and publish each digest the day it is made. The server and the
+notebook commands read both variables too, once a key is retired.
+
+## Retiring a signing key
+
+A signature is judged at the time its record names. An actor's OpenSSH key
+therefore ends with `valid-before` on its line of the actors file: the
+records dated up to that second keep verifying, later ones read as
+`bad-signature`, and the key signs no new record and opens no token.
+
+Whoever kept a copy of the key can still sign a record and date it before
+the end. The anchor made right after the key ended, its cutover anchor,
+tells such a record from the honest ones: `kajero checkpoint`,
+`kajero_checkpoint`, `kajero store verify` and the home page list under
+`:backdating` every verified record of a retired key that the cutover anchor
+does not hold, and the selector term `unanchored` picks their entries.
+
+1. Turn on [signed checkpoints](#signed-checkpoints) and set
+   `KAJERO_ANCHOR_WITNESSES`.
+2. Upgrade every kajero that reads the notebook or syncs with it. An older
+   one reads every record of a key with an end as `bad-signature`.
+3. Stop the actor's writer, sync its last records in and destroy the key.
+4. Write the end on the key's line, in full, in UTC and not in the future:
+
+   ```
+   claude namespaces="kajero",valid-before="20261215093000Z" ssh-ed25519 AAAA...
+   ```
+
+   The check of a token's key remembers its answer until a file changes, so
+   an end in the future would pass unnoticed there.
+5. Restart the server.
+6. Wait until `kajero checkpoint` shows `:actors-match? true` and an `:at`
+   under `:latest` in a later second than the end. `anchor make` takes the
+   latest checkpoint, also one from before. If the checkpoint fell into the
+   very second of the end, write any record and wait for the next one.
+7. `kajero anchor make`, then `kajero anchor sign` with every witness key.
+8. `kajero checkpoint` shows the key as `:checked` under `:backdating`.
+
+The cutover anchor of a record is the first one whose checkpoint is later
+than the record's time and was signed when the actors file no longer granted
+the key. When that anchor or any before it is missing, damaged or lacks a
+witness's signature, `:state` is `:unknown` with the reason, and an
+`unanchored` search is refused: a later anchor may already hold a forgery,
+so it never takes the place. An unknown state never means that there are no
+such records.
+
+What the check can not show:
+
+- A forgery that was in the store when the cutover anchor's checkpoint was
+  signed. Each key shows its `:valid-before` and `:checkpoint-at`; the span
+  between them is when one could have slipped in, so keep it short.
+- Whether a listed record is forged. One written on another copy before the
+  end and synced after the cutover is listed too, so nothing fails because
+  of it: `store verify` keeps its exit status.
+- Anything on a copy without the anchors, which answers `:unknown`. Neither
+  a sync nor a backup carries them.
+
+A sync accepts a record dated back, since its signature verifies. A witness
+added later must sign every earlier anchor, or the answer becomes
+`:unknown`. Skill manifests are judged at the current time, so a manifest
+signed with a retired key no longer verifies. Composite keys take no
+`valid-before`.
 
 ## Selectors
 
@@ -1484,7 +1643,7 @@ label:system=calico label:kind not disputed ~apiservices
 | `ticket=<id>` | whose records cite the tik ticket as evidence |
 | `schema-revision=<hash>` | whose data was checked against that schema revision |
 | `outdated-schema` | whose data was checked against an older schema revision |
-| `disputed`, `stale`, `superseded` | in that derived state |
+| `disputed`, `stale`, `superseded` | in that derived state (`superseded`: by an entry that is not retired) |
 | `forked` | with several heads: revisions on one base that copies wrote apart |
 | `unsigned` | whose current revision carries no signature |
 | `bad-signature` | whose current revision carries a signature that does not verify against the actors file |
@@ -1492,6 +1651,7 @@ label:system=calico label:kind not disputed ~apiservices
 | `retired` | that somebody retired |
 | `missed` | whose current revision a search missed: they need better titles or labels |
 | `missing-records` | with a record that the latest signed checkpoint held and the store no longer does |
+| `unanchored` | with a verified record of a [retired key](#retiring-a-signing-key) that the key's cutover anchor does not hold |
 | `coverage` | labelled `kind=coverage`: the records of questions asked |
 | `never-returned` | that no search returned since the counting began |
 | `never-returned=YYYY-MM-DD` | that no search returned on that day or later |
@@ -1557,7 +1717,8 @@ a replaced or disputed entry and does not count; each citing entry counts
 once per target however many references and links it holds; an entry
 citing itself, in any revision, counts nothing; only the current revision
 of the citing entry counts, so a removed reference stops counting; and a
-retired or superseded entry cites nothing. `tik:<id>` evidence cites a
+retired entry, or one superseded by an entry that is not retired, cites
+nothing. `tik:<id>` evidence cites a
 ticket, not an entry, and does not count. The counts are derived from the
 revisions and links on each search and never stored. Equal ranks, and
 searches without text, go most recently changed first.
@@ -1614,6 +1775,19 @@ keeps it retired. `kajero restore <id> --base <rev>` (or `kajero_restore`)
 lifts the retirement. An entry that a better one replaces is linked as
 `supersedes` instead, so the reader finds the replacement.
 
+A `supersedes` or `contradicts` link counts only while its source entry is not
+retired: retiring the source lifts what the link derives (the `superseded`
+term, `superseded?` in `kajero_get`, citations, `kajero_verify_citations` and
+schema deprecation), and restoring it makes the link count again. The link
+record stays: `link=` and `link:<type>=` still match through it and the
+history lists it, and `kajero_get` marks every link from a retired entry into
+the one read, whatever its type, `:source-retired? true`. A target stays
+superseded while another entry that is not retired supersedes it.
+Links cannot be removed, so a link set by mistake is undone by retiring its
+source and writing that entry again without the link. Retiring an entry that
+is the source of such links answers `:warnings` naming their targets and
+which of them no longer read superseded.
+
 ## Answer provenance
 
 An answer that rests on the notebook cites each entry it used as
@@ -1638,8 +1812,8 @@ own, in the order given:
 
 A known revision also carries its `:signature` verdict, its `:standing`
 derived when asked from the observations of that revision, its `:actor` and
-`:at`, `:retired?` and `:superseded-by-entries`, the entries linked as
-superseding it. The answer names `:checked-at`, `:counts` per status, and
+`:at`, `:retired?` and `:superseded-by-entries`, the entries not retired
+linked as superseding it, sorted by id. The answer names `:checked-at`, `:counts` per status, and
 `:intact?`, which holds when every citation is current, verified,
 undisputed, not retired, not superseded by another entry and not forked
 (a head of a forked entry reads `current` with `:forked?` and `:heads`); the command
@@ -1661,6 +1835,8 @@ bb kajero observe <id> missed --selector 'etherpad lernraum'
 echo '[{:entry "e8da4903" :outcome "held" :evidence ["book dns"]}]' | bb kajero observe-many -
 bb kajero revise <id> --base <revision> --body -
 bb kajero revise <id> --bases <head> --bases <head> --body -   # join a fork
+bb kajero revise <id> --base <revision> --data-patch '[[:assoc [:hosts {:name "w-1"} :cpus] 16]]'
+bb kajero revise <id> --base <revision> --body-append - < addendum.md
 bb kajero labels
 bb kajero usage
 bb kajero checkpoint
@@ -1674,15 +1850,27 @@ bb kajero recheck due                              # see Re-checks
 ```
 
 `store verify` reports the notebook's layout, its records by kind, their
-signature verdicts against `KAJERO_ACTORS`, every record whose name does not
+signature verdicts against `KAJERO_ACTORS`, how many verified as SSHSIG and
+how many as a composite, every record whose name does not
 fit its content or whose signature does not verify, the forked entries, and
 how much of the store the latest checkpoint covers; it exits 1 on any
-problem, a bad signature or a missing record.
+problem, a bad signature or a missing record. It also lists the records of
+[retired keys](#retiring-a-signing-key) that may be dated back, which does
+not change its exit status.
 
 `observe-many` records one observation per item and judges each on its own:
 the result lists the observation and new standing of each recorded item and
 the reason for each refused one, so a book can feed every entry it checked
 back in one call.
+
+`revise` changes part of a large entry without the rest being sent again.
+`--data-patch` takes a vector of the operations `[:assoc path value]`,
+`[:dissoc path]` and `[:append path value]`; a map in a path names the one row
+of a vector that has its values, and `[:append [] row]` adds to data that is
+itself a vector. `--body-edits` takes `[{:old "..." :new "..."}]`, each `:old`
+occurring exactly once in the body, and `--body-append` adds text at its end.
+A change that does not fit is refused as `bad-patch` or `bad-edit` and writes
+nothing.
 
 Each command reads only its own options, and `kajero` with no command lists
 them all. An option the command does not read, a single-valued option given
@@ -1690,10 +1878,11 @@ twice, an option without a value and more positional arguments than the
 command takes are refused before any notebook is opened. `--label` and
 `--evidence` repeat. A valued option never takes the next token as its value
 when that token starts with `-`, so a value such as a Markdown list item is
-written `--body='- item'`; a lone `-` reads the value from stdin. A lone `--`
-ends the options, so a title or other positional starting with `-` follows
-it: `kajero write --label kind=fact -- '-v is verbose'`. `--since`
-takes a day (`YYYY-MM-DD`) and `--min` a positive count.
+written `--body='- item'`; a lone `-` reads the value from stdin, which only
+one option of a command may do. A lone `--` ends the options, so a title or
+other positional starting with `-` follows it:
+`kajero write --label kind=fact -- '-v is verbose'`. `--since` takes a day
+(`YYYY-MM-DD`) and `--min` a positive count.
 
 Every command prints EDN. A write whose labels nobody used before succeeds
 and warns, naming the labels already in use, so agents converge on one
@@ -1828,6 +2017,15 @@ The toolchain comes from breto: `eval "$(breto env)"`, then `bb test` and
 
 ## Upgrading
 
+### The first release with composite signatures
+
+Nothing changes for a notebook without [composite signatures](#composite-signatures),
+and its checkpoints and anchors keep their bytes. A `.sig` with bytes around
+its SSHSIG reads as `bad-signature`; run `kajero store verify` with the new
+version on a copy of the notebook and compare its `:signatures` with those
+of the running one before moving a server. Upgrade every copy before the
+first composite record is written.
+
 ### 2026.12.6
 
 A server without `KAJERO_OIDC_ISSUER` on 127.0.0.1 behaves as before. Setting
@@ -1878,6 +2076,13 @@ and ignores `KAJERO_CHECKPOINT_KEY`, which on its own used to turn its
 checkpoints off with a warning. `kajero sync` to object storage uploads up to 8 records at
 once (`KAJERO_S3_UPLOAD_PARALLELISM`); set it to 1 to upload one at a time
 as before.
+
+A signature is judged at its record's `:at`, so a signed record without one,
+or with one that is no instant, reads as `bad-signature`. kajero writes a
+time into every record; only a record another program made can lack it.
+Records signed with an RSA or ECDSA key are judged by the host's `ssh-keygen`,
+which must know the option `-Overify-time`; one that does not reads them all
+as `bad-signature`.
 
 `kajero serve` rate limits `/mcp` per actor and the pages as a whole by
 default (see [Rate limits](#rate-limits)). A client over a budget gets 429 or

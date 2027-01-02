@@ -18,8 +18,10 @@
             [kajero.recheck.config :as config]
             [kajero.recheck.scheduler :as scheduler]
             [kajero.test-keys :as keys]
+            [kajero.scans :as scans]
             [kajero.test-temp :as temp])
-  (:import (java.time Instant)))
+  (:import (java.time Instant)
+           (java.util.concurrent Semaphore)))
 
 (use-fixtures :each temp/each)
 
@@ -333,3 +335,15 @@
   ;; the observation's evidence is digests and counts, never output
   (is (= ["recheck:equals@sha256:00" "output:sha256:11" "exit 0 after 1 ms; stdout 0 characters, stderr 0 characters"]
          (recheck/evidence {:id "equals" :digest "sha256:00"} {:exit 0 :out "" :err ""} {:outcome :held} "sha256:11" 1))))
+
+(deftest a-busy-round-runs-nothing-and-throws-nothing
+  (when-let [{:keys [nb cfg] :as s} (setup)]
+    (write! s {"recheck" "equals" "recheck.a" "same" "recheck.b" "same"})
+    (let [budget (scans/budget {:permits 1 :wait-ms 0})
+          ctx (scheduler/context (assoc nb :scans budget) cfg {:metrics nil})]
+      (.acquire ^Semaphore (:semaphore budget))
+      (let [[runs lines] (quietly (scheduler/tick! ctx))]
+        (is (= [] runs))
+        (is (some #(str/includes? % "no scan permit is free") lines)))
+      (.release ^Semaphore (:semaphore budget))
+      (is (= 1 (count (first (quietly (scheduler/tick! ctx))))) "the next round runs what is due"))))

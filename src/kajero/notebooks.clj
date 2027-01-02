@@ -38,6 +38,7 @@
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
+            [kajero.anchor :as anchor]
             [kajero.checkpoint :as checkpoint]
             [kajero.usage :as usage]
             [malli.core :as m]
@@ -69,6 +70,8 @@
    :checkpoint-interval "KAJERO_CHECKPOINT_INTERVAL"
    :checkpoint-writes "KAJERO_CHECKPOINT_WRITES"
    :checkpoint-keep "KAJERO_CHECKPOINT_KEEP"
+   :anchor-dir "KAJERO_ANCHOR_DIR"
+   :anchor-witnesses "KAJERO_ANCHOR_WITNESSES"
    :actor "KAJERO_ACTOR"
    :key "KAJERO_KEY"
    :mcp-tokens "KAJERO_MCP_TOKENS"
@@ -109,6 +112,8 @@
    [:checkpoint-interval {:optional true} positive]
    [:checkpoint-writes {:optional true} positive]
    [:checkpoint-keep {:optional true} positive]
+   [:anchor-dir {:optional true} path-string]
+   [:anchor-witnesses {:optional true} path-string]
    [:actor {:optional true} [:re #"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"]]
    [:key {:optional true} path-string]
    [:mcp-tokens {:optional true} path-string]
@@ -196,8 +201,10 @@
 (defn owned-paths
   "The files and directories that belong to the notebook of `spec`, whose
    environment is `env`, as [what path]: its store, its usage counts
-   beside a flat-file store, its checkpoints, its actors file and its
-   token store."
+   beside a flat-file store, its checkpoints, its retained anchors, its
+   actors file and its token store. The file of the anchor witnesses is not
+   among them: it grants nothing in a notebook, and notebooks may share
+   witnesses."
   [spec env]
   (let [store {:dir (env "KAJERO_DIR") :path (env "KAJERO_DB")}
         ck (checkpoint/settings env store)]
@@ -205,6 +212,7 @@
       (:dir spec) (conj ["store" (:dir spec)] ["usage counts" (str (usage/beside (:dir spec)))])
       (:db spec) (conj ["store" (:db spec)])
       (:dir ck) (conj ["checkpoints" (:dir ck)])
+      :always (conj ["anchors" (:dir (anchor/settings env store))])
       (:actors spec) (conj ["actors file" (:actors spec)])
       (:mcp-tokens spec) (conj ["token store" (:mcp-tokens spec)]))))
 

@@ -1,0 +1,1 @@
+{:labels {"kind" "fact"}, :evidence [], :title "A record with a composite signature", :at "2026-12-31T12:00:00Z", :entry "755a7f60-2f07-40d8-b94d-837572e683e3", :seq 1, :base nil, :body "Signed with ML-DSA-87 and ECDSA P-384.", :actor "claude", :data {:a/x 1, :a/y 2}}

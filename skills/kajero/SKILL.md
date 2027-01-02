@@ -71,6 +71,12 @@ another agent's token to get around it. A limit you keep hitting means the
 work should batch its writes (`kajero_observe_many` takes up to 500
 observations as one write), or the operator should raise the budget.
 
+A read, or the checks of a write, may also be refused `busy` with
+`retry_after_seconds` when the server is already running as many
+whole-notebook scans as its heap allows; nothing was written. Wait the
+seconds it names and send the same call once more. A narrower selector
+scans the whole notebook just the same, so narrowing it does not help.
+
 An operator issues and revokes the tokens with `kajero token issue ACTOR
 --key FILE`, `kajero token list` and `kajero token revoke ID` (store in
 `KAJERO_MCP_TOKENS`, actors file in `KAJERO_ACTORS`). A new token is shown
@@ -160,7 +166,8 @@ verify against the actors file), `unverified` (either), `superseded`,
 `forked` (several heads, see Revising),
 `retired`, `missed` (entries a search missed), `missing-records` (a record
 of the entry that the latest signed checkpoint held is gone from the
-store), `coverage` (the records of questions asked), `never-returned` and
+store), `unanchored` (a record of the entry may be dated back, see
+below), `coverage` (the records of questions asked), `never-returned` and
 `returned-unopened` (see below), and `~text` (or a bare word) for title,
 body, labels and data. It is tik's `--where` grammar. Retired entries are
 left out unless the selector names `retired`.
@@ -195,6 +202,8 @@ With text terms, the best match comes first, and each result carries
 `data`) and a `snippet` of the text around it. Judge relevance from the
 snippets and `get` only the entries worth reading. A term is a substring,
 so a short one matches inside longer words; prefer a distinctive word.
+Case is ignored letter by letter (`~istanbul` finds İstanbul), but `ß`
+and `ss` are different letters.
 
 To ask about a field of the data, use `data:field=value` (or `data:field`
 for presence). A dotted field walks maps and steps into lists:
@@ -239,9 +248,11 @@ the current revision wrong; `stale` means nobody confirmed it for longer
 than its kind allows; a high `held` count from several actors with recent
 dates is the strongest signal there is. An entry is a lead to verify, not a
 fact to repeat. Its `signature` says whether the current revision's
-signature verifies against the actors file now: `verified`, `unsigned`, or
+signature verifies against the actors file as it is now, judged at the time
+the revision names: `verified`, `unsigned`, or
 `bad-signature`, which means no registered actor vouches for those bytes -
-a foreign key, a body changed after signing, or an actor since removed.
+a foreign key, a body changed after signing, a date after the key ended, or
+an actor since removed.
 `signed?` is true only for `verified`.
 
 A record with `for` was written by a person logged in to the pages: its
@@ -261,6 +272,18 @@ starts, `kajero_checkpoint` may report its warm-up as `warming` and
 `missing` as `pending`, and a `missing-records` search is refused with
 `warming-up`: nothing is known about missing records yet, so ask again in a
 few seconds instead of reading the refusal as "none".
+
+Once a signing key was retired, `kajero_checkpoint` carries `backdating`:
+`unanchored-records` lists the verified records of that key which the anchor
+made at its retirement does not hold, and `unanchored` selects their
+entries. Such a record may have been signed later by somebody who kept the
+key and dated back, or it was written on another copy in time and synced
+late. It is a suspicion, not a bad signature: tell the user, and check what
+the entry says before relying on it. `state` `unknown` means the anchors can
+not tell, for the `reason` given, and an `unanchored` search is then refused
+with `cutover-unknown` (or `warming-up` right after the start). Report the
+reason; asking again changes nothing until the operator mends the anchors,
+and the refusal never means "none".
 
 ## Writing an entry
 
@@ -445,7 +468,7 @@ longer list is named under `truncated`, with its `total`, the number
 using a schema. The other tools answer within a bound of their own:
 `kajero_verify_citations` takes at most 100 citations and
 `kajero_observe_many` at most 500 observations, `kajero_checkpoint` lists
-at most 100 missing records with their count, `kajero_rechecks` lists the
+at most 100 missing and 100 unanchored records with their counts, `kajero_rechecks` lists the
 checks the operator configured, and every other write answers about the
 one record it wrote. A migration that writes answers one short row per
 entry it converted, since it converts all of them in one call.
@@ -474,20 +497,39 @@ An entry whose data or body is too large to resend in one call takes a
 partial change. `data_patch_edn` is an EDN vector of operations on the
 current data, applied in order: `[:assoc path value]`, `[:dissoc path]` and
 `[:append path value]`, a path being a vector of keys and indexes such as
-`[:hosts 0 :cpus]`. `body_edits` replaces exact strings in the current body,
-each `old_text` occurring exactly once, and `body_append` adds text at the
-end. A partial change still needs the current base, and a change that does
-not apply is refused as `bad-patch` or `bad-edit` and writes nothing. Whole
-`data_edn` or `body` cannot come with the partial form of the same field.
-Leaving out `data_edn`, `body` and their partial forms keeps both as they
-are, so a change of labels or evidence alone sends neither.
+`[:hosts 0 :cpus]`. Where the data holds a vector, a map in the path names a
+row by its values: `[:hosts {:name "w-1"} :cpus]`. It must match exactly one
+row; name more of the row's values when several match. Every element before
+the last must exist. `:append` also takes the empty path `[]`, for data that
+is itself a vector. A `kajero_search` with a `data:` term returns the matching
+rows and the entry's revision, which are the key and the base of a patch, so
+the entry need not be read with `kajero_get` first when you know the types of
+its values.
+
+Search rows are JSON and show a keyword as a plain string: `:status :answered`
+arrives as `"status": "answered"`. A patch is EDN and needs the types the data
+holds, in the row map and in the new value: `:answered`, not `"answered"`. The
+schema entry tells which type a field has; for an entry without a schema,
+`data_edn` from `kajero_get` does.
+
+`body_edits` replaces exact strings in the current body, each `old_text`
+occurring exactly once, and `body_append` adds text at the end. A partial
+change still needs the current base, and a change that does not apply is
+refused as `bad-patch` or `bad-edit` and writes nothing. Whole `data_edn` or
+`body` cannot come with the partial form of the same field. Leaving out
+`data_edn`, `body` and their partial forms keeps both as they are, so a change
+of labels or evidence alone sends neither.
 
 ```json
 {"entry": "7f62b46a", "base": "<current revision>",
- "data_patch_edn": "[[:assoc [:hosts 0 :cpus] 16] [:append [:hosts] {:name \"w-2\"}]]",
+ "data_patch_edn": "[[:assoc [:hosts {:name \"w-1\"} :cpus] 16] [:append [:hosts] {:name \"w-2\"}]]",
  "body_edits": [{"old_text": "three workers", "new_text": "four workers"}],
  "body_append": "\n\nw-2 joined on 2026-12-21."}
 ```
+
+For data that is itself a vector of rows, the patch
+`[[:assoc [{:id "q7"} :status] :done] [:append [] {:id "q8"}]]` changes one
+row and adds another.
 
 An entry is **forked** when copies of the notebook were revised apart and
 then synced: two or more revisions build on the same base, and `kajero_get`
@@ -600,6 +642,9 @@ Two agents who disagree each record their own finding:
   `not superseded` then keeps the old one out of searches.
 - `link=<entry id>` finds every entry linked to one, so the neighbours of
   an entry you are reading are one search away.
+- A `supersedes` or `contradicts` link counts only while its source entry
+  is not retired. The link record stays, and `kajero_get` of the target
+  marks it `source-retired?`; restoring the source makes it count again.
 
 ## Retiring
 
@@ -610,6 +655,14 @@ history, and `kajero_restore` brings it back. Test the write path freely and
 retire the probe afterwards. Retire only what carries no knowledge; an entry
 that turned out wrong gets a `failed` observation or a revision, and one a
 better entry replaces gets a `supersedes` link, so readers see why.
+
+A link cannot be removed. To undo a `supersedes` or `contradicts` link set
+by mistake, retire its source and write that entry again without the link.
+The rewrite takes the knowledge over, so its body names the entry it
+replaces: `[[id]]` citers of the retired entry keep pointing at it. Retiring
+answers `warnings` naming the targets of such links and which of them no
+longer read superseded: a target stays superseded while another entry that
+is not retired supersedes it too.
 
 ## Citing in an answer
 

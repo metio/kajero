@@ -43,6 +43,7 @@
             [cheshire.core]
             [cheshire.factory]
             [clojure.string :as str]
+            [kajero.anchor :as anchor]
             [kajero.checkpoint :as checkpoint]
             [kajero.core :as k]
             [kajero.data :as data]
@@ -52,6 +53,8 @@
             [kajero.print :as kp]
             [kajero.recheck :as recheck]
             [kajero.recheck.config :as recheck-config]
+            [kajero.scans :as scans]
+            [kajero.signature :as signature]
             [kajero.skills :as skills]
             [kajero.tokens :as tokens])
   (:import (java.nio.charset StandardCharsets)
@@ -104,7 +107,7 @@
 
 (def tools
   [{:name "kajero_search"
-    :description (str "Entries a selector picks, as summaries. With text terms the best match comes first: a match in the title counts most, then labels, body and data, and each summary carries its score and, per term, the field it matched in with the text around it, so you can judge a hit without reading the entry. Results are ordered by rank = score + min(citations, 3), where citations counts the entries whose current revision names the result as [[<id>]] in its body or links to it by see-also (supersedes and contradicts links, self-references and retired or superseded citers do not count); cite the entries your write built on as [[<id>]]. Without text terms, most recently changed first. Selector terms, all of which must hold, each optionally prefixed `not`: label:key, label:key=value, data:field, data:field=value (a dotted field walks the entry's data through maps and into every map of a list, as in data:hosts.domain=x; terms about one list must hold in the same element, and each result carries the deepest matching elements as rows), actor=name, ticket=<tik ticket id>, path=<repository path> (the title, body or evidence names that file; one path ending with the other at a segment boundary counts, so path=helm-charts/x/templates/a.tpl finds an entry citing templates/a.tpl), link=<entry id> (linked to that entry in either direction), link:<type>=<entry id> (linked by supersedes, contradicts or see-also), schema-revision=<hash>, outdated-schema, disputed, stale, unsigned (the current revision carries no signature), bad-signature (it carries one that does not verify against the actors file), unverified (either), superseded, forked (several heads: revisions written on the same base by copies that were apart; a revision naming every head as bases resolves it), retired, missed (entries whose current revision a search missed: they need better titles or labels), missing-records (a record of the entry that the latest signed checkpoint held is gone from the store; see kajero_checkpoint), coverage (kind=coverage entries: which questions were asked, over what population, how and when - search coverage with the subject's labels before concluding from an empty result that nothing is known), never-returned (no search has returned the entry since the counting began; never-returned=YYYY-MM-DD since that day: its title or labels do not match how it is searched for), returned-unopened (searches returned it at least 3 times and no session opened it with kajero_get after any of them; returned-unopened=N for at least N: its title or summary does not match what it holds), ~text. Join terms with | to accept any of them, as in calico|coredns or label:kind=gotcha|label:kind=fact: use it when the wording is a guess, because two separate words must both match; the entries holding more of the alternatives rank first, and a data: term cannot be an alternative. Retired entries are left out unless the selector names retired. An empty selector picks every entry that is not retired. The server counts, per entry and day, how often a search returned it; it keeps no selector or query text, and a search with an empty selector or a usage term counts nothing. The counts never change the rank. "
+    :description (str "Entries a selector picks, as summaries. With text terms the best match comes first: a match in the title counts most, then labels, body and data, and each summary carries its score and, per term, the field it matched in with the text around it, so you can judge a hit without reading the entry. Results are ordered by rank = score + min(citations, 3), where citations counts the entries whose current revision names the result as [[<id>]] in its body or links to it by see-also (supersedes and contradicts links, self-references and citers that are retired or superseded by an entry that is not retired do not count); cite the entries your write built on as [[<id>]]. Without text terms, most recently changed first. Selector terms, all of which must hold, each optionally prefixed `not`: label:key, label:key=value, data:field, data:field=value (a dotted field walks the entry's data through maps and into every map of a list, as in data:hosts.domain=x; terms about one list must hold in the same element, and each result carries the deepest matching elements as rows), actor=name, ticket=<tik ticket id>, path=<repository path> (the title, body or evidence names that file; one path ending with the other at a segment boundary counts, so path=helm-charts/x/templates/a.tpl finds an entry citing templates/a.tpl), link=<entry id> (linked to that entry in either direction), link:<type>=<entry id> (linked by supersedes, contradicts or see-also), schema-revision=<hash>, outdated-schema, disputed, stale, unsigned (the current revision carries no signature), bad-signature (it carries one that does not verify against the actors file), unverified (either), superseded (by an entry that is not retired), forked (several heads: revisions written on the same base by copies that were apart; a revision naming every head as bases resolves it), retired, missed (entries whose current revision a search missed: they need better titles or labels), missing-records (a record of the entry that the latest signed checkpoint held is gone from the store; see kajero_checkpoint), unanchored (a record of the entry verifies under a retired key but is not in the anchor made when the key was retired, so it may be dated back: a suspicion, not a bad signature; refused while the anchors can not tell, see backdating in kajero_checkpoint), coverage (kind=coverage entries: which questions were asked, over what population, how and when - search coverage with the subject's labels before concluding from an empty result that nothing is known), never-returned (no search has returned the entry since the counting began; never-returned=YYYY-MM-DD since that day: its title or labels do not match how it is searched for), returned-unopened (searches returned it at least 3 times and no session opened it with kajero_get after any of them; returned-unopened=N for at least N: its title or summary does not match what it holds), ~text. Join terms with | to accept any of them, as in calico|coredns or label:kind=gotcha|label:kind=fact: use it when the wording is a guess, because two separate words must both match; the entries holding more of the alternatives rank first, and a data: term cannot be an alternative. Retired entries are left out unless the selector names retired. An empty selector picks every entry that is not retired. The server counts, per entry and day, how often a search returned it; it keeps no selector or query text, and a search with an empty selector or a usage term counts nothing. The counts never change the rank. "
                       "An answer is {entries, next_cursor}. " (paging-text "summaries") " Only the entries of a page count as returned.")
     :inputSchema {:type "object"
                   :properties (merge {:selector {:type "string"}} paging-args)}}
@@ -115,7 +118,7 @@
     :description (str "Every revision, observation and link of an entry, oldest first (equal times by hash), with hashes and authors. An answer is {records, next_cursor}. " (paging-text "records"))
     :inputSchema {:type "object" :properties (merge entry-arg paging-args) :required ["entry"]}}
    {:name "kajero_verify_citations"
-    :description "Check citations an answer gave, later: each is <entry>@<revision>, the entry's full id (or a prefix of at least 8 characters that fits one entry) and the full revision hash (sha256-...) that kajero_get or kajero_search returned as revision. Per citation, in the order given: status current (still the entry's current revision), superseded (a later revision exists; superseded-by names the revisions built on it and current-revision the current one), unknown-revision, unknown-entry, ambiguous-entry (the prefix fits several entries) or malformed; for a known revision also its signature verdict, its standing derived now from the observations of that revision, who wrote it and when, whether the entry is retired, and the entries that supersede it. intact? is true when every citation is current, verified, undisputed, not retired, not superseded and not forked (a head of a forked entry reads current, with forked? and heads). Answers metadata only, never a title, body, label or data. At most 100 citations; a longer list is refused."
+    :description "Check citations an answer gave, later: each is <entry>@<revision>, the entry's full id (or a prefix of at least 8 characters that fits one entry) and the full revision hash (sha256-...) that kajero_get or kajero_search returned as revision. Per citation, in the order given: status current (still the entry's current revision), superseded (a later revision exists; superseded-by names the revisions built on it and current-revision the current one), unknown-revision, unknown-entry, ambiguous-entry (the prefix fits several entries) or malformed; for a known revision also its signature verdict, its standing derived now from the observations of that revision, who wrote it and when, whether the entry is retired, and the entries not retired that supersede it. intact? is true when every citation is current, verified, undisputed, not retired, not superseded and not forked (a head of a forked entry reads current, with forked? and heads). Answers metadata only, never a title, body, label or data. At most 100 citations; a longer list is refused."
     :inputSchema {:type "object"
                   :properties {:citations {:type "array" :items {:type "string"}
                                            :description "Citations <entry>@<revision>, at most 100"}}
@@ -141,7 +144,7 @@
                                               :description "for a forked entry: every head it has, from kajero_get"}
                                       :title {:type "string"} :body {:type "string"}
                                       :data_patch_edn {:type "string"
-                                                       :description "Operations on the current data as an EDN vector, applied in order: [:assoc path value] sets, [:dissoc path] removes a map key or vector element, [:append path value] adds to the vector at path. A path is a vector of keys and indexes, as get-in reads it, for example [[:assoc [:hosts 0 :cpus] 16] [:append [:hosts] {:name \"w-2\"}]]."}
+                                                       :description "Operations on the current data as an EDN vector, applied in order: [:assoc path value] sets, [:dissoc path] removes a map key or vector element, [:append path value] adds to the vector at path. A path is a vector of keys and indexes, for example [[:assoc [:hosts 0 :cpus] 16] [:append [:hosts] {:name \"w-2\"}]]. Where the data holds a vector, a path element may be a map that names one row by its values, as in [:assoc [:hosts {:name \"w-1\"} :cpus] 16]; it must match exactly one row, with the types the data holds: a keyword, which kajero_search shows as a plain string, is written as a keyword. [:append [] row] adds to data that is itself a vector. Every element before the last must exist. An operation that does not fit the data is refused as bad-patch and nothing is written."}
                                       :body_edits {:type "array"
                                                    :description "Exact-string replacements in the current body, applied in order; each old_text must occur exactly once."
                                                    :items {:type "object"
@@ -178,7 +181,7 @@
                                                            evidence-arg)}}}
                   :required ["observations"]}}
    {:name "kajero_retire"
-    :description "Retire an entry written by mistake, as a test, or as a duplicate: a signed revision on top of base that keeps its content and history and records the reason. Search, labels and the similar-entry check leave it out unless the selector names `retired`; kajero_get still reads it. kajero_restore lifts it. When a better entry replaces it, link supersedes instead."
+    :description "Retire an entry written by mistake, as a test, or as a duplicate: a signed revision on top of base that keeps its content and history and records the reason. Search, labels and the similar-entry check leave it out unless the selector names `retired`; kajero_get still reads it. kajero_restore lifts it. When a better entry replaces it, link supersedes instead. A supersedes or contradicts link counts only while its source is not retired, so retiring the source lifts the link until it is restored, and the result carries warnings naming the targets; this is how a link set by mistake is undone: retire its source and write the entry again without the link."
     :inputSchema {:type "object"
                   :properties (merge entry-arg {:base {:type "string"} :reason {:type "string"}} evidence-arg)
                   :required ["entry" "base" "reason"]}}
@@ -188,14 +191,14 @@
                   :properties (merge entry-arg {:base {:type "string"}} evidence-arg)
                   :required ["entry" "base"]}}
    {:name "kajero_link"
-    :description "Link two entries: source supersedes, contradicts or is see-also target."
+    :description "Link two entries: source supersedes, contradicts or is see-also target. A link counts only while its source is not retired."
     :inputSchema {:type "object"
                   :properties {:source {:type "string"}
                                :type {:type "string" :enum ["supersedes" "contradicts" "see-also"]}
                                :target {:type "string"}}
                   :required ["source" "type" "target"]}}
    {:name "kajero_checkpoint"
-    :description "Where the notebook's signed checkpoints stand: the root of its records now, the latest checkpoint's root, time and age, how many records it covers unchanged, and the records it held that are missing from the store now, with the entries they belonged to. A missing record means a record of a grow-only notebook was deleted or edited; the selector term missing-records finds the entries concerned. Right after the server starts, warm-up.state is warming and missing is pending: the checkpoint has not been compared with the records yet, and a missing-records search is refused until it has. Warnings name a checkpoint that was ignored, for example one whose signature does not verify under the pinned key."
+    :description "Where the notebook's signed checkpoints stand: the root of its records now, the latest checkpoint's root, time and age, how many records it covers unchanged, and the records it held that are missing from the store now, with the entries they belonged to. A missing record means a record of a grow-only notebook was deleted or edited; the selector term missing-records finds the entries concerned. Right after the server starts, warm-up.state is warming and missing is pending: the checkpoint has not been compared with the records yet, and a missing-records search is refused until it has. Warnings name a checkpoint that was ignored, for example one whose signature does not verify under the pinned key. backdating is present once a signing key was retired with valid-before in the actors file: unanchored-records lists the verified records of such a key that the anchor made at its retirement does not hold. A listed record is a suspicion, since one written elsewhere before the key ended and synced later reads the same; state unknown, with the reason, means it could not be told, never that there are none. The selector term unanchored finds the entries concerned."
     :inputSchema {:type "object" :properties {}}}
    {:name "kajero_migrate"
     :description (str "Run a migration entry (labelled kind=migration, data {:from schema :to schema :steps [...]}): every entry using the :from schema gets a new revision with converted data on the :to schema. Nothing is written when any entry fails to convert or to fit the :to schema; an entry somebody revises meanwhile is reported as stale and keeps its schema. Use dry_run first to see the result. A dry run answers {migration, entries, total, failed, next_cursor}: entries are the entries it would convert in the order of their ids, each with its converted data or the error that stops it, total how many entries the migration covers and failed how many of them do not convert. " (paging-text "entries") " A migration that writes answers every entry it wrote or could not, and pages nothing.")
@@ -726,22 +729,33 @@
                  (log (tokens/refusal-event who))
                  (:bearer loopback/refusals)))))))))
 
+(defn- open-notebook
+  "The notebook of the environment `env`, a function of a variable's name,
+   which the server warms up in the background while it answers."
+  [env]
+  (let [store {:dir (env "KAJERO_DIR") :path (or (env "KAJERO_DB") "notes.db")}]
+    (k/notebook (assoc store
+                       :signing (keyword (or (env "KAJERO_SIGNING") "optional"))
+                       :actors (env "KAJERO_ACTORS")
+                       :tik-root (env "KAJERO_TIK_ROOT")
+                       :evidence-config (env "KAJERO_EVIDENCE")
+                       :rechecks (recheck-config/from-env env)
+                       :checkpoint (checkpoint/settings env store)
+                       :anchors (anchor/settings env store)
+                       ;; read here, at start: a top-level def would read
+                       ;; the heap of the JVM that built the native image
+                       :scans (scans/budget (scans/from-env env (.maxMemory (Runtime/getRuntime))))
+                       ;; the checkpoint is read and the tree built
+                       ;; by verify-in-background!, while we answer
+                       :warm-up :background))))
+
 (defn -main
   "kajero mcp: the MCP server over stdio for the notebook KAJERO_DIR or
    KAJERO_DB names."
   [& _]
   (let [env #(not-empty (System/getenv %))
-        store {:dir (env "KAJERO_DIR") :path (or (env "KAJERO_DB") "notes.db")}
-        nb (k/notebook (assoc store
-                              :signing (keyword (or (env "KAJERO_SIGNING") "optional"))
-                              :actors (env "KAJERO_ACTORS")
-                              :tik-root (env "KAJERO_TIK_ROOT")
-                              :evidence-config (env "KAJERO_EVIDENCE")
-                              :rechecks (recheck-config/from-env env)
-                              :checkpoint (checkpoint/settings env store)
-                              ;; the checkpoint is read and the tree built
-                              ;; by verify-in-background!, while we answer
-                              :warm-up :background))
+        _ (signature/refuse-server-keys! env)
+        nb (open-notebook env)
         writer {:actor (env "KAJERO_ACTOR") :key (env "KAJERO_KEY")}]
     ;; A staged skill the server cannot serve is a broken build: fail the
     ;; start instead of the first request.

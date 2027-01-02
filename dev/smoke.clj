@@ -31,6 +31,8 @@
      (copies of dev/smoke-tik), shows the ticket's verified stage, and
      refuses a citation of a ticket the store does not hold;
    - a revision changed on disk after it was signed reads as bad-signature;
+   - store verify judges the composite signatures of a copy of
+     test/golden/composite-records, and one with a changed byte as bad;
    - serve signs a checkpoint with a key of its own and reports it over
      MCP, a SIGTERM ends it with 143 after its shutdown hooks signed a last
      checkpoint, and the command line reports the changed revision's signed
@@ -44,6 +46,9 @@
      and answers /healthz and /readyz on its operator listener;
    - serve with a certificate of its own, made with openssl, answers its
      pages and its operator listener over https and nothing in plain text;
+   - a key ended with valid-before on its line of the actors file keeps
+     vouching for the record it signed before, which reads as verified, and
+     signs no new one;
    - the command line checks a git: citation against a clone the evidence
      configuration names, verified for a commit the clone holds and failed
      for one it does not.
@@ -463,6 +468,29 @@
         (p/destroy server)
         (deref server 10000 nil)))))
 
+(defn- check-composite-records!
+  "A copy of the notebook of test/golden/composite-records, one record of
+   each kind with an ML-DSA-87 and P-384 signature: the kajero under test
+   judges every one, and a changed record as bad."
+  [run env tmp]
+  (let [dir (fs/path tmp "composite-records")
+        _ (fs/copy-tree (fs/path "test" "golden" "composite-records") dir)
+        cenv (assoc env "KAJERO_DIR" (str (fs/path dir "notes")) "KAJERO_ACTORS" (str (fs/path dir "actors")))
+        verify (fn []
+                 (let [{:keys [exit out err]} @(run {:env cenv :out :string :err :string} "store" "verify")]
+                   {:exit exit :report (edn/read-string out) :err err}))]
+    (let [{:keys [exit report err]} (verify)]
+      (check! (and (zero? exit) (= {:mldsa87-p384 4} (:schemes report)))
+              "store verify judges a composite signature of each kind of record as verified" (pr-str report) err))
+    (let [page (fs/file (first (fs/glob (fs/path dir "notes" "pages") "*.edn.sig")))
+          sig (fs/read-all-bytes page)
+          i (- (alength sig) 1)]
+      (aset-byte sig i (unchecked-byte (bit-xor 1 (aget sig i))))
+      (fs/write-bytes page sig)
+      (let [{:keys [exit report err]} (verify)]
+        (check! (and (= 1 exit) (= {:mldsa87-p384 3} (:schemes report)) (= {:bad-signature 1 :verified 3} (:signatures report)))
+                "and one with a changed byte as bad" (pr-str report) err)))))
+
 (defn- check-git-evidence!
   "The git evidence checks: a SQLite notebook whose evidence configuration
    names a clone made for the run."
@@ -497,6 +525,31 @@
               (pr-str c)))
     (let [[c] (cite missing)]
       (check! (= "failed" (some-> (:verification c) name)) "and one it does not hold as failed" (pr-str c)))))
+
+(defn- check-retired-key!
+  "The end of a signing key: a notebook and a key of its own, whose line
+   gets a valid-before at the second of the record it signed."
+  [run env tmp]
+  (let [retiree (keypair! tmp "retiree")
+        actors (str (fs/path tmp "allowed_signers_retired"))
+        grant! (fn [options] (spit actors (str (:actor retiree) " namespaces=\"kajero\"" options " " (:public retiree) "\n")))
+        nenv (assoc env "KAJERO_DIR" (str (fs/path tmp "notes-retired")) "KAJERO_ACTORS" actors
+                    "KAJERO_ACTOR" (:actor retiree) "KAJERO_KEY" (:key retiree))
+        kajero (fn [& args] @(apply run {:env nenv :out :string :err :string} args))
+        write #(kajero "write" % "--label" "kind=fact")
+        read-entry #(edn/read-string (:out (kajero "get" %)))
+        _ (grant! "")
+        {:keys [exit out err]} (write "Before the end")
+        id (when (zero? exit) (:entry (edn/read-string out)))
+        _ (check! (string? id) "the CLI wrote an entry with a key that is about to end" err)
+        end (.truncatedTo (java.time.Instant/parse (:at (read-entry id))) java.time.temporal.ChronoUnit/SECONDS)]
+    (grant! (str ",valid-before=\"" (str/replace (str end) #"[-:T]" "") "\""))
+    (while (not (.isAfter (java.time.Instant/now) (.plusSeconds end 1))) (Thread/sleep 50))
+    (let [got (read-entry id)]
+      (check! (= "verified" (some-> (:signature got) name)) "a record signed before its key ended reads as verified"
+              (pr-str (:signature got))))
+    (let [{:keys [exit err]} (write "After the end")]
+      (check! (= 1 exit) "and the ended key signs no new record" err))))
 
 (defn- check-rechecks!
   "The re-checks: a SQLite notebook whose KAJERO_RECHECKS lists one check
@@ -549,7 +602,9 @@
             (> (System/currentTimeMillis) until) (fail! "serve's scheduler recorded nothing within 60 s")
             :else (do (Thread/sleep 500) (recur)))))
       (p/destroy server)
-      (deref server 10000 nil))
+      (let [out (str (:out (deref server 10000 nil)))]
+        (check! (re-find #"scan budget \d+ permits \(from heap \d+ MB\)" out)
+                "the start line names the scan budget the heap gives" out)))
     (let [scheduled (write "apart" "apart")
           notebooks (str (fs/path dir "notebooks.edn"))
           _ (fs/create-file notebooks {:posix-file-permissions "rw-------"})
@@ -815,9 +870,11 @@
               found @(run {:env pinned :out :string :err :string} "search" "missing-records")]
           (check! (and (:latest status) (= 1 (:missing status))) "the CLI reports the signed revision as missing" err)
           (check! (= [entry] (map :entry (edn/read-string (:out found)))) "missing-records finds its entry" (:err found))))
+      (check-composite-records! run env tmp)
       (check-oidc-login! run env tmp)
       (check-tls! run env tmp)
       (check-git-evidence! run env tmp)
+      (check-retired-key! run env tmp)
       (check-rechecks! run env tmp human))
     (println "smoke: every check held")))
 

@@ -28,6 +28,9 @@
      missing-records            a record of the entry that the latest signed
                                 checkpoint held is gone from the store - see
                                 kajero.checkpoint
+     unanchored                 a record of the entry was signed with a
+                                retired key and is not in the key's cutover
+                                anchor - see kajero.cutover
      coverage                   a kind=coverage entry: the record that a
                                 question was asked, with its population,
                                 method and day - `coverage label:system=dns`
@@ -40,7 +43,8 @@
                                 them; returned-unopened=10 at least 10 times
      data:host                  the data has the field
      data:hosts.domain=w-1      the field, through maps and lists, has the value
-     ~text  (or a bare word)    title, body, labels or data contain it
+     ~text  (or a bare word)    title, body, labels or data contain it,
+                                ignoring case letter by letter - see kajero.rank
      a|b|c                      any of the terms holds: `calico|coredns`,
                                 `label:kind=gotcha|label:kind=fact`
 
@@ -56,15 +60,16 @@
    term holds nowhere.
 
    `compile` returns a predicate over a row
-     {:labels {\"kind\" \"gotcha\"} :actors #{\"seb\"} :links #{[\"see-also\" id]} :haystack \"...\" :data ...
+     {:labels {\"kind\" \"gotcha\"} :actors #{\"seb\"} :links #{[\"see-also\" id]} :text {:title .. :labels .. :body .. :data ..} :data ...
       :disputed? bool :stale? bool :missed? bool :unsigned? bool :bad-signature? bool
-      :unverified? bool :superseded? bool :forked? bool :missing-records? bool}
+      :unverified? bool :superseded? bool :forked? bool :missing-records? bool :unanchored? bool}
    or throws ex-info {:reason :select/bad-term}. `reads` names the keys of
    the row the predicate reads, so a caller computes only those."
   (:refer-clojure :exclude [compile])
   (:require [clojure.string :as str]
             [kajero.data-query :as dq]
             [kajero.paths :as paths]
+            [kajero.rank :as rank]
             [kajero.usage :as usage])
   (:import (java.time LocalDate)
            (java.time.format DateTimeParseException)))
@@ -165,7 +170,7 @@
   "The terms that read one boolean of the row, by the key they read."
   {"disputed" :disputed? "stale" :stale? "unsigned" :unsigned? "bad-signature" :bad-signature?
    "unverified" :unverified? "superseded" :superseded? "retired" :retired? "missed" :missed?
-   "outdated-schema" :outdated-schema? "missing-records" :missing-records? "forked" :forked?})
+   "outdated-schema" :outdated-schema? "missing-records" :missing-records? "unanchored" :unanchored? "forked" :forked?})
 
 (defn- term-pred
   [term]
@@ -215,8 +220,8 @@
     (throw (ex-info (str "unknown selector term: " term) {:reason :select/bad-term :term term}))
 
     :else
-    (let [text (str/lower-case (str/replace term #"^~" ""))]
-      (reading #{:haystack} #(str/includes? (:haystack % "") text)))))
+    (let [p (rank/term-pattern (str/replace term #"^~" ""))]
+      (reading #{:text} #(rank/found? p (:text % {}))))))
 
 (defn- terms [selector]
   (remove #{"and" ""} (str/split (str/trim (or selector "")) #"\s+")))
@@ -241,7 +246,7 @@
   (and (boolean (seq (terms selector))) (not (reads-usage? selector))))
 
 (defn- text-term? [t]
-  (and (not (contains? #{"not" "disputed" "stale" "unsigned" "bad-signature" "unverified" "superseded" "forked" "retired" "outdated-schema" "coverage" "missed" "missing-records"} t))
+  (and (not (contains? #{"not" "disputed" "stale" "unsigned" "bad-signature" "unverified" "superseded" "forked" "retired" "outdated-schema" "coverage" "missed" "missing-records" "unanchored"} t))
        (not (usage-term t))
        (not (str/includes? t "="))
        (not (str/starts-with? t "label:"))
@@ -259,11 +264,11 @@
       :else (recur more acc))))
 
 (defn text-terms
-  "The text the selector asks for, lower-cased and without `~`: its bare
+  "The text the selector asks for, as typed and without `~`: its bare
    words and ~terms, each text alternative of an alternation among them,
    leaving out the ones after `not`."
   [selector]
-  (letfn [(text [t] (str/lower-case (str/replace t #"^~" "")))]
+  (letfn [(text [t] (str/replace t #"^~" ""))]
     (loop [[t & more] (terms selector) acc []]
       (cond
         (nil? t) acc

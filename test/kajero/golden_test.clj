@@ -8,13 +8,19 @@
    tik.sign of tik 8447157, with throwaway keys whose private halves were
    deleted after signing. The actors file and the checkpoint's public key
    are the only key material kept. Every record, the checkpoint and the
-   manifest must verify under them, and a changed byte must not."
+   manifest must verify under them, and a changed byte must not.
+
+   test/golden/composite-records holds a flat-file notebook of one record
+   of each kind with a composite signature, and its actors file; the key
+   was deleted after signing."
   (:require [cheshire.core :as json]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [kajero.checkpoint :as checkpoint]
             [kajero.core :as k]
+            [kajero.index :as index]
+            [kajero.merkle :as merkle]
             [kajero.record :as record]
             [kajero.skills :as skills]
             [kajero.store :as store]
@@ -26,6 +32,8 @@
 (use-fixtures :each temp/each)
 
 (def ^:private golden (io/file "test/golden/tik-sign-8447157"))
+
+(def ^:private composites (io/file "test/golden/composite-records"))
 
 (defn- copy-tree!
   "Copies the directory `from` to `to`, so a test that opens a notebook
@@ -61,16 +69,14 @@
     (is (= 6 (count recs)) "three revisions, two observations and a link")
     (doseq [[kind rec] recs]
       (testing (str kind " " (record/hash-of rec))
-        (is (= {:signature :verified :form :canonical} (verify/verdict v rec)))
-        (is (true? (record/verified? actors rec (:sig rec))))))))
+        (is (= {:signature :verified :form :canonical} (verify/verdict v kind rec)))))))
 
 (deftest a-changed-golden-record-does-not-verify
   (let [{:keys [notes actors]} (fixture)
         v (verify/verifier actors)]
-    (doseq [[_ rec] (records notes)]
+    (doseq [[kind rec] (records notes)]
       (let [changed (assoc rec :at "2026-11-28T00:00:00Z")]
-        (is (= {:signature :bad-signature} (verify/verdict v changed)))
-        (is (false? (record/verified? actors changed (:sig rec))))))))
+        (is (= {:signature :bad-signature} (verify/verdict v kind changed)))))))
 
 (deftest the-golden-notebook-opens-verified-and-covered-by-its-checkpoint
   (let [{:keys [notes actors checkpoints pubkey]} (fixture)
@@ -85,6 +91,28 @@
         (is (zero? (:missing status)))
         (is (true? (get-in status [:latest :actors-match?]))))
       (finally (k/close! nb)))))
+
+(deftest a-notebook-without-composites-keeps-its-checkpoint-bytes
+  (let [{:keys [notes actors checkpoints pubkey]} (fixture)
+        ^File f (first (filter #(str/ends-with? (.getName ^File %) ".checkpoint") (.listFiles (io/file checkpoints))))
+        nb (k/notebook {:dir notes :actors actors
+                        :checkpoint (merge checkpoint/defaults {:dir (str checkpoints "-none") :pubkey pubkey})})]
+    (try
+      (is (= "sha256-ac3e984410c2691165af4003a54f797e1b95358baf64ef671df75f9dd117e91a" (:root (k/checkpoint-status nb))))
+      (is (= (rest (str/split-lines (slurp f)))
+             (map #(checkpoint/leaf-line "L" %) (merkle/leaves (:merkle (index/tree (:store nb))))))
+          "every leaf line, judged from nothing, is the one the checkpoint holds")
+      (finally (k/close! nb)))))
+
+(deftest every-golden-composite-verifies
+  (let [dir (io/file (temp/temp-dir) "composites")
+        _ (copy-tree! composites dir)
+        v (verify/verifier (str dir "/actors"))
+        recs (records (str dir "/notes"))]
+    (is (= {:revision 1 :observation 1 :link 1 :page 1} (frequencies (map first recs))))
+    (doseq [[kind rec] recs]
+      (is (= {:signature :verified :form :canonical :scheme :mldsa87-p384} (verify/verdict v kind rec)))
+      (is (= {:signature :bad-signature} (verify/verdict v kind (assoc rec :at "2026-11-28T00:00:00Z")))))))
 
 (deftest the-golden-checkpoint-verifies-only-under-its-own-key
   (let [{:keys [checkpoints pubkey actors]} (fixture)
@@ -103,6 +131,6 @@
         (is (= :bad-signature (:reason (skills/verify-entry actors changed))))))))
 
 (deftest the-fixtures-hold-no-private-key
-  (doseq [^File f (file-seq golden)
+  (doseq [^File f (mapcat file-seq [golden composites])
           :when (Files/isRegularFile (.toPath f) (make-array LinkOption 0))]
     (is (not (str/includes? (slurp f) "PRIVATE KEY")) (str f))))

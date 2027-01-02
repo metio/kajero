@@ -6,6 +6,7 @@
    disappears is reported until it returns, and the verdicts are those of
    full verification whatever the checkpoint says."
   (:require [briko.composite :as composite]
+            [briko.composite.signers :as signers]
             [briko.ssh-sign :as sign]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -35,7 +36,7 @@
   [kind]
   (case kind
     :ed25519 (when-let [ck (keys/key-file)] {:key ck :pubkey (str/trim (slurp (str ck ".pub")))})
-    :composite (select-keys (keys/composite-key-file) [:key :pubkey])))
+    :composite (let [{:keys [key-file pubkey]} (keys/composite-key)] {:key key-file :pubkey pubkey})))
 
 (defn- setup
   "A flat-file notebook with a writer key granted to claude, and a
@@ -49,7 +50,7 @@
          {:dir notes :actors actors :key key :kind kind
           :cfg (merge checkpoint/defaults {:dir (str notes ".checkpoints")} ck)})))))
 
-(defmacro ^:private each-kind
+(defmacro ^:private with-each-kind
   "Runs `body` with `env` bound to a setup of each checkpoint key kind."
   {:clj-kondo/lint-as (quote clojure.core/fn)}
   [[env] & body]
@@ -105,7 +106,7 @@
 (defn- verdicts
   "hash -> verdict of every record of the store, through the verifier `v`."
   [v recs]
-  (into {} (for [[_ rec] recs] (let [h (record/hash-of rec)] [h (verify/verdict v rec h)]))))
+  (into {} (for [[kind rec] recs] (let [h (record/hash-of rec)] [h (verify/verdict v kind rec h)]))))
 
 (defn- full-verdicts
   "What a verifier that never saw a checkpoint judges."
@@ -146,25 +147,25 @@
 ;; ----------------------------------------------------------- the delta
 
 (deftest a-warm-start-judges-only-the-records-added-since-the-checkpoint
-  (each-kind [env]
-             (signed-checkpoint env 10)
-             (testing "a start right after the checkpoint judges nothing"
-               (let [[calls check] (counting)
-                     nb (open env {:check check})]
-                 (is (zero? @calls))
-                 (is (= 20 (:covered (k/checkpoint-status nb))))
-                 (is (= 20 (:seeded (k/checkpoint-status nb))))
-                 (is (= (full-verdicts env) (verdicts (:verifier nb) (records env))))))
-             (testing "records written since are judged, each once"
-               (write-n! (k/notebook {:dir (:dir env) :actors (:actors env)}) (:key env) 3 "later ")
-               (let [[calls check] (counting)
-                     nb (open env {:check check})]
-                 (is (= 6 @calls) "three revisions and three observations")
-                 (is (= 20 (:covered (k/checkpoint-status nb))))
-                 (is (= 26 (:records (k/checkpoint-status nb))))
-                 (reset! calls 0)
-                 (is (= 13 (count (k/search nb "not unverified"))))
-                 (is (zero? @calls) "every verdict a search needs is remembered")))))
+  (with-each-kind [env]
+    (signed-checkpoint env 10)
+    (testing "a start right after the checkpoint judges nothing"
+      (let [[calls check] (counting)
+            nb (open env {:check check})]
+        (is (zero? @calls))
+        (is (= 20 (:covered (k/checkpoint-status nb))))
+        (is (= 20 (:seeded (k/checkpoint-status nb))))
+        (is (= (full-verdicts env) (verdicts (:verifier nb) (records env))))))
+    (testing "records written since are judged, each once"
+      (write-n! (k/notebook {:dir (:dir env) :actors (:actors env)}) (:key env) 3 "later ")
+      (let [[calls check] (counting)
+            nb (open env {:check check})]
+        (is (= 6 @calls) "three revisions and three observations")
+        (is (= 20 (:covered (k/checkpoint-status nb))))
+        (is (= 26 (:records (k/checkpoint-status nb))))
+        (reset! calls 0)
+        (is (= 13 (count (k/search nb "not unverified"))))
+        (is (zero? @calls) "every verdict a search needs is remembered")))))
 
 (deftest a-cold-start-judges-every-record
   (when-let [env (setup)]
@@ -228,56 +229,56 @@
     (is (= (full-verdicts env) (verdicts (:verifier nb) (records env))))))
 
 (deftest a-checkpoint-signed-by-another-key-is-ignored
-  (each-kind [env]
-             (signed-checkpoint env 3)
-             (let [f (latest-file env)
-                   header (first (str/split-lines (slurp f)))]
-               (io/copy (sign-header (:kind env) (other-key (:kind env)) (record/->bytes (edn/read-string header))
-                                     checkpoint/signature-namespace)
-                        (sidecar (:kind env) f))
-               (assert-ignored env "does not verify"))))
+  (with-each-kind [env]
+    (signed-checkpoint env 3)
+    (let [f (latest-file env)
+          header (first (str/split-lines (slurp f)))]
+      (io/copy (sign-header (:kind env) (other-key (:kind env)) (record/->bytes (edn/read-string header))
+                            checkpoint/signature-namespace)
+               (sidecar (:kind env) f))
+      (assert-ignored env "does not verify"))))
 
 (deftest a-checkpoint-signed-for-another-namespace-is-ignored
-  (each-kind [env]
-             (signed-checkpoint env 2)
-             (let [f (latest-file env)
-                   header (first (str/split-lines (slurp f)))]
-               (io/copy (sign-header (:kind env) (get-in env [:cfg :key]) (record/->bytes (edn/read-string header))
-                                     (if (= :composite (:kind env)) "kajero-anchor" record/signature-namespace))
-                        (sidecar (:kind env) f))
-               (assert-ignored env "does not verify"))))
+  (with-each-kind [env]
+    (signed-checkpoint env 2)
+    (let [f (latest-file env)
+          header (first (str/split-lines (slurp f)))]
+      (io/copy (sign-header (:kind env) (get-in env [:cfg :key]) (record/->bytes (edn/read-string header))
+                            (if (= :composite (:kind env)) "kajero-anchor" record/signature-namespace))
+               (sidecar (:kind env) f))
+      (assert-ignored env "does not verify"))))
 
 (deftest a-checkpoint-with-an-edited-root-is-ignored
-  (each-kind [env]
-             (signed-checkpoint env 3)
-             (let [f (latest-file env)
-                   [header & body] (str/split-lines (slurp f))
-                   h (edn/read-string header)
-                   forged (assoc h :root (merkle/root 1 (:actors h) (merkle/digest nil)))]
-               (spit f (str/join "\n" (cons (String. (record/->bytes forged) "UTF-8") body)))
-               (assert-ignored env "does not verify"))))
+  (with-each-kind [env]
+    (signed-checkpoint env 3)
+    (let [f (latest-file env)
+          [header & body] (str/split-lines (slurp f))
+          h (edn/read-string header)
+          forged (assoc h :root (merkle/root 1 (:actors h) (merkle/digest nil)))]
+      (spit f (str/join "\n" (cons (String. (record/->bytes forged) "UTF-8") body)))
+      (assert-ignored env "does not verify"))))
 
 (deftest a-checkpoint-with-an-edited-leaf-is-ignored
-  (each-kind [env]
-             (signed-checkpoint env 3)
-             (let [f (latest-file env)
-                   [header first-leaf & more] (str/split-lines (slurp f))]
-               (spit f (str/join "\n" (concat [header (str/replace first-leaf #"verified:canonical" "verified:legacy")] more)))
-               (assert-ignored env "do not match the tree"))))
+  (with-each-kind [env]
+    (signed-checkpoint env 3)
+    (let [f (latest-file env)
+          [header first-leaf & more] (str/split-lines (slurp f))]
+      (spit f (str/join "\n" (concat [header (str/replace first-leaf #"verified:canonical" "verified:legacy")] more)))
+      (assert-ignored env "do not match the tree"))))
 
 (deftest a-checkpoint-with-a-dropped-leaf-is-ignored
-  (each-kind [env]
-             (signed-checkpoint env 3)
-             (let [f (latest-file env)
-                   [header _ & more] (str/split-lines (slurp f))]
-               (spit f (str/join "\n" (cons header more)))
-               (assert-ignored env "leaf count"))))
+  (with-each-kind [env]
+    (signed-checkpoint env 3)
+    (let [f (latest-file env)
+          [header _ & more] (str/split-lines (slurp f))]
+      (spit f (str/join "\n" (cons header more)))
+      (assert-ignored env "leaf count"))))
 
 (deftest a-checkpoint-without-its-signature-is-ignored
-  (each-kind [env]
-             (signed-checkpoint env 2)
-             (io/delete-file (sidecar (:kind env) (latest-file env)))
-             (assert-ignored env "no signature")))
+  (with-each-kind [env]
+    (signed-checkpoint env 2)
+    (io/delete-file (sidecar (:kind env) (latest-file env)))
+    (assert-ignored env "no signature")))
 
 (deftest a-checkpoint-of-an-unknown-format-is-ignored
   (when-let [env (setup)]
@@ -299,65 +300,65 @@
       (assert-ignored env "malformed line"))))
 
 (deftest a-forged-verdict-can-not-make-a-bad-record-good
-  (each-kind [env]
-             (let [nb (open env)
-                   {:keys [entry]} (k/write! nb {:title "unsigned" :labels {"kind" "fact"} :actor "claude"})
-                   f (revision-file env entry)]
-               (spit (str f ".sig") "garbage")
-               (let [nb (open env)]
-                 (is (= :bad-signature (:signature (k/entry nb entry))))
-                 (k/sign-checkpoint! nb))
-               (let [cf (latest-file env)]
-                 (spit cf (str/replace (slurp cf) #" bad-signature " " verified:canonical "))
-                 (assert-ignored env "do not match the tree")
-                 (is (= :bad-signature (:signature (k/entry (open env) entry))))))))
+  (with-each-kind [env]
+    (let [nb (open env)
+          {:keys [entry]} (k/write! nb {:title "unsigned" :labels {"kind" "fact"} :actor "claude"})
+          f (revision-file env entry)]
+      (spit (str f ".sig") "-----BEGIN SSH SIGNATURE-----\ngarbage\n-----END SSH SIGNATURE-----\n")
+      (let [nb (open env)]
+        (is (= :bad-signature (:signature (k/entry nb entry))))
+        (k/sign-checkpoint! nb))
+      (let [cf (latest-file env)]
+        (spit cf (str/replace (slurp cf) #" bad-signature " " verified:canonical "))
+        (assert-ignored env "do not match the tree")
+        (is (= :bad-signature (:signature (k/entry (open env) entry))))))))
 
 (deftest a-newer-forged-checkpoint-leaves-the-older-valid-one-in-use
-  (each-kind [env]
-             (let [nb (open env)]
-               (write-n! nb (:key env) 2)
-               (k/sign-checkpoint! nb)
-               (write-n! nb (:key env) 1 "more ")
-               (k/sign-checkpoint! nb))
-             (let [[older newer] (checkpoint-files env)]
-               (spit newer (str/replace (slurp newer) #"verified:canonical" "unsigned"))
-               (let [[calls check] (counting)
-                     nb (open env {:check check})
-                     status (k/checkpoint-status nb)]
-                 (is (= (.getName ^File older) (get-in status [:latest :file])))
-                 (is (some #(str/includes? % (.getName ^File newer)) (:warnings status)))
-                 (is (= 2 @calls) "only what the older checkpoint does not cover")))))
+  (with-each-kind [env]
+    (let [nb (open env)]
+      (write-n! nb (:key env) 2)
+      (k/sign-checkpoint! nb)
+      (write-n! nb (:key env) 1 "more ")
+      (k/sign-checkpoint! nb))
+    (let [[older newer] (checkpoint-files env)]
+      (spit newer (str/replace (slurp newer) #"verified:canonical" "unsigned"))
+      (let [[calls check] (counting)
+            nb (open env {:check check})
+            status (k/checkpoint-status nb)]
+        (is (= (.getName ^File older) (get-in status [:latest :file])))
+        (is (some #(str/includes? % (.getName ^File newer)) (:warnings status)))
+        (is (= 2 @calls) "only what the older checkpoint does not cover")))))
 
 ;; ------------------------------------------------------- missing records
 
 (deftest a-deleted-record-is-reported-until-it-returns
-  (each-kind [env]
-             (let [[a b] (signed-checkpoint env 3)
-                   f (observation-file env b)
-                   saved (slurp f)
-                   saved-sig (slurp (str f ".sig"))]
-               (io/delete-file (str f ".sig"))
-               (io/delete-file f)
-               (let [nb (open env)
-                     status (k/checkpoint-status nb)]
-                 (is (= 1 (:missing status)))
-                 (is (= [{:kind :observation :entries [b]}] (map #(select-keys % [:kind :entries]) (:missing-records status))))
-                 (is (= [b] (map :entry (k/search nb "missing-records"))))
-                 (is (contains? (set (map :entry (k/search nb "not missing-records"))) a))
-                 (is (not (contains? (set (map :entry (k/search nb "not missing-records"))) b)))
-                 (testing "a new checkpoint carries the missing record forward"
-                   (k/sign-checkpoint! nb)
-                   (let [nb (open env)]
-                     (is (= 1 (:missing (k/checkpoint-status nb))))
-                     (is (= 1 (get-in (k/checkpoint-status nb) [:latest :missing])))
-                     (k/sign-checkpoint! nb))))
-               (testing "restoring the record ends the report"
-                 (spit f saved)
-                 (spit (str f ".sig") saved-sig)
-                 (let [nb (open env)]
-                   (is (zero? (:missing (k/checkpoint-status nb))))
-                   (k/sign-checkpoint! nb)
-                   (is (zero? (get-in (k/checkpoint-status nb) [:latest :missing]))))))))
+  (with-each-kind [env]
+    (let [[a b] (signed-checkpoint env 3)
+          f (observation-file env b)
+          saved (slurp f)
+          saved-sig (slurp (str f ".sig"))]
+      (io/delete-file (str f ".sig"))
+      (io/delete-file f)
+      (let [nb (open env)
+            status (k/checkpoint-status nb)]
+        (is (= 1 (:missing status)))
+        (is (= [{:kind :observation :entries [b]}] (map #(select-keys % [:kind :entries]) (:missing-records status))))
+        (is (= [b] (map :entry (k/search nb "missing-records"))))
+        (is (contains? (set (map :entry (k/search nb "not missing-records"))) a))
+        (is (not (contains? (set (map :entry (k/search nb "not missing-records"))) b)))
+        (testing "a new checkpoint carries the missing record forward"
+          (k/sign-checkpoint! nb)
+          (let [nb (open env)]
+            (is (= 1 (:missing (k/checkpoint-status nb))))
+            (is (= 1 (get-in (k/checkpoint-status nb) [:latest :missing])))
+            (k/sign-checkpoint! nb))))
+      (testing "restoring the record ends the report"
+        (spit f saved)
+        (spit (str f ".sig") saved-sig)
+        (let [nb (open env)]
+          (is (zero? (:missing (k/checkpoint-status nb))))
+          (k/sign-checkpoint! nb)
+          (is (zero? (get-in (k/checkpoint-status nb) [:latest :missing]))))))))
 
 (deftest a-deleted-entry-is-reported-at-store-level
   (when-let [env (setup)]
@@ -414,28 +415,28 @@
         (is (= (:root (k/checkpoint-status nb)) (get-in c [:header :root])))))))
 
 (deftest a-checkpoint-key-the-actors-file-grants-is-refused
-  (each-kind [env]
-             (let [ck (get-in env [:cfg :key])]
-               (if (= :composite (:kind env))
-                 (spit (:actors env) (str (keys/actors-line "claude" (:key env)) "\n"
-                                          (keys/composite-actors-line "seb" (get-in env [:cfg :pubkey])) "\n"))
-                 (keys/write-actors! (:actors env) [["claude" (:key env)] ["seb" ck]]))
-               (let [nb (open env)
-                     status (k/checkpoint-status nb)]
-                 (is (false? (:enabled? status)))
-                 (is (some #(str/includes? % "grants the checkpoint key") (:warnings status)))
-                 (is (nil? (k/sign-checkpoint! nb)))
-                 (is (nil? (index/tree (:store nb))))))))
+  (with-each-kind [env]
+    (let [ck (get-in env [:cfg :key])]
+      (if (= :composite (:kind env))
+        (spit (:actors env) (str (keys/actors-line "claude" (:key env)) "\n"
+                                 (keys/composite-line "seb" {:public-key (signers/parse-public-key-line (get-in env [:cfg :pubkey]))}) "\n"))
+        (keys/write-actors! (:actors env) [["claude" (:key env)] ["seb" ck]]))
+      (let [nb (open env)
+            status (k/checkpoint-status nb)]
+        (is (false? (:enabled? status)))
+        (is (some #(str/includes? % "grants the checkpoint key") (:warnings status)))
+        (is (nil? (k/sign-checkpoint! nb)))
+        (is (nil? (index/tree (:store nb))))))))
 
 (deftest a-signing-key-that-is-not-the-pinned-one-signs-nothing
-  (each-kind [env]
-             (let [env (assoc-in env [:cfg :key] (other-key (:kind env)))
-                   nb (open env)
-                   status (k/checkpoint-status nb)]
-               (is (true? (:enabled? status)))
-               (is (false? (:signing? status)))
-               (is (some #(str/includes? % "not the pinned public key") (:warnings status)))
-               (is (nil? (k/sign-checkpoint! nb))))))
+  (with-each-kind [env]
+    (let [env (assoc-in env [:cfg :key] (other-key (:kind env)))
+          nb (open env)
+          status (k/checkpoint-status nb)]
+      (is (true? (:enabled? status)))
+      (is (false? (:signing? status)))
+      (is (some #(str/includes? % "not the pinned public key") (:warnings status)))
+      (is (nil? (k/sign-checkpoint! nb))))))
 
 (deftest a-key-of-neither-type-is-refused
   (when-let [env (setup)]
@@ -474,6 +475,12 @@
           (is (zero? @calls))
           (is (= 6 (:seeded (k/checkpoint-status nb)))))))))
 
+(deftest the-home-page-names-the-type-of-the-pinned-key
+  (with-each-kind [env]
+    (signed-checkpoint env 1)
+    (let [page (:body (web/respond (open env) {:actor "seb"} "t0ken" {:method "GET" :path "/" :query nil}))]
+      (is (str/includes? page (str "under the pinned " (checkpoint/key-type (get-in env [:cfg :pubkey])) " key"))))))
+
 (deftest an-ed25519-pin-ignores-a-composite-checkpoint
   (when-let [env (setup :composite)]
     (signed-checkpoint env 2)
@@ -511,7 +518,7 @@
     (is (= key (:key config)))))
 
 (deftest the-key-type-and-fingerprint-of-a-line
-  (let [{:keys [pubkey]} (keys/composite-key-file)]
+  (let [{:keys [pubkey]} (keys/composite-key)]
     (is (= "mldsa87-p384" (checkpoint/key-type pubkey)))
     (is (= "mldsa87-p384" (checkpoint/key-type (str pubkey " a comment"))))
     (is (re-matches #"[0-9a-f]{64}" (checkpoint/fingerprint pubkey)))
@@ -530,17 +537,17 @@
         (is (= 1 (count (checkpoint-files env))))))))
 
 (deftest only-the-newest-checkpoints-are-kept
-  (each-kind [env]
-             (let [env (assoc-in env [:cfg :keep] 3)
-                   nb (open env)]
-               (dotimes [i 5]
-                 (write-n! nb (:key env) 1 (str "round " i))
-                 (k/sign-checkpoint! nb))
-               (is (= 3 (count (checkpoint-files env))))
-               (is (= 3 (count (filter #(str/ends-with? (.getName ^File %) (if (= :composite (:kind env)) ".checkpoint.csig" ".checkpoint.sig"))
-                                       (.listFiles (io/file (get-in env [:cfg :dir])))))))
-               (is (empty? (filter #(str/ends-with? (.getName ^File %) (if (= :composite (:kind env)) ".checkpoint.sig" ".checkpoint.csig"))
-                                   (.listFiles (io/file (get-in env [:cfg :dir])))))))))
+  (with-each-kind [env]
+    (let [env (assoc-in env [:cfg :keep] 3)
+          nb (open env)]
+      (dotimes [i 5]
+        (write-n! nb (:key env) 1 (str "round " i))
+        (k/sign-checkpoint! nb))
+      (is (= 3 (count (checkpoint-files env))))
+      (is (= 3 (count (filter #(str/ends-with? (.getName ^File %) (if (= :composite (:kind env)) ".checkpoint.csig" ".checkpoint.sig"))
+                              (.listFiles (io/file (get-in env [:cfg :dir])))))))
+      (is (empty? (filter #(str/ends-with? (.getName ^File %) (if (= :composite (:kind env)) ".checkpoint.sig" ".checkpoint.csig"))
+                          (.listFiles (io/file (get-in env [:cfg :dir])))))))))
 
 (deftest checkpoints-live-outside-the-records
   (when-let [env (setup)]

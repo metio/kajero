@@ -69,8 +69,9 @@
     :else (when (not= key h) "the stored hash is not the record's hash")))
 
 (defn examine-items
-  "Every item of a store/listing as {:kind :key :hash :record :verdict}
-   with :problem when it must not be vouched for: unreadable, a name that
+  "Every item of a store/listing as {:kind :key :hash :record :verdict},
+   with :scheme, :sshsig or the type of a composite, when its signature
+   verifies, and with :problem when it must not be vouched for: unreadable, a name that
    does not fit, a signature that does not verify against the actors file
    of `verifier`, or - unless :allow-unsigned? - no signature at all.
    Unless :allow-unsigned?, a record the store read before its writer
@@ -84,13 +85,16 @@
            (if error
              {:kind kind :key key :problem (str "the record can not be read: " error)}
              (let [h (record/hash-of record)
-                   v (:signature (verify/verdict verifier reg record h))
+                   {v :signature :keys [scheme unjudged]} (verify/verdict verifier reg kind record h)
                    p (or (name-problem item h)
                          (case v
-                           :bad-signature "the signature does not verify against the actors file"
+                           :bad-signature (if unjudged
+                                            (str "the signature could not be judged: " unjudged)
+                                            "the signature does not verify against the actors file")
                            :unsigned (when-not allow-unsigned? "the record carries no signature")
                            nil))]
                (cond-> {:kind kind :key key :hash h :record record :verdict v}
+                 (= :verified v) (assoc :scheme (or scheme :sshsig))
                  p (assoc :problem p))))))))
 
 (defn examine

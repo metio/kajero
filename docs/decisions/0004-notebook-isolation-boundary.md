@@ -239,8 +239,8 @@ Ranked most secure first, then most extensible, then fastest.
 - The server learns notebooks, endpoints per notebook, a policy file per
   notebook, per-agent tokens and OIDC login for the pages. The CLI and
   stdio MCP stay as they are.
-- `kajero.derived` moves its caches into the notebook, and every other
-  process-wide state (verdict caches, the tik caches of `kajero.tik`, the
+- What `kajero.derived` computes is held in each notebook's index, and
+  every other process-wide state (verdict caches, the tik caches of `kajero.tik`, the
   usage scheduler of `kajero.usage`) is checked for the same.
 - Page writes by people carry `:for` and are signed by the server's pages
   actor. Standing and the pages show such records as server-attested.
@@ -278,8 +278,9 @@ token store, or one lies inside another's. `kajero.web/notebooks-route`
 serves each notebook under `/n/<notebook>/`, with its MCP endpoint on
 `/n/<notebook>/mcp`; a token is looked up only in the token store of the
 notebook its path names, and a notebook that does not exist answers as a
-known notebook answers an unknown token. The caches of `kajero.derived`
-are a value of each notebook, and every notebook has its own rate limiter,
+known notebook answers an unknown token. The values
+`kajero.derived` computes from a revision are held in the index of each
+notebook, and every notebook has its own rate limiter,
 metrics registry, form token and MCP session registries. A `[[<id>]]`
 reference on the pages links within its notebook or reads
 `(unavailable)`, computed from that notebook alone.

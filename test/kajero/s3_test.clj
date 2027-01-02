@@ -129,13 +129,16 @@
 
 (defn- notebook
   "A signed flat-file notebook with entries, revisions, an observation, a
-   link and a signed checkpoint; nil without ssh-keygen."
-  [& [{:keys [layout]}]]
+   link and a checkpoint signed with an Ed25519 key, or a composite one
+   with :composite?; nil without ssh-keygen."
+  [& [{:keys [layout composite?]}]]
   (when-let [{:keys [key actors]} (keys/keypair "claude")]
-    (when-let [ck (keys/key-file)]
+    (when-let [[ck pub] (if composite?
+                          ((juxt :key-file :pubkey) (keys/composite-key))
+                          (when-let [f (keys/key-file)] [f (str/trim (slurp (str f ".pub")))]))]
       (let [dir (str (temp/temp-dir) "/notes")
             cfg (merge checkpoint/defaults {:dir (str dir ".checkpoints") :key ck
-                                            :pubkey (str/trim (slurp (str ck ".pub")))})
+                                            :pubkey pub})
             nb (k/notebook (cond-> {:dir dir :actors actors :signing :required :checkpoint cfg}
                              layout (assoc :layout layout)))
             w #(k/write! nb {:title % :labels {"kind" "fact"} :actor "claude" :key key})
@@ -204,6 +207,21 @@
               (is (zero? (:kajero/exit (meta b))))))
           (testing "every request was signed: none was refused"
             (is (empty? (filter #(str/includes? (str (:status %)) "403") (requests))))))))))
+
+(deftest a-composite-checkpoint-travels-through-the-bucket
+  (when-let [{:keys [dir actors cfg checkpoint]} (notebook {:composite? true})]
+    (fake/with-s3
+      (fn [{:keys [url state]}]
+        (let [env (fake/env url)
+              restored (str (temp/temp-dir) "/restored")]
+          (sync! env actors dir "s3://backups/n")
+          (let [ks (set (keys (fake/objects state "backups")))]
+            (is (contains? ks (str "n/checkpoints/" checkpoint ".csig")))
+            (is (not (contains? ks (str "n/checkpoints/" checkpoint ".sig")))))
+          (is (= {:checkpoint checkpoint :copied true} (:checkpoint (sync! env actors "s3://backups/n" restored))))
+          (let [report (verify-report restored actors cfg)]
+            (is (= 6 (get-in report [:checkpoint :covered])))
+            (is (zero? (:kajero/exit (meta report))))))))))
 
 (deftest a-notebook-of-layout-1-backs-up-and-restores-as-layout-2
   (when-let [{:keys [dir actors]} (notebook {:layout 1})]

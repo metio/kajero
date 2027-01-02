@@ -14,8 +14,10 @@
             [kajero.skills :as skills]
             [kajero.test-keys :as tk]
             [kajero.test-mcp :as tm]
+            [kajero.scans :as scans]
             [kajero.test-temp :as temp])
-  (:import (java.net URLClassLoader)))
+  (:import (java.net URLClassLoader)
+           (java.util.concurrent Semaphore)))
 
 (use-fixtures :each temp/each)
 
@@ -714,3 +716,58 @@
       (is (= "bad-patch" (get-in (revise {:base (current) :data_patch_edn "[[:dissoc [:hosts 9]]]"}) [:value "refused"])))
       (is (= "bad-patch" (get-in (revise {:base (current) :data_patch_edn "[[:append [:hosts 0] 1]]"}) [:value "refused"])))
       (is (= "bad-patch" (get-in (revise {:base (current) :data_patch_edn "[[:frob [:a] 1]]"}) [:value "refused"]))))))
+
+(deftest rows-are-patched-by-what-a-search-returned
+  (let [nb (notebook)
+        {{:strs [entry]} :value} (call nb "kajero_write" {:title "Hub" :labels {"kind" "fact"}
+                                                          :data_edn "[{:id \"q1\" :status \"open\"} {:id \"q2\" :status \"open\"}]"})
+        found (fn [selector] (get-in (call nb "kajero_search" {:selector selector}) [:value "entries" 0]))
+        patch (fn [base ops] (call nb "kajero_revise" {:entry entry :base base :data_patch_edn (pr-str ops)}))
+        data #(get-in (call nb "kajero_get" {:entry entry}) [:value "data_edn"])
+        {:strs [revision rows]} (found "data:id=q2")
+        id (get (first rows) "id")]
+    (is (= "q2" id))
+    (is (false? (:error? (patch revision [[:assoc [{:id id} :status] "done"] [:append [] {:id "q3"}]]))))
+    (is (= "[{:id \"q1\", :status \"open\"} {:id \"q2\", :status \"done\"} {:id \"q3\"}]" (data)))
+    (is (false? (:error? (patch (get (found "data:id=q1") "revision") [[:dissoc [{:id "q1"}]]]))))
+    (is (= "[{:id \"q2\", :status \"done\"} {:id \"q3\"}]" (data)))
+    (testing "a patch that does not fit is a refusal and writes nothing"
+      (let [current (get (found "data:id=q2") "revision")]
+        (doseq [op [[:assoc [{:id "q9"} :status] "x"] [:assoc [7 :status] "x"] [:assoc [:id :status] "x"]]]
+          (is (= "bad-patch" (get-in (patch current [op]) [:value "refused"])) (pr-str op)))
+        (is (= current (get (found "data:id=q2") "revision")))))))
+
+(deftest a-row-is-named-with-the-types-the-data-holds
+  (let [nb (notebook)
+        {{:strs [entry revision]} :value} (call nb "kajero_write" {:title "Hub" :labels {"kind" "fact"}
+                                                                   :data_edn "[{:id \"q7\" :status :open}]"})
+        patch (fn [ops] (:value (call nb "kajero_revise" {:entry entry :base revision :data_patch_edn (pr-str ops)})))
+        row (get-in (call nb "kajero_search" {:selector "data:id=q7"}) [:value "entries" 0 "rows" 0])]
+    (is (= "open" (get row "status")) "a search shows the keyword as a string")
+    (is (= "bad-patch" (get (patch [[:dissoc [{:status "open"}]]]) "refused")))
+    (is (nil? (get (patch [[:assoc [{:status :open} :status] :done]]) "refused")))
+    (is (= "[{:id \"q7\", :status :done}]" (get-in (call nb "kajero_get" {:entry entry}) [:value "data_edn"])))))
+
+(deftest a-busy-notebook-refuses-with-retry-after
+  (let [budget (scans/budget {:permits 1 :wait-ms 0})
+        nb (assoc (notebook) :scans budget)]
+    (.acquire ^Semaphore (:semaphore budget))
+    (let [{:keys [error? value]} (call nb "kajero_search" {:selector ""})]
+      (is (true? error?))
+      (is (= "busy" (get value "refused")))
+      (is (= 2 (get value "retry_after_seconds"))))
+    (is (= "busy" (get-in (call nb "kajero_write" {:title "t" :labels {"kind" "fact"}}) [:value "refused"])))
+    (.release ^Semaphore (:semaphore budget))
+    (is (= [] (get (:value (call nb "kajero_search" {:selector ""})) "entries")) "the refused write wrote nothing")))
+
+(deftest retiring-a-supersedes-source-warns-naming-the-target
+  (let [nb (notebook)
+        w #(get (:value (call nb "kajero_write" {:title % :labels {"kind" "fact"} :evidence ["echo ok"]})) "entry")
+        old (w "CoreDNS caches for 30s")
+        new (w "CoreDNS caches for 60s")]
+    (call nb "kajero_link" {:source new :type "supersedes" :target old})
+    (let [{:keys [error? value]} (call nb "kajero_retire" {:entry new :base (:revision (k/entry nb new))
+                                                           :reason "a link set by mistake"})]
+      (is (false? error?))
+      (is (some #(str/includes? % old) (get value "warnings"))))
+    (is (true? (get-in (:value (call nb "kajero_get" {:entry old})) ["links" 0 "source-retired?"])))))

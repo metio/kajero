@@ -3,6 +3,7 @@
 (ns kajero.core-test
   (:require [briko.ssh-sign]
             [clojure.java.io :as io]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [kajero.core :as k]
             [kajero.record :as record]
@@ -62,6 +63,16 @@
            (:warnings (k/write! nb (assoc gotcha :title "x" :labels {"kind" "gotcha" "system" "k8s"})))))
     (is (= ["new label key team; keys in use: kind, system"]
            (:warnings (k/write! nb (assoc gotcha :title "y" :labels {"kind" "gotcha" "team" "sre"})))))))
+
+(deftest a-revision-warns-of-a-new-label
+  (let [nb (notebook)
+        {:keys [entry revision]} (k/write! nb gotcha)
+        labels (assoc (:labels gotcha) "brandnew" "x")
+        second-rev (k/revise! nb entry {:base revision :labels labels :actor "claude"})]
+    (is (= ["new label key brandnew; keys in use: kind, system"] (:warnings second-rev))
+        "compared with the labels in use before the revision")
+    (is (nil? (:warnings (k/revise! nb entry {:base (:revision second-rev) :labels labels :actor "claude"})))
+        "a label in use is no news")))
 
 (deftest a-write-reports-entries-that-look-the-same
   (let [nb (notebook)
@@ -528,3 +539,176 @@
       (k/observe! nb entry {:outcome "missed" :selector "calico" :actor "claude" :key key})
       (is (= [true] (map :signed? (filter #(= :observation (:kind %)) (k/history nb entry)))))
       (is (= [entry] (map :entry (k/search nb "missed")))))))
+
+;; ------------------------------------------------------- partial revisions
+
+(def ^:private hub
+  {:hosts [{:name "w-1" :cpus 8 :tags ["a"]}
+           {:name "w-2" :cpus 8 :zone "x"}
+           {:name "w-2" :cpus 4 :zone "y"}]
+   :note "x"
+   :none nil
+   :ports '(80 443)
+   :seen #{1}})
+
+(def ^:private rows
+  [{:id "q1" :status "open"} {:id "q2" :status "open"}])
+
+(deftest a-data-patch-changes-the-data-by-position
+  (doseq [[op expected]
+          {[:assoc [:hosts 0 :cpus] 16] (assoc-in hub [:hosts 0 :cpus] 16)
+           [:assoc [:hosts 0 :disk] 1] (assoc-in hub [:hosts 0 :disk] 1)
+           [:assoc [:new] {:a 1}] (assoc hub :new {:a 1})
+           [:assoc [:hosts 3] {:name "w-3"}] (update hub :hosts conj {:name "w-3"})
+           [:assoc [:none] 1] (assoc hub :none 1)
+           [:dissoc [:note]] (dissoc hub :note)
+           [:dissoc [:none]] (dissoc hub :none)
+           [:dissoc [:hosts 1]] (update hub :hosts (fn [[a _ c]] [a c]))
+           [:dissoc [:hosts 0 :tags 0]] (assoc-in hub [:hosts 0 :tags] [])
+           [:append [:hosts] {:name "w-3"}] (update hub :hosts conj {:name "w-3"})
+           [:append [:absent] 1] (assoc hub :absent [1])
+           [:append [:none] 1] (assoc hub :none [1])
+           [:append [:hosts 3] 1] (update hub :hosts conj [1])}]
+    (is (= expected (k/patch-data hub [op])) (pr-str op)))
+  (testing "an entry without data starts with a map"
+    (is (= {:a 1} (k/patch-data nil [[:assoc [:a] 1]])))
+    (is (= {:a [1]} (k/patch-data nil [[:append [:a] 1]]))))
+  (testing "operations apply in order, each to what the one before it left"
+    (is (= {:a {:b [1 2]}}
+           (k/patch-data nil [[:assoc [:a] {}] [:append [:a :b] 1] [:append [:a :b] 2]]))))
+  (testing "no operation changes nothing"
+    (is (= hub (k/patch-data hub [])))))
+
+(deftest a-data-patch-names-a-row-by-its-values
+  (testing "in a nested vector"
+    (is (= (assoc-in hub [:hosts 0 :cpus] 16)
+           (k/patch-data hub [[:assoc [:hosts {:name "w-1"} :cpus] 16]])))
+    (is (= (assoc-in hub [:hosts 0] {:name "w-9"})
+           (k/patch-data hub [[:assoc [:hosts {:name "w-1"}] {:name "w-9"}]])))
+    (is (= (update hub :hosts subvec 1)
+           (k/patch-data hub [[:dissoc [:hosts {:name "w-1"}]]])))
+    (is (= (assoc-in hub [:hosts 0 :tags] ["a" "x"])
+           (k/patch-data hub [[:append [:hosts {:name "w-1"} :tags] "x"]]))))
+  (testing "in data that is itself a vector"
+    (is (= [{:id "q1" :status "done"}]
+           (k/patch-data rows [[:assoc [{:id "q1"} :status] "done"] [:dissoc [{:id "q2"}]]]))))
+  (testing "at more than one depth"
+    (is (= [{:id 1 :rows [{:id 2 :v 3}]}]
+           (k/patch-data [{:id 1 :rows [{:id 2}]}] [[:assoc [{:id 1} :rows {:id 2} :v] 3]]))))
+  (testing "every pair counts, so two of them single out one of two rows"
+    (is (= (assoc-in hub [:hosts 2 :cpus] 1)
+           (k/patch-data hub [[:assoc [:hosts {:name "w-2" :zone "y"} :cpus] 1]]))))
+  (testing "elements that are no maps are no rows"
+    (is (= ["s" {:id 1 :v 2}] (k/patch-data ["s" {:id 1}] [[:assoc [{:id 1} :v] 2]]))))
+  (testing "where the data holds a map, a map is a plain key"
+    (is (= {{:a 1} 3} (k/patch-data {{:a 1} 2} [[:assoc [{:a 1}] 3]])))))
+
+(deftest the-empty-path-appends-to-the-data-itself
+  (is (= (conj rows {:id "q3"}) (k/patch-data rows [[:append [] {:id "q3"}]])))
+  (is (= [{:id "q1"}] (k/patch-data nil [[:append [] {:id "q1"}]])))
+  (doseq [d [{} '(1) "text"]]
+    (is (= :kajero/bad-patch (refusal #(k/patch-data d [[:append [] 1]]))) (pr-str d)))
+  (is (= :kajero/bad-patch (refusal #(k/patch-data rows [[:assoc [] 1]]))))
+  (is (= :kajero/bad-patch (refusal #(k/patch-data rows [[:dissoc []]])))))
+
+(deftest a-data-patch-that-does-not-fit-is-refused
+  (doseq [[d op]
+          [[hub [:assoc [:hosts 5 :cpus] 1]]
+           [hub [:assoc [:hosts 3 :cpus] 1]]
+           [hub [:assoc [:hosts 4] 1]]
+           [hub [:assoc [:hosts -1] 1]]
+           [hub [:assoc [:hosts 4294967296 :cpus] 1]]
+           [hub [:assoc [:hosts :first :cpus] 1]]
+           [hub [:assoc [:hosts :first] 1]]
+           [hub [:assoc [:ports 0] 1]]
+           [hub [:assoc [:ports 0 :x] 1]]
+           [hub [:assoc [:seen 1] 1]]
+           [hub [:assoc [:note 0] 1]]
+           [hub [:assoc [:note 0 :x] 1]]
+           [hub [:assoc [:hostz 0 :cpus] 1]]
+           [hub [:assoc [:none :x] 1]]
+           [hub [:append [:hostz :tags] 1]]
+           [hub [:append [:note] 1]]
+           [hub [:append [:ports] 1]]
+           [hub [:dissoc [:absent]]]
+           [hub [:dissoc [:hosts 3]]]
+           [hub [:dissoc [:note] 1 2]]
+           [hub [:assoc [:hosts {:name "w-9"} :cpus] 1]]
+           [hub [:assoc [:hosts {:name "w-9"}] 1]]
+           [hub [:assoc [:hosts {:name "w-2"} :cpus] 1]]
+           [hub [:assoc [:hosts {} :cpus] 1]]
+           [[{:id 1}] [:assoc [{} :v] 1]]
+           [[{:id 1}] [:assoc [{:tag nil} :v] 1]]
+           [nil [:assoc [0] 1]]
+           [nil [:append [0] 1]]
+           [nil [:assoc [{:id 1}] 1]]
+           [nil [:assoc [:a :b] 1]]
+           [nil [:dissoc [:a]]]
+           [hub [:assoc [:note]]]
+           [hub [:assoc [:note] 1 2]]
+           [hub [:append [:hosts]]]
+           [hub [:assoc :note 1]]
+           [hub [:assoc '(:note) 1]]
+           [hub [:frob [:note] 1]]
+           [hub []]
+           [hub '(:assoc [:note] 1)]
+           [hub nil]]]
+    (is (= :kajero/bad-patch (refusal #(k/patch-data d [op]))) (pr-str d op)))
+  (doseq [patch [nil {} '([:dissoc [:note]]) "x"]]
+    (is (= :kajero/bad-patch (refusal #(k/patch-data hub patch))) (pr-str patch))))
+
+(deftest a-patch-refusal-names-the-operation-and-the-place
+  (let [message (fn [patch] (try (k/patch-data hub patch) nil (catch Exception e (ex-message e))))
+        no-row (message [[:dissoc [:note]] [:assoc [:hosts {:name "w-9"} :cpus] "s3cret"]])]
+    (is (str/starts-with? no-row "data patch operation 1 (:assoc [:hosts {:name \"w-9\"} :cpus]): "))
+    (is (str/includes? no-row "no row"))
+    (is (str/ends-with? no-row "at [:hosts]"))
+    (is (str/includes? (message [[:assoc [:hosts {:name "w-2"} :cpus] 1]]) "2 rows"))
+    (is (str/includes? (message [[:assoc [:hosts {} :cpus] 1]]) "empty map"))
+    (doseq [op [[:assoc [:note] "s3cret" 1] [:assoc "s3cret"] [:assoc "s3cret" 1] ["s3cret"] "s3cret"
+                [:frob [:note] "s3cret"] [:append [:note] "s3cret"]]]
+      (is (str/starts-with? (message [op]) "data patch operation 0") (pr-str op))
+      (is (not (str/includes? (message [op]) "s3cret")) (pr-str op)))))
+
+(deftest body-edits-apply-in-order-before-the-appended-text
+  (is (= "one 2 three\nfour" (k/edit-body "one two three" [{:old "two" :new "zwei"} {:old "zwei" :new "2"}] "\nfour")))
+  (is (= "one  three" (k/edit-body "one two three" [{:old "two" :new ""}] "")))
+  (is (= "text" (k/edit-body nil [] "text")))
+  (doseq [[edits append]
+          [[[{:old "absent" :new "x"}] ""]
+           [[{:old "o" :new "x"}] ""]
+           [[{:old "" :new "x"}] ""]
+           [[{:old :two :new "x"}] ""]
+           [[{:new "x"}] ""]
+           [[{:old "two"}] ""]
+           [[{:old "two" :new nil}] ""]
+           [["two"] ""]
+           [{:old "two" :new "x"} ""]
+           ['({:old "two" :new "x"}) ""]
+           [nil ""]
+           [[] nil]
+           [[] 1]]]
+    (is (= :kajero/bad-edit (refusal #(k/edit-body "one two three" edits append))) (pr-str edits append))))
+
+(deftest a-refused-partial-revision-writes-nothing
+  (let [nb (notebook)
+        {:keys [entry revision]} (k/write! nb (assoc gotcha :data hub))
+        before (k/history nb entry)
+        revise #(k/revise! nb entry (merge {:base revision :actor "claude"} %))]
+    (doseq [[reason change]
+            [[:kajero/bad-patch {:data-patch [[:dissoc [:note]] [:assoc [:hosts 9 :cpus] 1]]}]
+             [:kajero/bad-patch {:data-patch nil}]
+             [:kajero/bad-patch {:data-patch [] :data {}}]
+             [:kajero/bad-edit {:body-edits nil}]
+             [:kajero/bad-edit {:body-append nil}]
+             [:kajero/bad-edit {:body-append "x" :body "y"}]]]
+      (is (= reason (refusal #(revise change))) (pr-str change)))
+    (is (= revision (:revision (k/entry nb entry))))
+    (is (= before (k/history nb entry)))))
+
+(deftest an-entry-without-data-starts-a-vector-by-an-append
+  (let [nb (notebook)
+        {:keys [entry revision]} (k/write! nb gotcha)]
+    (k/revise! nb entry {:base revision :actor "claude" :data-patch [[:append [] {:id "q1"}]]})
+    (is (= [{:id "q1"}] (:data (k/entry nb entry))))
+    (is (= (:body gotcha) (:body (k/entry nb entry))))))

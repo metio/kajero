@@ -12,6 +12,7 @@
   (:require [clojure.string :as str]
             [kajero.checkpoint :as checkpoint]
             [kajero.cite :as cite]
+            [kajero.cutover :as cutover]
             [kajero.data :as data]
             [kajero.log :as log]
             [kajero.data-query :as dq]
@@ -26,8 +27,10 @@
             [kajero.recheck :as recheck]
             [kajero.record :as record]
             [kajero.revisions :as revs]
+            [kajero.scans :as scans]
             [kajero.secrets :as secrets]
             [kajero.select :as select]
+            [kajero.signature :as signature]
             [kajero.standing :as standing]
             [kajero.store :as store]
             [kajero.tik :as tik]
@@ -49,26 +52,38 @@
 (defn- warm-on-append
   "What a notebook computes for a record it has just written: every value
    a search derives from a revision, and the revision's signature verdict,
-   so the first search after a write finds them remembered. `after`, when
+   so the first search after a write finds them computed. `after`, when
    given, runs last with the kind and the record."
-  [dc verifier after]
-  (fn [kind rec]
-    (if (= :revision kind)
-      (verify/verdict verifier rec (derived/warm-revision! dc rec))
-      (derived/hash-of dc rec))
+  [verifier after]
+  (fn [kind rec hash values]
+    (when (= :revision kind)
+      (some-> values derived/realise!)
+      (verify/verdict verifier kind rec hash))
     (when after (after kind rec))))
 
 (defn- leaves-fn
   "The Merkle leaves of records, for the index - see kajero.index/indexed:
    every record judged under one reading of the actors file, in parallel,
    so a verdict a checkpoint seeded is a cache hit and only the others are
-   checked."
-  [dc verifier]
+   checked. Throws when a signature could not be judged: a leaf states a
+   verdict, and none was reached, so the tree stays incomplete and no
+   checkpoint is signed until a rebuild judges every record. The leaf of a
+   record signed with a retired key carries its signer
+   (kajero.verify/retired-signer) as the metadata :kajero.cutover/signer,
+   which no digest covers."
+  [verifier]
   (fn [records]
     (let [reg (verify/registry verifier)
-          judged (verify/judge-all verifier reg (map second records) #(derived/hash-of dc %))]
+          judged (verify/judge-all verifier reg records)]
+      (when-let [why (some (comp :unjudged second) judged)]
+        (throw (ex-info (str "a signature could not be judged: " why) {:reason :kajero/signature-unjudged})))
       {:actors (:digest reg)
-       :leaves (mapv (fn [[kind rec] [h v]] (checkpoint/leaf kind rec h v)) records judged)})))
+       :leaves (mapv (fn [[kind rec] [h v]]
+                       (let [leaf (checkpoint/leaf kind rec h v)]
+                         (if-let [signer (and reg (verify/retired-signer verifier reg rec v))]
+                           (with-meta leaf {:kajero.cutover/signer signer})
+                           leaf)))
+                     records judged)})))
 
 (defn- log!
   [& xs]
@@ -110,11 +125,25 @@
                           (assoc :latest latest :seeded seeded :ignored (vec (:warnings loaded)))
                           (update :warnings #(into (vec %) (remove (set %)) warnings)))))))
 
+(defmacro ^:private scanning
+  "body under a permit of the notebook's scan budget - see kajero.scans."
+  [nb & body]
+  `(scans/with-permit (:scans ~nb) (fn [] ~@body)))
+
+(defn with-scan
+  "(f) under one permit of the scan budget of `nb`, which every
+   whole-notebook scan f makes through this namespace shares, so a caller
+   holds one permit across several of them. Refuses as :kajero/busy when
+   none is free - see kajero.scans."
+  [nb f]
+  (scans/with-permit (:scans nb) f))
+
 (defn notebook
   "{:path \"notes.db\"} for SQLite or {:dir \"notes/\"} for flat files, with
    :signing :optional|:required, :actors \"allowed_signers\", and :tik-root, the
    tik store whose tickets evidence may cite as tik:<id>. :tik-status replaces
-   the lookup of a ticket, and :check the signature check, for tests.
+   the lookup of a ticket, :check the check of an SSHSIG and
+   :check-composite that of a composite, for tests.
    :tik-verify is :background (the default: a read shows a cited ticket
    pending until a background thread has verified it) or :sync (a read
    waits for the verdicts, for a one-shot command) - see
@@ -140,6 +169,9 @@
    warm-up! - before it is returned, unless :warm-up is :background, which
    leaves it to verify-in-background!, so a server answers at once.
 
+   :anchors, the settings of kajero.anchor/settings, names the retained
+   anchors `backdating` compares the records of retired keys with.
+
    Searches and reads made through search! and open! are counted beside
    the notebook - see kajero.usage: in the database's usage tables, or in
    <dir>.usage.edn next to a flat-file notebook. The counts are held in
@@ -149,16 +181,20 @@
    kajero.recheck.config), makes a write whose labels name a re-check
    that would not run come back with a warning saying why.
    :rechecks-scheduled? says that the process runs the scheduler of those
-   re-checks, which kajero_rechecks reports."
-  [{:keys [signing actors tik-root tik-status tik-verify dir refresh-ms index? check checkpoint warm-up
-           evidence-config resolvers rechecks rechecks-scheduled?]
+   re-checks, which kajero_rechecks reports.
+
+   :scans, a kajero.scans budget the process shares among its notebooks,
+   makes every whole-notebook scan take one of its permits, refusing as
+   :kajero/busy when none is free; without it a scan takes none."
+  [{:keys [signing actors tik-root tik-status tik-verify dir refresh-ms index? check check-composite checkpoint warm-up anchors
+           evidence-config resolvers rechecks rechecks-scheduled? scans]
     :or {signing :optional index? true tik-verify :background} :as opts}]
   (let [resolvers (or resolvers (evidence-config/resolvers (evidence-config/config evidence-config)
                                                            {:verify tik-verify}))
         s (store/open opts)
-        ;; this notebook's own caches, shared with no other notebook
-        dc (derived/caches)
-        verifier (verify/verifier actors (cond-> {} check (assoc :check check)))
+        verifier (verify/verifier actors (cond-> {}
+                                           check (assoc :check check)
+                                           check-composite (assoc :check-composite check-composite)))
         ck (when (and checkpoint index?) (prepare-checkpoints checkpoint verifier))
         trees? (boolean (and ck (:config @ck)))
         after (when trees?
@@ -167,21 +203,22 @@
                     (when (and on-threshold (>= (long writes) (long (:writes config))))
                       (on-threshold)))))
         st (if index?
-             (index/indexed s (cond-> {:refresh-ms refresh-ms :on-append (warm-on-append dc verifier after)
-                                       :derived dc}
-                                trees? (assoc :leaves (leaves-fn dc verifier))))
+             (index/indexed s (cond-> {:refresh-ms refresh-ms :on-append (warm-on-append verifier after)}
+                                trees? (assoc :leaves (leaves-fn verifier))))
              s)
         nb {:store st
-            :derived dc
             :signing signing :actors actors
             :verifier verifier
             :checkpoints ck
+            :anchors anchors
+            :backdating (atom nil)
             :citations (atom nil)
             :usage (usage/recorder (if dir (usage/file-log (usage/beside dir)) (usage/sqlite-log (:conn s))))
             :tik-status (or tik-status (when tik-root (tik/cached (tik/store-lookup tik-root {:verify tik-verify}))))
             :resolvers (vec resolvers)
             :rechecks rechecks
-            :rechecks-scheduled? (boolean (and rechecks rechecks-scheduled?))}]
+            :rechecks-scheduled? (boolean (and rechecks rechecks-scheduled?))
+            :scans scans}]
     (when-not (= :background warm-up) (warm-up! nb))
     nb))
 
@@ -250,21 +287,39 @@
     (and (sequential? evidence) (every? string? evidence)) (vec evidence)
     :else (refuse! :kajero/bad-evidence "evidence is a list of strings" {:evidence evidence})))
 
+(defn- check-seal
+  "`sig`, the signature the record `rec` of `kind` is about to be written
+   with, whoever made it, once it verifies as every reader will judge it;
+   nil for an unsigned write the notebook accepts."
+  [{:keys [signing verifier]} kind rec sig]
+  (if (nil? sig)
+    (when (= :required signing)
+      (refuse! :kajero/unsigned "this notebook requires signed writes" {:actor (:actor rec)}))
+    (let [{:keys [signature unjudged]} (verify/admit verifier kind rec sig)]
+      (cond
+        unjudged
+        (refuse! :kajero/signature-unjudged (str "the signature could not be judged, so nothing was written: " unjudged)
+                 {:actor (:actor rec)})
+
+        (not= :verified signature)
+        (refuse! :kajero/bad-signature
+                 (format "the signature does not verify as %s against the actors file" (:actor rec))
+                 {:actor (:actor rec)})
+
+        :else sig))))
+
 (defn- seal
-  "The signature a write carries, after checking it; nil for an unsigned
-   write the notebook accepts."
-  [{:keys [signing actors]} rec key-file]
-  (let [sig (when key-file (record/sign key-file rec))]
-    (cond
-      (and (nil? sig) (= :required signing))
-      (refuse! :kajero/unsigned "this notebook requires signed writes" {:actor (:actor rec)})
-
-      (and sig (not (record/verified? actors rec sig)))
-      (refuse! :kajero/bad-signature
-               (format "the signature does not verify as %s against the actors file" (:actor rec))
-               {:actor (:actor rec)})
-
-      :else sig)))
+  "The signature a write carries, after checking it - see check-seal. `signer`
+   is the path of an OpenSSH key, or a function of the kind and the
+   record's canonical bytes that returns the signature, as
+   kajero.signature/composite-signer makes one; nil signs nothing."
+  [nb kind rec signer]
+  (check-seal nb kind rec
+              (cond
+                (nil? signer) nil
+                (fn? signer) (signer kind (record/->bytes rec))
+                :else (do (signature/refuse-composite-key! signer "the signing key")
+                          (record/sign signer rec)))))
 
 (defn- check-actor!
   [actor]
@@ -318,6 +373,18 @@
 (defn- observations-of [nb entry] (store/observations (:store nb) entry))
 (defn- links-of [nb entry] (store/links (:store nb) entry))
 
+(declare live?)
+
+(defn- superseders
+  "The entries whose supersedes links among `links` target `id` and whose
+   current revision is not retired, distinct and sorted by id. A retired
+   entry withdraws what it said, its links included, so its supersedes
+   link replaces nothing until the entry is restored."
+  [nb id links]
+  (into [] (comp (filter #(and (= "supersedes" (:type %)) (= id (:target %))))
+                 (map :source) (distinct) (filter #(live? nb %)))
+        (sort-by :source links)))
+
 (defn current
   "The entry's current revision, or nil: its one head, or of the heads of
    a forked entry the one every copy shows first - see kajero.revisions."
@@ -328,6 +395,20 @@
   "{hash revision} of the entry's heads; more than one when it is forked."
   [nb entry]
   (store/heads (:store nb) entry))
+
+(defn- values-of
+  "The values derived from the revision `rev` of `entry` - see
+   kajero.derived/values: those the store keeps while `rev` is a head, else
+   fresh ones that only the caller holds, so a reader still holding a
+   revision superseded a moment ago gets its own values."
+  [nb entry rev]
+  (or (store/head-values (:store nb) entry rev) (derived/values rev)))
+
+(defn- current-hash
+  "The hash of the entry's current revision, or nil without one."
+  [nb entry]
+  (when-let [rev (current nb entry)]
+    @(:hash (values-of nb entry rev))))
 
 (defn- entry-ids [nb] (store/entries (:store nb)))
 
@@ -346,11 +427,12 @@
   (verify/registry (:verifier nb)))
 
 (defn- signature
-  "Whether the record's signature verifies against the actors file `reg`:
-   {:signature :verified|:unsigned|:bad-signature}, see kajero.verify.
+  "Whether the signature of the record of `kind` verifies against the
+   actors file `reg`: {:signature :verified|:unsigned|:bad-signature}, see
+   kajero.verify.
    `hash` is the record's hash when the caller has it already."
-  [nb reg rec hash]
-  (verify/verdict (:verifier nb) reg rec hash))
+  [nb reg kind rec hash]
+  (verify/verdict (:verifier nb) reg kind rec hash))
 
 (defn verify-current!
   "Judges the signature of every entry's current revision, which every
@@ -360,7 +442,10 @@
    judges what it needs itself."
   [nb]
   (let [s (:store nb)]
-    (verify/warm! (:verifier nb) (keep #(store/head s %) (store/entries s)) #(derived/hash-of (:derived nb) %))))
+    (verify/warm! (:verifier nb)
+                  (keep #(when-let [head (store/head s %)]
+                           [:revision head (some-> (store/head-values s % head) :hash deref)])
+                        (store/entries s)))))
 
 (defn verify-in-background!
   "Runs warm-up! and then verify-current! on a daemon thread, so a server
@@ -458,24 +543,116 @@
   "The most missing records a status lists one by one."
   100)
 
+(defn- refuse-backdating
+  "The backdating answer that nothing is known, and why."
+  [reason]
+  {:state :unknown :reason reason})
+
+(defn- compare-with-anchors
+  "The backdating answer over the tree `t`, whose leaves were judged under
+   the registry `reg`, and what kajero.cutover/read-anchors answered. The
+   entries of every unanchored record are under :entries."
+  [verifier reg t {:keys [anchors reason]}]
+  (if reason
+    (refuse-backdating reason)
+    (let [ks (cutover/report anchors (merkle/leaves t) #(:kajero.cutover/signer (meta %))
+                             #(verify/granted-at? verifier reg %1 %2))
+          records (into [] (mapcat :unanchored) ks)
+          unknown (some :reason ks)
+          ;; a count of nothing next to :unknown would read as a clean answer
+          counted (fn [m n] (if (and (zero? (long n)) (= :unknown (:state m))) (dissoc m :unanchored) (assoc m :unanchored n)))]
+      (-> {:state (if unknown :unknown :checked)
+           :unanchored-records (vec (take missing-shown records))
+           :keys (mapv #(-> %
+                            (assoc :valid-before (verify/valid-before reg (:actor %) (:key %)))
+                            (counted (count (:unanchored %))))
+                       ks)
+           :entries (into #{} (mapcat :entries) records)}
+          (cond-> unknown (assoc :reason unknown))
+          (counted (count records))))))
+
+(defn- judged-backdating
+  "`backdating` with the entries of every unanchored record under :entries,
+   and :warming? while the notebook warms up. The tree is read once and
+   judged by its own :ready?, since a warm-up that ends in between would
+   vouch for a tree read before it. Whatever fails on the way to the
+   answer, such as reading an anchor or running ssh-keygen, leaves it
+   unknown."
+  [{:keys [checkpoints store verifier anchors] cache :backdating :as nb}]
+  (let [reg (registry nb)]
+    (when (seq (:bounded reg))
+      (if-not (and checkpoints (:config @checkpoints))
+        (refuse-backdating "checkpoints are off, so the records are not compared with an anchor")
+        (let [{:keys [merkle] :as t} (index/tree store)]
+          (cond
+            (not (and (:ready? t) (warm? checkpoints store)))
+            (assoc (refuse-backdating "the notebook is warming up") :warming? true)
+
+            (not= (:digest reg) (tree-actors t (:digest reg)))
+            (refuse-backdating "the records are not all judged under the actors file as it is now")
+
+            :else
+            (try
+              (locking cache
+                (let [files (cutover/state-key anchors (:digest reg))
+                      k [files (merkle/digest merkle)]
+                      held @cache]
+                  (if (= k (:key held))
+                    (:answer held)
+                    (let [read (if (= files (first (:key held)))
+                                 (:read held)
+                                 (cutover/read-anchors anchors (:text reg)))
+                          answer (compare-with-anchors verifier reg merkle read)]
+                      (reset! cache {:key k :read read :answer answer})
+                      answer))))
+              (catch Exception e
+                (let [why (or (ex-message e) (.getName (class e)))]
+                  (log! "comparing the records with the anchors failed -" why)
+                  (refuse-backdating (str "comparing the records with the anchors failed: " why)))))))))))
+
+(defn backdating
+  "The verified records of retired keys that the store took in after the
+   key was retired - see kajero.cutover: nil when no line of the actors
+   file has valid-before, else
+
+     {:state :checked|:unknown :reason why :unanchored n
+      :unanchored-records [{:hash :kind :entries :actor :at} ...]
+      :keys [{:actor :key :valid-before :records :state :reason :anchor
+              :checkpoint-at :unanchored} ...]}
+
+   :state is :unknown, with the :reason, when any retired key has a record
+   whose cutover anchor is not known; what the other keys show stays
+   listed, and :unanchored is left out rather than zero. At most
+   `missing-shown` records are listed. The records a key signed between
+   its :valid-before and :checkpoint-at would not be found. The anchors are
+   read again only when they, their signatures, the witnesses or the actors
+   file change. An unanchored record is a suspicion: its signature
+   verifies."
+  [nb]
+  (some-> (judged-backdating nb) (dissoc :entries :warming?)))
+
+(defn- unanchored-entries
+  "The ids of the entries with an unanchored record - see `backdating`.
+   Refuses while that is not known."
+  [nb]
+  (let [{:keys [state reason entries warming?]} (judged-backdating nb)]
+    (cond
+      (not= :unknown state) (or entries #{})
+      warming?
+      (refuse! :kajero/warming-up
+               (str "unanchored is pending: the notebook is still judging its records; "
+                    "ask again once kajero_checkpoint reports the warm-up ready")
+               {})
+      :else (refuse! :kajero/cutover-unknown (str "unanchored is not known: " reason) {}))))
+
 (defn- warm-up-status
   [{:keys [phase started finished error]}]
   (cond-> {:state phase}
     (and started finished) (assoc :seconds (/ (quot (- (long finished) (long started)) 1000000) 1000.0))
     error (assoc :error error)))
 
-(defn checkpoint-status
-  "Where the notebook's checkpoints stand: whether they are on and this
-   process signs them, the type of the pinned key, where the warm-up - see warm-up! - stands, the root
-   of the records as they are now, the latest valid checkpoint with its
-   root, time and age, how many records it covers unchanged, the records
-   it held that are missing now (the first `missing-shown` of them
-   listed), the writes since it was signed, the checkpoints newer than it
-   that were ignored because they are not valid under the pinned key
-   ({:file :reason} under :ignored), and every warning about the
-   checkpoint key or a checkpoint that was ignored. While the notebook
-   warms up, :missing is :pending and nothing is said about the root, the
-   records covered or the missing records."
+(defn- checkpoint-standing
+  "checkpoint-status without :backdating."
   [nb]
   (if-let [ck (:checkpoints nb)]
     (let [{:keys [config latest warnings writes seeded] :as c} @ck
@@ -505,6 +682,24 @@
                                :leaves (:leaves h) :missing (:missing h)
                                :actors-match? (= (:actors h) (:digest reg))})))
     {:enabled? false}))
+
+(defn checkpoint-status
+  "Where the notebook's checkpoints stand: whether they are on and this
+   process signs them, the type of the pinned key, where the warm-up -
+   see warm-up! - stands, the root of the records as they are now, the latest valid checkpoint with its
+   root, time and age, how many records it covers unchanged, the records
+   it held that are missing now (the first `missing-shown` of them
+   listed), the writes since it was signed, the checkpoints newer than it
+   that were ignored because they are not valid under the pinned key
+   ({:file :reason} under :ignored), and every warning about the
+   checkpoint key or a checkpoint that was ignored. While the notebook
+   warms up, :missing is :pending and nothing is said about the root, the
+   records covered or the missing records. :backdating is what `backdating`
+   answers, left out when no key has an end."
+  [nb]
+  (let [b (backdating nb)]
+    (cond-> (checkpoint-standing nb)
+      b (assoc :backdating b))))
 
 (defn sign-checkpoint!
   "Signs a checkpoint of the records the index holds now, unless the
@@ -592,26 +787,30 @@
   "Every observation a later one corrected, oldest first:
    {:observation :outcome :revision :actor :at} of the corrected one with
    :corrected-by, :correction (the later outcome, or withdrawn) and the
-   :evidence the correction gave. `dc` holds the notebook's caches."
-  [dc observations]
-  (let [by-hash (into {} (map (juxt #(derived/hash-of dc %) identity)) observations)]
-    (->> observations
-         (filter :corrects)
-         (keep (fn [c]
+   :evidence the correction gave. `hashed` is the entry's observations as
+   kajero.store/hashed-observations answers them."
+  [hashed]
+  (let [by-hash (into {} hashed)]
+    (->> hashed
+         (filter (comp :corrects second))
+         (keep (fn [[h c]]
                  (when-let [o (by-hash (:corrects c))]
                    {:observation (:corrects c) :outcome (:outcome o) :revision (:revision o)
                     :actor (:actor o) :at (:at o)
-                    :corrected-by (derived/hash-of dc c) :correction (:outcome c)
+                    :corrected-by h :correction (:outcome c)
                     :corrector (:actor c) :corrected-at (:at c) :evidence (:evidence c)})))
          (sort-by :at)
          vec)))
 
 (defn- counted
   "The observations that count toward a standing: not withdrawn, and not
-   corrected by a later observation. `dc` holds the notebook's caches."
-  [dc observations]
-  (let [corrected (into #{} (keep :corrects) observations)]
-    (remove #(or (= "withdrawn" (:outcome %)) (corrected (derived/hash-of dc %))) observations)))
+   corrected by a later observation. `hashed` is the entry's observations
+   as kajero.store/hashed-observations answers them."
+  [hashed]
+  (let [corrected (into #{} (keep (comp :corrects second)) hashed)]
+    (for [[h o] hashed
+          :when (not (or (= "withdrawn" (:outcome o)) (corrected h)))]
+      o)))
 
 (defn- missed
   "The searches that did not find the revision although it held the answer:
@@ -628,28 +827,31 @@
   "What a read may need about the entry `id`, each value computed on first
    use and then kept for the rest of the read: `rev` is its current
    revision, `reg` the actors file of the request, `at` the instant the
-   standing is derived for, and `counts` the usage counts when the read
-   needs them."
-  [nb reg at counts id rev]
-  (let [dc (:derived nb)
-        h (delay (derived/hash-of dc rev))
+   standing is derived for, `counts` the usage counts when the read needs
+   them, and `hash-of-current` gives the hash of an entry's current
+   revision, as `current-hash` does."
+  [nb reg at counts hash-of-current id rev]
+  (let [values (delay (values-of nb id rev))
+        h (delay @(:hash @values))
         links (delay (links-of nb id))
-        all-observations (delay (observations-of nb id))
-        of-current (delay (let [rh @h] (filter #(= rh (:revision %)) (counted dc @all-observations))))
+        hashed-observations (delay (store/hashed-observations (:store nb) id))
+        all-observations (delay (mapv second @hashed-observations))
+        of-current (delay (let [rh @h] (filter #(= rh (:revision %)) (counted @hashed-observations))))
         authorship (delay (store/authorship (:store nb) id))
-        state (delay (:signature (signature nb reg rev @h)))
+        state (delay (:signature (signature nb reg :revision rev @h)))
         hs (delay (heads nb id))]
     {:nb nb :id id :rev rev :counts counts
-     :hash h :links links :all-observations all-observations :of-current of-current
+     :hash h :values values
+     :links links :hashed-observations hashed-observations :of-current of-current
      :authorship authorship :state state
      :heads hs
      :forked? (delay (revs/forked? @hs))
      :standing (delay (cond-> (standing/derive-standing rev @of-current at)
                         (revs/forked? @hs) (assoc :forked? true)))
      :missed (delay (missed @of-current))
-     :superseded? (delay (boolean (some #(and (= "supersedes" (:type %)) (= id (:target %))) @links)))
+     :superseded? (delay (boolean (seq (superseders nb id @links))))
      :outdated-schema? (delay (boolean (when-let [{schema-entry :entry pinned :revision} (:schema rev)]
-                                         (not= pinned (some->> (current nb schema-entry) (derived/hash-of dc))))))
+                                         (not= pinned (hash-of-current schema-entry)))))
      :actors (delay (into (:actors @authorship) (map :actor) @all-observations))
      :ticket-ids (delay (into (set (tik/ticket-ids (:evidence @authorship)))
                               (mapcat (comp tik/ticket-ids :evidence)) @all-observations))}))
@@ -657,7 +859,7 @@
 (defn- view
   [nb reg id]
   (let [rev (current nb id)
-        f (facts nb reg (now) nil id rev)
+        f (facts nb reg (now) nil #(current-hash nb %) id rev)
         state @(:state f)
         links @(:links f)]
     {:entry id
@@ -675,13 +877,15 @@
      :signature state
      :standing @(:standing f)
      :missed @(:missed f)
-     :links (mapv #(select-keys % [:source :type :target]) links)
+     :links (mapv #(cond-> (select-keys % [:source :type :target])
+                     (and (not= id (:source %)) (not (live? nb (:source %)))) (assoc :source-retired? true))
+                  links)
      :superseded? @(:superseded? f)
      :forked? @(:forked? f)
      :heads (revs/head-hashes @(:heads f))
      :retired (:retired rev)
      :outdated-schema? @(:outdated-schema? f)
-     :corrections (corrections (:derived nb) @(:all-observations f))
+     :corrections (corrections @(:hashed-observations f))
      :actors @(:actors f)
      :ticket-ids @(:ticket-ids f)}))
 
@@ -733,8 +937,8 @@
    :outdated-schema? #(deref (:outdated-schema? %))
    :actors #(deref (:actors %))
    :tickets #(deref (:ticket-ids %))
-   :paths (fn [{:keys [nb rev hash]}] (derived/cited-paths (:derived nb) @hash rev))
-   :haystack (fn [{:keys [nb rev hash]}] (derived/haystack (:derived nb) @hash rev))
+   :paths #(deref (:paths @(:values %)))
+   :text #(deref (:text @(:values %)))
    :disputed? #(:disputed? @(:standing %))
    :stale? #(:stale? @(:standing %))
    :missed? #(boolean (seq @(:missed %)))
@@ -746,6 +950,7 @@
    :retired? #(some? (:retired (:rev %)))
    ;; search replaces this with one comparison for all entries
    :missing-records? (fn [{:keys [nb id]}] (contains? (missing-entry-ids nb) id))
+   :unanchored? (fn [{:keys [nb id]}] (contains? (unanchored-entries nb) id))
    :usage (fn [{:keys [counts id]}] (when counts (usage/of-entry counts id)))})
 
 (deftype ^:private Row [facts fields ^java.util.HashMap memo]
@@ -792,7 +997,7 @@
   (let [rev (current nb id)
         links (links-of nb id)]
     {:entry id :body (:body rev) :links links :retired (:retired rev)
-     :superseded? (boolean (some #(and (= "supersedes" (:type %)) (= id (:target %))) links))}))
+     :superseded? (boolean (seq (superseders nb id links)))}))
 
 (defn- citations
   "How many entries cite each entry - see kajero.cite - computed once per
@@ -870,7 +1075,9 @@
    terms, each summary carries as :rows the elements of its data they pick
    together - see kajero.data-query. Retired entries are left out unless the selector names `retired`.
    A missing-records term refuses with :kajero/warming-up while the
-   notebook warms up, since no comparison with the checkpoint has run.
+   notebook warms up, since no comparison with the checkpoint has run. An
+   unanchored term refuses the same way then, and with
+   :kajero/cutover-unknown while `backdating` answers :unknown.
    A never-returned or returned-unopened term reads the usage counts, and
    refuses with :kajero/usage-unreadable when they can not be read. A
    search counts nothing; search! does.
@@ -899,42 +1106,48 @@
    Every match is ranked, since the order needs them all, but only the
    summaries of the page are built."
   [nb selector {:keys [limit after]}]
-  (let [retired? (select/names? selector "retired")
-        pred (select/compile selector)
-        fields (select-keys row-fields (cond-> (select/reads pred) (not retired?) (conj :retired?)))
-        missing (when (contains? fields :missing-records?)
-                  (or (some-> (missing-records nb) (->> (into #{} (mapcat :entries))))
-                      (refuse! :kajero/warming-up
-                               (str "missing-records is pending: the notebook is still comparing its records "
-                                    "with the latest checkpoint; ask again once kajero_checkpoint reports the warm-up ready")
-                               {})))
-        fields (cond-> fields missing (assoc :missing-records? (fn [{:keys [id]}] (contains? missing id))))
-        counts (when (select/reads-usage? selector) (usage/counts (:usage nb)))
-        terms (select/text-terms selector)
-        compiled (when (seq terms) (rank/compile-terms terms))
-        data-terms (not-empty (select/data-terms selector))
-        reg (registry nb)
-        at (now)
-        matched (into []
-                      (keep (fn [id]
-                              (let [f (facts nb reg at counts id (current nb id))
-                                    r (row fields f)]
-                                (when (and (or retired? (not (:retired? r))) (pred r))
-                                  f))))
-                      (entry-ids nb))
-        cited (when (seq terms) (citations nb))
-        scored (mapv (fn [{:keys [id rev hash] :as f}]
-                       (if (seq terms)
-                         (let [text (derived/search-text (:derived nb) @hash rev)
-                               score (rank/score-compiled text compiled)
-                               n (get cited id 0)]
-                           {:facts f :at (:at rev) :text text :score score :citations n
-                            :rank (+ score (cite/boost n))})
-                         {:facts f :at (:at rev)}))
-                     matched)
-        {:keys [page next]} (page-of order page-key (sort-by page-key order scored) {:limit limit :after after})]
-    {:entries (mapv #(summary (:facts %) terms compiled data-terms %) page)
-     :next next}))
+  (scanning nb
+            (let [retired? (select/names? selector "retired")
+                  pred (select/compile selector)
+                  fields (select-keys row-fields (cond-> (select/reads pred) (not retired?) (conj :retired?)))
+                  missing (when (contains? fields :missing-records?)
+                            (or (some-> (missing-records nb) (->> (into #{} (mapcat :entries))))
+                                (refuse! :kajero/warming-up
+                                         (str "missing-records is pending: the notebook is still comparing its records "
+                                              "with the latest checkpoint; ask again once kajero_checkpoint reports the warm-up ready")
+                                         {})))
+                  unanchored (when (contains? fields :unanchored?) (unanchored-entries nb))
+                  fields (cond-> fields
+                           missing (assoc :missing-records? (fn [{:keys [id]}] (contains? missing id)))
+                           unanchored (assoc :unanchored? (fn [{:keys [id]}] (contains? unanchored id))))
+                  counts (when (select/reads-usage? selector) (usage/counts (:usage nb)))
+                  terms (select/text-terms selector)
+                  compiled (when (seq terms) (rank/compile-terms terms))
+                  data-terms (not-empty (select/data-terms selector))
+                  reg (registry nb)
+                  at (now)
+                  ;; many entries share one schema
+                  hash-of-current (memoize #(current-hash nb %))
+                  matched (into []
+                                (keep (fn [id]
+                                        (let [f (facts nb reg at counts hash-of-current id (current nb id))
+                                              r (row fields f)]
+                                          (when (and (or retired? (not (:retired? r))) (pred r))
+                                            f))))
+                                (entry-ids nb))
+                  cited (when (seq terms) (citations nb))
+                  scored (mapv (fn [{:keys [id rev values] :as f}]
+                                 (if (seq terms)
+                                   (let [text @(:text @values)
+                                         score (rank/score-compiled text compiled)
+                                         n (get cited id 0)]
+                                     {:facts f :at (:at rev) :text text :score score :citations n
+                                      :rank (+ score (cite/boost n))})
+                                   {:facts f :at (:at rev)}))
+                               matched)
+                  {:keys [page next]} (page-of order page-key (sort-by page-key order scored) {:limit limit :after after})]
+              {:entries (mapv #(summary (:facts %) terms compiled data-terms %) page)
+               :next next})))
 
 (defn recent
   "The `n` most recently changed entries that are not retired, summarised
@@ -945,15 +1158,15 @@
 (defn check-bare-selector!
   "`selector` when it can pick entries of a bare store, which keeps no
    usage counts and no checkpoint: it compiles - see kajero.select - and
-   names no never-returned, returned-unopened or missing-records term,
-   anywhere, which is refused with :kajero/bad-selector."
+   names no never-returned, returned-unopened, missing-records or
+   unanchored term, anywhere, which is refused with :kajero/bad-selector."
   [selector]
   (select/compile selector)
   (let [alternatives (mapcat #(str/split % #"\|") (str/split (str/trim (str selector)) #"\s+"))]
-    (when (or (select/reads-usage? selector) (some #{"missing-records"} alternatives))
+    (when (or (select/reads-usage? selector) (some #{"missing-records" "unanchored"} alternatives))
       (refuse! :kajero/bad-selector
                (str "a selector over a bare store can not read usage counts or checkpoints: "
-                    "never-returned, returned-unopened and missing-records name nothing there")
+                    "never-returned, returned-unopened, missing-records and unanchored name nothing there")
                {:selector selector})))
   selector)
 
@@ -965,7 +1178,6 @@
   [s actors selector]
   (check-bare-selector! selector)
   (let [nb {:store s
-            :derived (derived/caches)
             :verifier (verify/verifier actors)
             :actors actors
             :citations (atom nil)}]
@@ -1031,23 +1243,24 @@
    verifies, nil for none. An unsigned observation naming `actor` counts
    for nothing, so nobody can hold a re-check off by forging one."
   [nb actor]
-  (let [reg (registry nb)]
-    (into []
-          (keep (fn [id]
-                  (let [rev (current nb id)]
-                    (when (and rev (nil? (:retired rev)) (recheck/named (:labels rev)))
-                      (let [h (derived/hash-of (:derived nb) rev)
-                            observed (->> (observations-of nb id)
-                                          (filter #(and (= h (:revision %)) (= actor (:actor %))))
-                                          (filter #(= :verified (:signature (signature nb reg % (derived/hash-of (:derived nb) %)))))
-                                          (keep #(instant-or-nil (:at %)))
-                                          (reduce (fn [^Instant a ^Instant b] (if (or (nil? a) (.isAfter b a)) b a)) nil))]
-                        {:entry id
-                         :revision h
-                         :labels (:labels rev)
-                         :signature (:signature (signature nb reg rev h))
-                         :observed observed})))))
-          (sort (entry-ids nb)))))
+  (scanning nb
+            (let [reg (registry nb)]
+              (into []
+                    (keep (fn [id]
+                            (let [rev (current nb id)]
+                              (when (and rev (nil? (:retired rev)) (recheck/named (:labels rev)))
+                                (let [h @(:hash (values-of nb id rev))
+                                      observed (->> (store/hashed-observations (:store nb) id)
+                                                    (filter (fn [[_ o]] (and (= h (:revision o)) (= actor (:actor o)))))
+                                                    (filter (fn [[oh o]] (= :verified (:signature (signature nb reg :observation o oh)))))
+                                                    (keep (fn [[_ o]] (instant-or-nil (:at o))))
+                                                    (reduce (fn [^Instant a ^Instant b] (if (or (nil? a) (.isAfter b a)) b a)) nil))]
+                                  {:entry id
+                                   :revision h
+                                   :labels (:labels rev)
+                                   :signature (:signature (signature nb reg :revision rev h))
+                                   :observed observed})))))
+                    (sort (entry-ids nb))))))
 
 (defn history-page
   "One page of the records history gives for the entry `id`: at most
@@ -1071,7 +1284,7 @@
                                  rows))
         {:keys [page next]} (page-of compare :key keyed opts)]
     {:records (mapv (fn [{:keys [kind record hash extra]}]
-                      (let [{state :signature} (signature nb reg record hash)]
+                      (let [{state :signature} (signature nb reg kind record hash)]
                         (-> record
                             (dissoc :sig)
                             (assoc :kind kind :hash hash
@@ -1117,26 +1330,24 @@
           :unknown-entry (assoc asked :status :unknown-entry :message "no entry has this id")
           :ambiguous-entry (assoc asked :status :ambiguous-entry
                                   :message (str "the prefix " entry-ref " fits several entries; cite the full id"))
-          (let [revs (revisions-of nb id)
+          (let [hashed (mapv (juxt record/hash-of identity) (revisions-of nb id))
                 hs (heads nb id)
                 cur (revs/current hs)
-                cur-hash (derived/hash-of (:derived nb) cur)
+                cur-hash @(:hash (values-of nb id cur))
                 entry-facts {:entry id
                              :current-revision cur-hash
                              :retired? (boolean (:retired cur))
-                             :superseded-by-entries (into [] (comp (filter #(and (= "supersedes" (:type %)) (= id (:target %))))
-                                                                   (map :source) (distinct))
-                                                          (links-of nb id))}
-                rec (some #(when (= revision (derived/hash-of (:derived nb) %)) %) revs)]
+                             :superseded-by-entries (superseders nb id (links-of nb id))}
+                rec (some (fn [[h r]] (when (= revision h) r)) hashed)]
             (if-not rec
               (merge asked entry-facts {:status :unknown-revision
                                         :message "the entry has no revision with this hash"})
-              (let [{state :signature} (signature nb reg rec revision)
-                    of-rev (filter #(= revision (:revision %)) (counted (:derived nb) (observations-of nb id)))]
+              (let [{state :signature} (signature nb reg :revision rec revision)
+                    of-rev (filter #(= revision (:revision %)) (counted (store/hashed-observations (:store nb) id)))]
                 (merge asked entry-facts
                        (when (revs/forked? hs) {:forked? true :heads (revs/head-hashes hs)})
                        {:status (if (contains? hs revision) :current :superseded)
-                        :superseded-by (provenance/successors revs #(derived/hash-of (:derived nb) %) revision)
+                        :superseded-by (provenance/successors (map (fn [[h r]] (assoc r :hash h)) hashed) :hash revision)
                         :actor (:actor rec)
                         :at (:at rec)
                         :signature state
@@ -1172,10 +1383,11 @@
   "Every label of a current revision of an entry that is not retired, as
    {key {value count}}."
   [nb]
-  (reduce (fn [acc id]
-            (reduce-kv (fn [acc k v] (update-in acc [k v] (fnil inc 0))) acc (:labels (current nb id))))
-          (sorted-map)
-          (filter #(live? nb %) (entry-ids nb))))
+  (scanning nb
+            (reduce (fn [acc id]
+                      (reduce-kv (fn [acc k v] (update-in acc [k v] (fnil inc 0))) acc (:labels (current nb id))))
+                    (sorted-map)
+                    (filter #(live? nb %) (entry-ids nb)))))
 
 (defn labels-page
   "One page of labels: at most `limit` label pairs (all with a nil limit)
@@ -1232,9 +1444,10 @@
        vec))
 
 (defn- successor
-  "The entry that supersedes `id`, or nil."
+  "The entry not retired that supersedes `id`, the one with the smallest id
+   when there are several, or nil."
   [nb id]
-  (some #(when (and (= "supersedes" (:type %)) (= id (:target %))) (:source %)) (links-of nb id)))
+  (first (superseders nb id (links-of nb id))))
 
 (defn- deprecation
   "Why the schema entry should no longer be used, or nil: a deprecated label
@@ -1308,8 +1521,8 @@
           [field (get rec k)])))
 
 (defn- insert-revision!
-  [nb rec key-file]
-  (store/append! (:store nb) :revision rec (seal nb rec key-file)))
+  [nb rec key]
+  (store/append! (:store nb) :revision rec (seal nb :revision rec key)))
 
 (defn- builds-on!
   "What a new revision of entry `id` builds on, given the writer's `base`
@@ -1372,65 +1585,151 @@
                    (some? (:data opts)) (assoc :data (:data opts)))
         {schema-ref :ref} (check-data! nb base-rec nil)
         rec (cond-> base-rec schema-ref (assoc :schema schema-ref))
-        warnings (label-warnings nb labels)
-        similar (similar nb rec)]
+        ;; one permit for both checks, taken before anything is written
+        [warnings similar] (scanning nb [(label-warnings nb labels) (similar nb rec)])]
     {:entry id
      :revision (insert-revision! nb rec key)
      :warnings warnings
      :similar similar}))
 
-(defn- patch-path!
-  [path]
-  (when-not (and (vector? path) (seq path))
-    (refuse! :kajero/bad-patch (str "a data patch path is a non-empty vector, not " (pr-str path)) {:path path}))
-  path)
+(defn- bad-patch!
+  "Refuses the patch operation at index. The message shows its kind and
+   path when they are readable as such, never its value, which may hold
+   what no log should."
+  [index kind path why]
+  (refuse! :kajero/bad-patch
+           (str "data patch operation " index
+                (when (keyword? kind)
+                  (str " (" kind (when (vector? path) (str " " (pr-str path))) ")"))
+                ": " why)
+           {}))
+
+(defn- place
+  "The words for the place in the data a concrete path leads to."
+  [at]
+  (if (seq at) (str "at " (pr-str at)) "at the root"))
+
+(defn- parse-op
+  "The patch operation op, the one at index, as {:index :kind :path :value},
+   its shape checked without a look at the data."
+  [index op]
+  (let [[kind path value] (when (vector? op) op)
+        refuse #(bad-patch! index kind path %)]
+    (when-not (#{:assoc :dissoc :append} kind)
+      (refuse "an operation is a vector starting with :assoc, :dissoc or :append"))
+    (when-not (= (count op) (if (= :dissoc kind) 2 3))
+      (refuse (if (= :dissoc kind) ":dissoc takes a path and nothing else" (str kind " takes a path and a value"))))
+    (when-not (vector? path)
+      (refuse "a path is a vector"))
+    (when-not (or (seq path) (= :append kind))
+      (refuse (str kind " takes a non-empty path")))
+    {:index index :kind kind :path path :value value}))
+
+(defn- row-at
+  "The index of the one map in the vector xs that has every pair of row.
+   A map without one of the keys is no match, also when row pairs that key
+   with nil."
+  [xs row refuse]
+  (when (empty? row)
+    (refuse "an empty map names no row"))
+  (let [matches? (fn [x] (and (map? x) (every? (fn [[k v]] (and (contains? x k) (= v (get x k)))) row)))
+        found (keep-indexed (fn [i x] (when (matches? x) i)) xs)]
+    (case (count found)
+      0 (refuse (str "no row matches " (pr-str row)))
+      1 (first found)
+      (refuse (str (count found) " rows match " (pr-str row) "; name more of the row's values")))))
+
+(defn- concrete-key
+  "The key or index the path element k stands for in here, the data at the
+   concrete path at. The index just past a vector's end is a place only for
+   the last element of an operation that sets."
+  [{:keys [kind]} here at k last? refuse]
+  (cond
+    (map? here) k
+    (vector? here) (cond
+                     (map? k) (row-at here k refuse)
+                     (not (int? k)) (refuse (str "a vector takes an index or a map naming one row, not " (pr-str k)))
+                     (or (< -1 k (count here))
+                         (and last? (not= :dissoc kind) (= k (count here)))) k
+                     :else (refuse (str "index " k " is outside the vector of " (count here))))
+    ;; an entry without data starts as a map, so what only a vector takes
+    ;; is no key here
+    (and (nil? here) (empty? at) last? (not (integer? k)) (not (map? k))) k
+    (and (nil? here) (empty? at)) (refuse "the entry has no data to go into")
+    :else (refuse "the data is neither a map nor a vector")))
+
+(defn- locate
+  "Where the path of an operation leads in the data d: :at, the path with
+   every row map replaced by its index, :there?, whether something is
+   there, and :found, what it is. Every element before the last must lead
+   to something."
+  [{:keys [index kind path] :as op} d]
+  (loop [at [] here d [k & more] path]
+    (let [refuse #(bad-patch! index kind path (str % " " (place at)))
+          k (concrete-key op here at k (empty? more) refuse)
+          at' (conj at k)
+          there? (and (some? here) (contains? here k))]
+      (cond
+        (empty? more) {:at at' :there? there? :found (get here k)}
+        there? (recur at' (get here k) more)
+        :else (refuse (str "there is no " (pr-str k)))))))
+
+(defn- append-to
+  "The vector xs with value added, a new one when xs is nil."
+  [{:keys [index kind path value]} xs at]
+  (when-not (or (nil? xs) (vector? xs))
+    (bad-patch! index kind path (str "there is no vector to append to " (place at))))
+  (conj (or xs []) value))
+
+(defn- without
+  "The data d without what is at the concrete path at."
+  [d at]
+  (let [k (peek at)
+        parent (pop at)
+        remove-key #(if (vector? %) (into (subvec % 0 k) (subvec % (inc k))) (dissoc % k))]
+    (if (seq parent) (update-in d parent remove-key) (remove-key d))))
 
 (defn- apply-op
-  "Data `d` after one patch operation: [:assoc path value], [:dissoc path]
-   or [:append path value], the path a vector of keys and indexes as
-   get-in reads them. :append adds to the vector at path, starting one
-   where nothing is."
-  [d op]
-  (when-not (and (vector? op) (keyword? (first op)))
-    (refuse! :kajero/bad-patch (str "a data patch operation is a vector starting with :assoc, :dissoc or :append, not " (pr-str op)) {:op op}))
-  (let [[kind path value] op
-        path (patch-path! path)
-        parent (butlast path)
-        container (if parent (get-in d parent) d)]
-    (when (and (sequential? container) (not (and (int? (last path)) (< -1 (last path) (inc (count container))))))
-      (refuse! :kajero/bad-patch (str "index " (pr-str (last path)) " is outside the vector at " (pr-str (vec parent))) {:op op}))
-    (when-not (or (nil? container) (map? container) (vector? container))
-      (refuse! :kajero/bad-patch (str "nothing to change inside " (pr-str (vec parent)) ": it is neither a map nor a vector") {:op op}))
-    (case kind
-      :assoc (do (when-not (= 3 (count op)) (refuse! :kajero/bad-patch ":assoc takes a path and a value" {:op op}))
-                 (if (vector? container)
-                   (if parent (assoc-in d parent (assoc container (last path) value)) (assoc container (last path) value))
-                   (assoc-in d path value)))
-      :dissoc (let [k (last path)
-                    removed (cond (map? container) (dissoc container k)
-                                  (and (vector? container) (< k (count container))) (into (subvec container 0 k) (subvec container (inc k)))
-                                  :else (refuse! :kajero/bad-patch (str "nothing at " (pr-str path) " to remove") {:op op}))]
-                (if parent (assoc-in d parent removed) removed))
-      :append (let [xs (get-in d path)]
-                (when-not (or (nil? xs) (vector? xs))
-                  (refuse! :kajero/bad-patch (str "the data at " (pr-str path) " is not a vector to append to") {:op op}))
-                (when-not (= 3 (count op)) (refuse! :kajero/bad-patch ":append takes a path and a value" {:op op}))
-                (assoc-in d path (conj (or xs []) value)))
-      (refuse! :kajero/bad-patch (str "unknown data patch operation " (pr-str kind) "; use :assoc, :dissoc or :append") {:op op}))))
+  "The data d after one operation as parse-op returns it."
+  [d {:keys [index kind path value] :as op}]
+  (if (empty? path)
+    (append-to op d [])
+    (let [{:keys [at there? found]} (locate op d)]
+      (case kind
+        :assoc (assoc-in d at value)
+        :append (assoc-in d at (append-to op found at))
+        :dissoc (if there?
+                  (without d at)
+                  (bad-patch! index kind path (str "there is nothing to remove " (place at))))))))
 
 (defn patch-data
-  "Data `d` after the operations of `patch`, a vector of them, in order."
+  "Data `d` after the operations of `patch`, a vector of them, in order:
+   [:assoc path value] sets, [:dissoc path] removes and [:append path value]
+   adds to the vector at path, starting one where nothing is. A path is a
+   vector of keys and indexes; where the data holds a vector, a map in the
+   path names the one row that has all its pairs. The empty path, which only
+   :append takes, is the data itself. An operation that does not fit the
+   data is refused as :kajero/bad-patch."
   [d patch]
   (when-not (vector? patch)
     (refuse! :kajero/bad-patch "a data patch is a vector of operations" {}))
-  (reduce apply-op d patch))
+  ;; every operation is parsed before the first one applies, so a malformed
+  ;; one is named whatever the data holds
+  (reduce apply-op d (vec (map-indexed parse-op patch))))
 
 (defn edit-body
-  "Body `b` after `edits`, each {:old text :new text} replacing the one
-   place `old` occurs, in order, and then `append` added at the end."
+  "Body `b` after `edits`, a vector of {:old text :new text} each replacing
+   the one place `old` occurs, in order, and then the text `append` added at
+   the end. Anything else is refused as :kajero/bad-edit."
   [b edits append]
+  (when-not (vector? edits)
+    (refuse! :kajero/bad-edit "body edits are a vector of {:old text :new text}" {}))
+  (when-not (every? #(and (map? %) (string? (:old %)) (seq (:old %)) (string? (:new %))) edits)
+    (refuse! :kajero/bad-edit "a body edit takes the text to replace, which is not empty, and the new text, both strings" {}))
+  (when-not (string? append)
+    (refuse! :kajero/bad-edit "the text to append to the body is a string" {}))
   (str (reduce (fn [b {:keys [old new]}]
-                 (let [i (when (seq old) (str/index-of b old))]
+                 (let [i (str/index-of b old)]
                    (cond
                      (nil? i) (refuse! :kajero/bad-edit "a body edit's old text does not occur in the body" {:old old})
                      (str/index-of b old (inc i)) (refuse! :kajero/bad-edit "a body edit's old text occurs more than once; include more of the text around it" {:old old})
@@ -1448,20 +1747,21 @@
    Instead of whole :data and :body a revision may carry a change to the
    current ones: :data-patch, operations for patch-data, and :body-edits
    and :body-append for edit-body. Each refuses its whole counterpart, so
-   one revision says one thing about each field."
-  [nb id {:keys [base bases title body labels evidence actor key data-patch body-edits body-append] for-actor :for :as opts}]
+   one revision says one thing about each field. A partial change counts as
+   given when its key is there, so an explicit nil is refused as a misfit."
+  [nb id {:keys [base bases title body labels evidence actor key data-patch] for-actor :for :as opts}]
   (check-actor! actor)
-  (when (and (contains? opts :data) (some? data-patch))
+  (when (and (contains? opts :data) (contains? opts :data-patch))
     (refuse! :kajero/bad-patch "a revision takes either whole data or a data patch, not both" {:entry id}))
-  (when (and (some? body) (or (seq body-edits) (some? body-append)))
+  (when (and (some? body) (or (contains? opts :body-edits) (contains? opts :body-append)))
     (refuse! :kajero/bad-edit "a revision takes either a whole body or body edits, not both" {:entry id}))
   (check-evidence! nb (evidence-list evidence))
   (let [{cur :cur cur-hash :base next-seq :seq joined :bases} (builds-on! nb id base bases)
         data (cond (contains? opts :data) (:data opts)
-                   (some? data-patch) (patch-data (:data cur) data-patch)
+                   (contains? opts :data-patch) (patch-data (:data cur) data-patch)
                    :else (:data cur))
-        body (if (or (seq body-edits) (some? body-append))
-               (edit-body (:body cur) body-edits body-append)
+        body (if (or (contains? opts :body-edits) (contains? opts :body-append))
+               (edit-body (:body cur) (get opts :body-edits []) (get opts :body-append ""))
                (or body (:body cur)))
         base-rec (cond-> (attributed {:entry id :seq next-seq :base cur-hash
                                       :title (or title (:title cur)) :body body
@@ -1475,13 +1775,15 @@
         _ (secrets/check! (new-fields cur base-rec))
         _ (check-content! base-rec)
         {schema-ref :ref schema-warnings :warnings} (check-data! nb base-rec (get-in cur [:labels "schema"]))
-        rec (cond-> base-rec schema-ref (assoc :schema schema-ref))]
+        rec (cond-> base-rec schema-ref (assoc :schema schema-ref))
+        ;; before the insert, so a busy refusal writes nothing
+        label-news (when labels (scanning nb (label-warnings nb labels)))]
     {:entry id
      ;; another writer may land a revision on the same heads between the
      ;; check above and this append; the store refuses the second one
      :revision (try (insert-revision! nb rec key)
                     (catch clojure.lang.ExceptionInfo e (stale-on-landing! nb id e)))
-     :warnings (not-empty (concat schema-warnings (when labels (label-warnings nb labels))))}))
+     :warnings (not-empty (concat schema-warnings label-news))}))
 
 (defn- retirement!
   "Writes a revision of entry `id` on top of `base` with the current
@@ -1502,17 +1804,41 @@
      :revision (try (insert-revision! nb rec key)
                     (catch clojure.lang.ExceptionInfo e (stale-on-landing! nb id e)))}))
 
+(defn- link-warnings
+  "What retiring the entry `id` lifts: one warning per type of the
+   supersedes and contradicts links it is the source of, naming their
+   targets, and which supersedes targets no longer read superseded because
+   no other entry that is not retired supersedes them."
+  [nb id]
+  (let [by-type (->> (links-of nb id)
+                     (filter #(and (= id (:source %)) (not= id (:target %))
+                                   (#{"supersedes" "contradicts"} (:type %))))
+                     (group-by :type))]
+    (vec (for [t ["supersedes" "contradicts"]
+               :let [targets (sort (distinct (map :target (get by-type t))))]
+               :when (seq targets)]
+           (let [lifted (when (= t "supersedes")
+                          (filter #(empty? (superseders nb % (links-of nb %))) targets))]
+             (str "entry " id " is the source of " t " links to " (str/join ", " targets)
+                  "; while it is retired they count for nothing"
+                  (when (seq lifted)
+                    (str "; no longer superseded: " (str/join ", " lifted)))))))))
+
 (defn retire!
   "Retires an entry: a new revision on top of `base`, its content
    unchanged, carrying the reason. Search, labels and the similar-entry
    check leave a retired entry out until it is restored; reading it by id
-   and its history still work, and nothing is deleted."
+   and its history still work, and nothing is deleted. The supersedes and
+   contradicts links the entry is the source of count for nothing while it
+   is retired; the result names their targets under :warnings."
   [nb id {:keys [reason] :as opts}]
   (when (str/blank? reason)
     (refuse! :kajero/no-reason "retiring an entry needs a reason" {:entry id}))
   (when (some-> (current nb id) :retired)
     (refuse! :kajero/retired (str "entry " id " is already retired") {:entry id}))
-  (retirement! nb id opts {:reason reason}))
+  (let [result (retirement! nb id opts {:reason reason})
+        warnings (link-warnings nb id)]
+    (cond-> result (seq warnings) (assoc :warnings warnings))))
 
 (defn restore!
   "Restores a retired entry: a new revision on top of `base`, its content
@@ -1576,7 +1902,7 @@
                                   for-actor)
                 corrects (assoc :corrects corrects)
                 (= "missed" outcome) (assoc :selector selector))
-          hash (store/append! (:store nb) :observation rec (seal nb rec key))]
+          hash (store/append! (:store nb) :observation rec (seal nb :observation rec key))]
       {:observation hash :standing (:standing (entry nb id))})))
 
 (def max-observations
@@ -1631,7 +1957,7 @@
   (doseq [e [source target]]
     (when-not (current nb e) (refuse! :kajero/no-entry (str "no entry " e) {:entry e})))
   (let [rec {:source source :type type :target target :actor actor :at (str (now))}]
-    {:link (store/append! (:store nb) :link rec (seal nb rec key))}))
+    {:link (store/append! (:store nb) :link rec (seal nb :link rec key))}))
 
 ;; ------------------------------------------------------------------ pages
 
@@ -1648,7 +1974,7 @@
   (let [rec (attributed {:name name :title (or (not-empty title) name) :intro (or intro "") :selector (or selector "")
                          :group-by (not-empty group-by) :actor actor :at (str (now))}
                         for-actor)
-        hash (store/append! (:store nb) :page rec (seal nb rec key))]
+        hash (store/append! (:store nb) :page rec (seal nb :page rec key))]
     {:page name :version hash}))
 
 (defn pages
@@ -1671,12 +1997,13 @@
    the schema revision it was checked against and whether that is the
    schema's current one."
   [nb id]
-  (let [now-rev (some-> (current nb id) record/hash-of)]
-    (vec (for [e (entry-ids nb)
-               :let [rev (current nb e)]
-               :when (= id (get-in rev [:labels "schema"]))]
-           {:entry e :title (:title rev) :schema-revision (get-in rev [:schema :revision])
-            :current? (= now-rev (get-in rev [:schema :revision]))}))))
+  (scanning nb
+            (let [now-rev (some-> (current nb id) record/hash-of)]
+              (vec (for [e (entry-ids nb)
+                         :let [rev (current nb e)]
+                         :when (= id (get-in rev [:labels "schema"]))]
+                     {:entry e :title (:title rev) :schema-revision (get-in rev [:schema :revision])
+                      :current? (= now-rev (get-in rev [:schema :revision]))})))))
 
 (def failures-named
   "The most entries a refused migration names in its message, with the
@@ -1725,48 +2052,50 @@
    (:failed) and, when more follow, the :next id to continue after."
   [nb migration-id {:keys [actor key dry-run? limit after]}]
   (check-actor! actor)
-  (let [mig (or (current nb migration-id)
-                (refuse! :kajero/no-entry (str "no entry " migration-id) {:entry migration-id}))
-        _ (when-not (= "migration" (get-in mig [:labels "kind"]))
-            (refuse! :kajero/no-migration (str migration-id " is not labelled kind=migration") {:entry migration-id}))
-        {:keys [from to] :as spec} (:data mig)
-        _ (when-let [why (deprecation nb to (schema-entry! nb to))]
-            (refuse! :kajero/deprecated-schema (str "the migration targets a deprecated schema: " why) {:schema to}))
-        evidence [(str "kajero:migration " migration-id "@" (record/hash-of mig))]
-        plan (for [e (sort (entry-ids nb))
-                   :let [rev (current nb e)]
-                   :when (= from (get-in rev [:labels "schema"]))]
-               (try
-                 (let [new-data (migrate/run spec (:data rev))
-                       labels (assoc (:labels rev) "schema" to)]
-                   (when (not= new-data (:data rev)) (secrets/check! {"data" new-data}))
-                   (check-data! nb {:labels labels :data new-data} from)
-                   {:entry e :base (record/hash-of rev) :data new-data :labels labels})
-                 (catch Exception ex
-                   {:entry e :error (ex-message ex)})))
-        failed (when-not dry-run? (filterv :error plan))]
-    (cond
-      dry-run? (let [{:keys [entries total failed more?]} (dry-run-page plan {:limit limit :after after})]
-                 (cond-> {:migration migration-id :entries (mapv #(dissoc % :labels :base) entries)
-                          :total total :failed failed}
-                   more? (assoc :next (:entry (peek entries)))))
+  ;; one permit for the plan and every revise! of the real run
+  (scanning nb
+            (let [mig (or (current nb migration-id)
+                          (refuse! :kajero/no-entry (str "no entry " migration-id) {:entry migration-id}))
+                  _ (when-not (= "migration" (get-in mig [:labels "kind"]))
+                      (refuse! :kajero/no-migration (str migration-id " is not labelled kind=migration") {:entry migration-id}))
+                  {:keys [from to] :as spec} (:data mig)
+                  _ (when-let [why (deprecation nb to (schema-entry! nb to))]
+                      (refuse! :kajero/deprecated-schema (str "the migration targets a deprecated schema: " why) {:schema to}))
+                  evidence [(str "kajero:migration " migration-id "@" (record/hash-of mig))]
+                  plan (for [e (sort (entry-ids nb))
+                             :let [rev (current nb e)]
+                             :when (= from (get-in rev [:labels "schema"]))]
+                         (try
+                           (let [new-data (migrate/run spec (:data rev))
+                                 labels (assoc (:labels rev) "schema" to)]
+                             (when (not= new-data (:data rev)) (secrets/check! {"data" new-data}))
+                             (check-data! nb {:labels labels :data new-data} from)
+                             {:entry e :base (record/hash-of rev) :data new-data :labels labels})
+                           (catch Exception ex
+                             {:entry e :error (ex-message ex)})))
+                  failed (when-not dry-run? (filterv :error plan))]
+              (cond
+                dry-run? (let [{:keys [entries total failed more?]} (dry-run-page plan {:limit limit :after after})]
+                           (cond-> {:migration migration-id :entries (mapv #(dissoc % :labels :base) entries)
+                                    :total total :failed failed}
+                             more? (assoc :next (:entry (peek entries)))))
 
-      (seq failed)
-      (refuse! :kajero/migration-failed
-               (str (count failed) " of " (count plan) " entries do not convert: "
-                    (pr-str (mapv #(select-keys % [:entry :error]) (take failures-named failed)))
-                    (when (< failures-named (count failed))
-                      (str " and " (- (count failed) failures-named) " more")))
-               {:failed failed})
+                (seq failed)
+                (refuse! :kajero/migration-failed
+                         (str (count failed) " of " (count plan) " entries do not convert: "
+                              (pr-str (mapv #(select-keys % [:entry :error]) (take failures-named failed)))
+                              (when (< failures-named (count failed))
+                                (str " and " (- (count failed) failures-named) " more")))
+                         {:failed failed})
 
-      :else
-      {:migration migration-id
-       :entries (mapv (fn [{:keys [entry base data labels]}]
-                        (try
-                          (let [{:keys [revision]} (revise! nb entry {:base base :data data :labels labels
-                                                                      :evidence evidence :actor actor :key key})]
-                            {:entry entry :status :migrated :revision revision})
-                          (catch Exception ex
-                            {:entry entry :status (if (= :kajero/stale-base (:reason (ex-data ex))) :stale :refused)
-                             :error (ex-message ex)})))
-                      plan)})))
+                :else
+                {:migration migration-id
+                 :entries (mapv (fn [{:keys [entry base data labels]}]
+                                  (try
+                                    (let [{:keys [revision]} (revise! nb entry {:base base :data data :labels labels
+                                                                                :evidence evidence :actor actor :key key})]
+                                      {:entry entry :status :migrated :revision revision})
+                                    (catch Exception ex
+                                      {:entry entry :status (if (= :kajero/stale-base (:reason (ex-data ex))) :stale :refused)
+                                       :error (ex-message ex)})))
+                                plan)}))))

@@ -31,27 +31,29 @@
 (defn- counted
   [observations]
   (let [corrected (into #{} (keep :corrects) observations)]
-    (remove #(or (= "withdrawn" (:outcome %)) (corrected (derived/hash-of nil %))) observations)))
+    (remove #(or (= "withdrawn" (:outcome %)) (corrected (record/hash-of %))) observations)))
 
 (defn- reference-view
   [nb entry]
   (let [rev (k/current nb entry)
         authorship (store/authorship (:store nb) entry)
-        rev-hash (derived/hash-of nil rev)
+        rev-hash (record/hash-of rev)
         all-observations (store/observations (:store nb) entry)
         of-current (filter #(= rev-hash (:revision %)) (counted all-observations))
         links (store/links (:store nb) entry)
-        state (:signature (verify/verdict (:verifier nb) rev rev-hash))]
+        state (:signature (verify/verdict (:verifier nb) :revision rev rev-hash))]
     {:entry entry :revision rev-hash :title (:title rev) :body (:body rev) :labels (:labels rev)
      :at (:at rev) :evidence (:evidence rev) :data (:data rev) :schema (:schema rev)
      :signed? (= :verified state) :signature state
      :standing (standing/derive-standing rev of-current k/*now*)
      :missed (filterv #(= "missed" (:outcome %)) of-current)
      :links (mapv #(select-keys % [:source :type :target]) links)
-     :superseded? (boolean (some #(and (= "supersedes" (:type %)) (= entry (:target %))) links))
+     :superseded? (boolean (some #(and (= "supersedes" (:type %)) (= entry (:target %))
+                                       (nil? (:retired (k/current nb (:source %)))))
+                                 links))
      :retired (:retired rev)
      :outdated-schema? (boolean (when-let [{schema-entry :entry pinned :revision} (:schema rev)]
-                                  (not= pinned (some->> (k/current nb schema-entry) (derived/hash-of nil)))))
+                                  (not= pinned (some->> (k/current nb schema-entry) (record/hash-of)))))
      :actors (into (:actors authorship) (map :actor) all-observations)
      :ticket-ids (into (set (tik/ticket-ids (:evidence authorship)))
                        (mapcat (comp tik/ticket-ids :evidence)) all-observations)}))
@@ -65,8 +67,8 @@
    :outdated-schema? outdated-schema?
    :actors actors
    :tickets ticket-ids
-   :paths (derived/cited-paths nil (:revision v) v)
-   :haystack (derived/haystack nil (:revision v) v)
+   :paths (derived/cited-paths v)
+   :text (derived/search-text v)
    :disputed? (:disputed? standing)
    :stale? (:stale? standing)
    :missed? (boolean (seq missed))
@@ -89,7 +91,7 @@
         views (mapv #(reference-view nb %) (store/entries (:store nb)))
         citations (when (seq terms) (cite/incoming views))
         ranked (fn [v] (if (seq terms)
-                         (let [text (derived/search-text nil (:revision v) v)
+                         (let [text (derived/search-text v)
                                score (rank/score text terms)
                                cited (get citations (:entry v) 0)]
                            (assoc v :score score :citations cited :rank (+ score (cite/boost cited))
@@ -112,7 +114,7 @@
 ;; ---------------------------------------------- a generated notebook
 
 (def ^:private words
-  ["calico" "coredns" "gateway" "İstanbul" "istanbul" "straße" "STRASSE" "ß" "Flux" "velero" "ﬁle"])
+  ["calico" "coredns" "gateway" "İstanbul" "istanbul" "straße" "STRASSE" "ß" "Flux" "velero" "ﬁle" "ΟΔΟΣ" "ẞ"])
 
 (def ^:private tickets
   ["5084203b-b89a-479e-9075-02fdf34806d9" "6afff677-67e5-45a0-aadb-551ef2348cdd"])
@@ -213,7 +215,7 @@
     ["" "label:kind" "label:kind=fact" "label:component=calico" "label:nope" "coverage"
      "data:hosts" "data:hosts.domain=a.example" "data:n=3" "data:tags=Flux"
      "data:hosts.domain=a.example data:hosts.flavor=gw"
-     "~calico" "calico" "~İstanbul" "~istanbul" "~i̇stanbul" "~straße" "~STRASSE" "~strasse" "~ß" "~ﬁle" "~file"
+     "~calico" "calico" "~İstanbul" "~istanbul" "~i̇stanbul" "~straße" "~STRASSE" "~strasse" "~ß" "~ﬁle" "~file" "~ΟΔΟΣ" "~σ" "ẞ"
      "path=templates/a.tpl" "path=a.tpl" "path=src/b.clj"
      "actor=seb" "actor=claude" (str "ticket=" (first tickets)) (str "ticket=" (second tickets))
      (str "link=" (subs id 0 8)) (str "link:see-also=" id) (str "link:supersedes=" (subs id 0 6))
@@ -246,10 +248,33 @@
           (binding [k/*now* now]
             (doseq [s selectors]
               (is (= (outcome #(reference-search nb s)) (outcome #(k/search nb s))) s))
+            (testing "every hit of a plain text term carries one match for it, above 0"
+              (doseq [t ["~calico" "calico" "~İstanbul" "~istanbul" "~i̇stanbul" "~straße" "~STRASSE" "~strasse" "~ß"
+                         "~ﬁle" "~file" "~ΟΔΟΣ" "~σ" "ẞ"]
+                      hit (k/search nb t)]
+                (is (pos? (:score hit)) t)
+                (is (= [(str/replace t #"^~" "")] (map :term (:matches hit))) t)))
             (testing "every term picks something somewhere, so the comparison is not empty"
               (is (< 10 (count (filter #(seq (outcome (fn [] (k/search nb %)))) pool)))))
             (testing "recent is the head of the empty search"
               (is (= (take 12 (reference-search nb "")) (k/recent nb 12))))))))))
+
+(deftest a-retired-superseder-agrees-with-the-reference
+  (doseq [[backend where] [["files" {:dir (str (temp/temp-dir) "/notes")}]
+                           ["sqlite" {:path (str (temp/temp-dir) "/notes.db")}]]]
+    (testing backend
+      (binding [k/*now* now]
+        (let [nb (k/notebook where)
+              w #(:entry (k/write! nb {:title %1 :body %2 :labels {"kind" "fact"} :actor "claude"}))
+              cited (w "calico gateway" "")
+              old (w "coredns notes" (str "see [[" (subs cited 0 8) "]]"))
+              new (w "coredns notes again" "")]
+          (k/link! nb {:source new :type "supersedes" :target old :actor "claude"})
+          (k/retire! nb new {:base (:revision (k/entry nb new)) :reason "a test" :actor "claude"})
+          (doseq [s ["superseded" "not superseded" "calico" "retired superseded" (str "link:supersedes=" old)]]
+            (is (= (reference-search nb s) (k/search nb s)) s))
+          (is (= [old] (map :entry (k/search nb "coredns not superseded"))))
+          (is (= 1 (:citations (first (k/search nb "calico"))))))))))
 
 (deftest the-first-line-is-split-lines-first
   (doseq [b [nil "" "a" "a\nb" "a\r\nb" "\nb" "\n" "\n\n" "\r\n" "\r\n\r\n" "\r" "a\r" "\r\r\n" "\n\r\n x"

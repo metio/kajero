@@ -18,8 +18,9 @@
   (:import (java.nio.charset StandardCharsets)))
 
 (def signature-namespace
-  "The ssh-keygen -Y namespace of kajero signatures, so a kajero signature
-   can never pass as a tik event signature and the reverse."
+  "The ssh-keygen -Y namespace of a record's SSHSIG, whatever its kind, so a
+   kajero signature can never pass as a tik event signature and the
+   reverse."
   "kajero")
 
 (defn- kind
@@ -154,7 +155,7 @@
   (sha256 (->bytes record)))
 
 (defn sign
-  "The detached signature of the record by the key in `key-file`."
+  "The detached SSHSIG of the record by the OpenSSH key in `key-file`."
   ^bytes [key-file record]
   (sign/sign-bytes key-file (->bytes record) signature-namespace))
 
@@ -164,11 +165,3 @@
    happens to grant the key to."
   [actor]
   (and (string? actor) (not (str/blank? actor))))
-
-(defn verified?
-  "Whether `sig` is the record's actor's signature over the record, per the
-   allowed-signers file `actors`."
-  [actors record ^bytes sig]
-  (boolean (and actors sig (principal? (:actor record))
-                (true? (sign/verify-bytes (str actors) (->bytes record) sig (:actor record)
-                                          signature-namespace)))))
