@@ -93,8 +93,10 @@ reason. `ssh-keygen` skips these lines.
 
 The command line signs with a composite key when `KAJERO_KEY` names one, as
 an unencrypted PKCS#8 PEM file only its owner may read. The servers, agent
-tokens, re-checks and `kajero skill manifest` sign with OpenSSH keys and
-refuse a composite key file by name.
+tokens and re-checks sign records with OpenSSH keys, as `kajero skill
+manifest` signs its manifest, and refuse a composite key file by name. The
+key a server signs [checkpoints](#signed-checkpoints) with may be a
+composite one.
 
 **Upgrade every copy first.** Before the first composite record is written,
 every kajero that reads or syncs the notebook must know the type. An older
@@ -1472,11 +1474,12 @@ signed and read, with no setting of its own:
 | `mldsa87-p384 <base64>` | RFC 10073 composite `id-MLDSA87-ECDSA-P384-SHA512` under the context `kajero-checkpoint` | `<time>-<root>.checkpoint.csig` |
 
 Both sign the same header bytes, and a checkpoint file is the same under
-either key. The composite counts only while both ML-DSA-87 and ECDSA P-384
-hold, so a quantum computer that breaks Ed25519 cannot forge it; an Ed25519
-checkpoint key lets whoever forges it and can write the checkpoint
-directory make records read as verified or as bad, so a notebook whose
-records must outlast Ed25519 pins a composite key. A pin never reads the
+either key. Both halves of the composite must verify, so a forger has to
+break ML-DSA-87 and ECDSA P-384: a quantum computer that breaks Ed25519
+breaks P-384 too, and ML-DSA-87 still holds. Whoever forges the checkpoint
+key's signature and can write the checkpoint directory makes records read
+as verified or as bad, so a notebook whose records must outlast Ed25519
+pins a composite key. A pin never reads the
 other type's signature: under a composite pin, Ed25519 checkpoints are
 ignored with one warning that counts them, and the reverse. `kajero
 checkpoint`, `kajero_checkpoint` and the home page report the pinned key's
@@ -1502,7 +1505,8 @@ writes no public key file: paste the printed line into
 `KAJERO_CHECKPOINT_PUBKEY` in the service's unit or plist, where the
 service cannot change it. The server reads the composite key anew for every
 checkpoint, and only from a regular file its own user owns that group and
-others cannot read. A Kubernetes secret volume mounts each key as a
+others cannot read. A file replaced by another composite key signs nothing: the
+server logs the refusal and keeps the checkpoints it has. A Kubernetes secret volume mounts each key as a
 root-owned symbolic link, so copy it into place with mode 0600 when the
 container starts.
 

@@ -509,6 +509,60 @@
           (spit (sidecar :composite f) "garbage")
           (is (false? (:valid? (checkpoint/read-checkpoint pq f)))))))))
 
+(deftest a-pin-is-judged-whether-or-not-the-signing-key-can-be-read
+  (with-each-kind [env]
+    (let [pin (get-in env [:cfg :pubkey])
+          cfg (assoc (:cfg env) :key (str (temp/temp-dir) "/missing"))
+          granted (if (= :composite (:kind env))
+                    (keys/composite-line "seb" {:public-key (signers/parse-public-key-line pin)})
+                    (str "seb namespaces=\"kajero\" " pin))]
+      (testing "not granted, it reads checkpoints and signs none"
+        (let [{:keys [config warnings]} (checkpoint/prepare cfg (slurp (:actors env)))]
+          (is (= pin (:pubkey config)))
+          (is (= (checkpoint/key-type pin) (:key-type config)))
+          (is (not (contains? config :key)))
+          (is (str/includes? (first warnings) "can not be read, so no checkpoint is signed"))))
+      (testing "granted to a record signer, checkpoints are off"
+        (let [{:keys [config warnings]} (checkpoint/prepare cfg granted)]
+          (is (nil? config))
+          (is (str/includes? (first warnings) "grants the checkpoint key"))))
+      (testing "of neither type, checkpoints are off"
+        (let [{:keys [config warnings]} (checkpoint/prepare (assoc cfg :pubkey "junk") "")]
+          (is (nil? config))
+          (is (str/includes? (first warnings) "neither an ssh-ed25519"))))
+      (testing "absent, the unreadable key pins nothing"
+        (let [{:keys [config warnings]} (checkpoint/prepare (assoc cfg :pubkey nil) "")]
+          (is (nil? config))
+          (is (str/includes? (first warnings) "can not be read")))))))
+
+(deftest an-older-checkpoint-of-the-pinned-type-still-seeds
+  (when-let [env (setup :composite)]
+    (signed-checkpoint env 1)
+    (when-let [ed (checkpoint-key :ed25519)]
+      (let [nb (open (update env :cfg merge ed))]
+        (write-n! nb (:key env) 1 "more ")
+        (k/sign-checkpoint! nb))
+      (let [status (k/checkpoint-status (open env))
+            [w & more] (filter #(str/includes? % "signed under an ssh-ed25519 key") (:warnings status))]
+        (is (= 2 (:seeded status)))
+        (is (some? (:latest status)))
+        (is (str/ends-with? w "; it is ignored"))
+        (is (empty? more))))))
+
+(deftest a-replaced-composite-key-file-writes-no-checkpoint
+  (when-let [env (setup :composite)]
+    (let [nb (open env)
+          path (get-in env [:cfg :key])]
+      (write-n! nb (:key env) 1)
+      (k/sign-checkpoint! nb)
+      (io/copy (io/file (other-key :composite)) (io/file path))
+      (write-n! nb (:key env) 1 "more ")
+      (let [before (set (.list (io/file (get-in env [:cfg :dir]))))
+            e (try (k/sign-checkpoint! nb) nil (catch clojure.lang.ExceptionInfo e e))]
+        (is (= :checkpoint/self-check (:reason (ex-data e))))
+        (is (= before (set (.list (io/file (get-in env [:cfg :dir]))))))
+        (is (= 2 (:covered (k/checkpoint-status (open env)))) "the valid checkpoint stays in use")))))
+
 (deftest a-composite-key-without-a-pin-derives-its-own
   (let [{:keys [key pubkey]} (checkpoint-key :composite)
         {:keys [config warnings]} (checkpoint/prepare {:dir "x" :key key} "")]

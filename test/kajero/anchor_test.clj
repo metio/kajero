@@ -247,6 +247,17 @@
             (is (= 1 (count warnings))))))
       (finally (k/close! (:nb s))))))
 
+(deftest sign-reads-only-the-anchor-and-the-key
+  (when-let [s (setup :composite)]
+    (try
+      (write-and-checkpoint! s "first")
+      (let [w (witness! "witness")
+            made (run s "make")]
+        (swap! (:vars s) assoc "KAJERO_CHECKPOINT_PUBKEY" (str (temp/temp-dir) "/missing"))
+        (is (= (:fingerprint w)
+               (:fingerprint (run s "sign" (str (:notes s) ".anchors/" (:file made)) "--key" (:key-file w))))))
+      (finally (k/close! (:nb s))))))
+
 (deftest make-needs-a-pinned-checkpoint-key
   (when-let [s (setup)]
     (try

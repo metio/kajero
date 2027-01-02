@@ -505,9 +505,11 @@
   [getenv [command pos flags]]
   (let [store {:dir (getenv "KAJERO_DIR") :path (or (getenv "KAJERO_DB") "notes.db")}
         {:keys [dir witnesses-file]} (anchor/settings getenv store)
-        pin-settings (checkpoint/settings #(when-not (= "KAJERO_CHECKPOINT_KEY" %) (getenv %)) store)]
+        ;; a pin may be the path of a file, which only make and verify read
+        read-pin #(checkpoint/settings (fn [v] (when-not (= "KAJERO_CHECKPOINT_KEY" v) (getenv v))) store)]
     (case (second (:path command))
-      "make" (let [_ (when witnesses-file
+      "make" (let [pin-settings (read-pin)
+                   _ (when witnesses-file
                        (refuse-witness-checkpoint-key! (:pubkey pin-settings) (slurp witnesses-file)))
                    cfg (checkpoint/prepare pin-settings (some-> (getenv "KAJERO_ACTORS") slurp))
                    c (or (:config cfg)
@@ -521,7 +523,7 @@
                    k (or (one flags :key) (throw (ex-info "kajero anchor sign needs --key" {:reason :kajero/usage})))]
                (anchor/sign! f k))
       "verify" (let [_ (when witnesses-file
-                         (refuse-witness-checkpoint-key! (:pubkey pin-settings) (slurp witnesses-file)))
+                         (refuse-witness-checkpoint-key! (:pubkey (read-pin)) (slurp witnesses-file)))
                      {:keys [witnesses warnings]}
                      (if witnesses-file
                        (anchor/prepare (slurp witnesses-file) (some-> (getenv "KAJERO_ACTORS") slurp))

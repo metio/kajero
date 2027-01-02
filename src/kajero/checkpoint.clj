@@ -241,26 +241,29 @@
 
    The public key must be an ssh-ed25519 or an mldsa87-p384 key, judged
    in process without any fallback, and must not be granted by the
-   actors file; :config carries its :key-type. A signing key whose public
-   key is not the pinned one signs nothing."
+   actors file, whether or not this process can read a signing key;
+   :config carries its :key-type. A signing key that can not be read, or
+   whose public key is not the pinned one, signs nothing."
   [cfg actors-text]
   (when cfg
     (let [derived (when-let [k (:key cfg)]
                     (try (derive-pubkey k (:pubkey cfg))
                          (catch Exception e {:error (ex-message e)})))
+          unreadable (:error derived)
           pub (or (:pubkey cfg) (when (string? derived) derived))
-          off (fn [w] {:config nil :warnings [w]})]
+          off (fn [w] {:config nil :warnings [w]})
+          trusted (assoc cfg :pubkey pub :key-type (key-type pub))]
       (cond
-        (map? derived) (if (:pubkey cfg)
-                         {:config (dissoc cfg :key)
-                          :warnings [(str "the checkpoint key can not be read, so no checkpoint is signed: " (:error derived))]}
-                         (off (str "the checkpoint key can not be read: " (:error derived))))
-        (nil? (key-type pub)) (off "the checkpoint key is neither an ssh-ed25519 nor an mldsa87-p384 key; checkpoints are off")
+        (and (map? derived) (nil? pub)) (off (str "the checkpoint key can not be read: " unreadable))
+        (nil? (:key-type trusted)) (off "the checkpoint key is neither an ssh-ed25519 nor an mldsa87-p384 key; checkpoints are off")
         (granted-in-actors? pub actors-text) (off "the actors file grants the checkpoint key to a record signer; checkpoints are off")
+        (map? derived)
+        {:config (dissoc trusted :key)
+         :warnings [(str "the checkpoint key can not be read, so no checkpoint is signed: " unreadable)]}
         (and derived (not= (key-id derived) (key-id pub)))
-        {:config (assoc (dissoc cfg :key) :pubkey pub :key-type (key-type pub))
+        {:config (dissoc trusted :key)
          :warnings ["the checkpoint key is not the pinned public key, so no checkpoint is signed"]}
-        :else {:config (assoc cfg :pubkey pub :key-type (key-type pub)) :warnings []}))))
+        :else {:config trusted :warnings []}))))
 
 ;; ------------------------------------------------------------ the format
 
@@ -407,13 +410,15 @@
 
 (defn- composite-sign
   "The composite signature over `hb` by the key in the file at `path`,
-   checked under the key's own public key before it is returned."
-  ^bytes [path ^bytes hb]
+   checked under the pinned key `pubkey` before it is returned: a key file
+   replaced while the process runs would otherwise sign checkpoints that
+   no reader accepts and that push the valid ones out."
+  ^bytes [path pubkey ^bytes hb]
   (let [sk (composite/read-private-key scheme path)]
     (try
       (let [sig (composite/sign scheme sk signature-namespace hb)]
-        (when-not (composite/verify scheme (composite/public-key scheme sk) signature-namespace hb sig)
-          (throw (ex-info "the checkpoint signature does not verify under the key's own public key"
+        (when-not (composite/verify scheme (signers/parse-public-key-line pubkey) signature-namespace hb sig)
+          (throw (ex-info "the checkpoint signature does not verify under the pinned checkpoint key, so no checkpoint is written"
                           {:reason :checkpoint/self-check})))
         sig)
       (finally (Arrays/fill ^bytes sk (byte 0))))))
@@ -424,9 +429,11 @@
    instant `at`, and writes it into the configured directory, keeping the
    newest :keep; :ops names the briko.fs/FileOps that write the files,
    briko.fs/real-ops when absent. A :key-type of mldsa87-p384 signs with
-   the composite key, read anew for every checkpoint, and writes .csig;
-   any other signs with the Ed25519 key and writes .sig. Returns the
-   checkpoint as `latest` reads it."
+   the composite key, read anew for every checkpoint, and writes .csig,
+   or throws :checkpoint/self-check and writes nothing when the signature
+   does not verify under the pinned :pubkey; any other signs with the
+   Ed25519 key and writes .sig. Returns the checkpoint as `latest` reads
+   it."
   [{:keys [dir key keep ops] :as cfg} {:keys [tree actors missing-leaves ^Instant at]}]
   (let [leaves (vec (merkle/leaves tree))
         missing-tree (merkle/build missing-leaves)
@@ -441,7 +448,7 @@
                 :at (str at)}
         hb (header-bytes header)
         composite? (= signers/key-type (:key-type cfg))
-        sig (if composite? (composite-sign key hb) (sign/sign-bytes key hb signature-namespace))
+        sig (if composite? (composite-sign key (:pubkey cfg) hb) (sign/sign-bytes key hb signature-namespace))
         body (str (String. hb StandardCharsets/UTF_8) "\n"
                   (str/join (map #(str (leaf-line "L" %) "\n") leaves))
                   (str/join (map #(str (leaf-line "M" %) "\n") (merkle/leaves missing-tree))))

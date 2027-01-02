@@ -115,8 +115,10 @@
                    (seq other)
                    (conj (str (count other) (if (= 1 (count other)) " checkpoint is" " checkpoints are") " signed under an " (:other-key-type (first other))
                               " key while the pinned checkpoint key is " (get-in @ck [:config :key-type])
-                              "; they are ignored, every record is judged again, and the next"
-                              " checkpoint is signed under the pinned key"))
+                              (if (= 1 (count other)) "; it is ignored" "; they are ignored")
+                              (when-not latest
+                                (str ", every record is judged again, and the next checkpoint is signed"
+                                     " under the pinned key"))))
                    (and latest (not= actors (:digest reg)))
                    (conj (str "the actors file changed since checkpoint " (:file latest)
                               ", so every signature is judged again")))]
