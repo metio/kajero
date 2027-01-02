@@ -824,7 +824,8 @@
    them, and `hash-of-current` gives the hash of an entry's current
    revision, as `current-hash` does."
   [nb reg at counts hash-of-current id rev]
-  (let [{h :hash :keys [paths text]} (values-of nb id rev)
+  (let [values (delay (values-of nb id rev))
+        h (delay @(:hash @values))
         links (delay (links-of nb id))
         hashed-observations (delay (store/hashed-observations (:store nb) id))
         all-observations (delay (mapv second @hashed-observations))
@@ -833,7 +834,7 @@
         state (delay (:signature (signature nb reg :revision rev @h)))
         hs (delay (heads nb id))]
     {:nb nb :id id :rev rev :counts counts
-     :hash h :paths paths :text text
+     :hash h :values values
      :links links :hashed-observations hashed-observations :of-current of-current
      :authorship authorship :state state
      :heads hs
@@ -929,8 +930,8 @@
    :outdated-schema? #(deref (:outdated-schema? %))
    :actors #(deref (:actors %))
    :tickets #(deref (:ticket-ids %))
-   :paths #(deref (:paths %))
-   :text #(deref (:text %))
+   :paths #(deref (:paths @(:values %)))
+   :text #(deref (:text @(:values %)))
    :disputed? #(:disputed? @(:standing %))
    :stale? #(:stale? @(:standing %))
    :missed? #(boolean (seq @(:missed %)))
@@ -1128,9 +1129,9 @@
                                             f))))
                                 (entry-ids nb))
                   cited (when (seq terms) (citations nb))
-                  scored (mapv (fn [{:keys [id rev text] :as f}]
+                  scored (mapv (fn [{:keys [id rev values] :as f}]
                                  (if (seq terms)
-                                   (let [text @text
+                                   (let [text @(:text @values)
                                          score (rank/score-compiled text compiled)
                                          n (get cited id 0)]
                                      {:facts f :at (:at rev) :text text :score score :citations n

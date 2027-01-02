@@ -65,11 +65,11 @@
   "Writes four entries of three revisions each; returns their ids."
   [nb key]
   (vec (for [i (range 4)]
-         (let [{:keys [entry revision]} (k/write! nb {:title (str "entry " i) :body (str "body " i ".0 templates/a.yaml")
-                                                      :labels {"kind" "fact"} :actor "claude" :key key})]
-           (reduce (fn [base n]
-                     (:revision (k/revise! nb entry {:base base :body (str "body " i "." n) :actor "claude" :key key})))
-                   revision [1 2])
+         (let [{:keys [entry]} (k/write! nb {:title (str "entry " i) :body (str "body " i ".0 templates/a.yaml")
+                                             :labels {"kind" "fact"} :actor "claude" :key key})]
+           (doseq [n [1 2]]
+             (k/revise! nb entry {:base (:revision (k/entry nb entry)) :body (str "body " i "." n)
+                                  :actor "claude" :key key}))
            entry))))
 
 (deftest no-superseded-revision-stays-reachable
