@@ -8,18 +8,19 @@ on:
     branches: [main]
 permissions:
   contents: read
+# The jobs Verify needs that test or build the code run in the merge queue
+# only, once per change: developers run the local gate before a push, and
+# main only ever receives commits that passed every one of them.
 jobs:
   changes:
-    # Pull requests run the jobs their changed files reach, as
-    # dev/ci_changes.py maps them. Every other run, and a pull request whose
-    # detection fails, runs every job: an output that is not a plain
+    # A pull request runs the aarch64-macos job when its changed files reach
+    # it, as dev/ci_changes.py maps them. Every other run, and a pull request
+    # whose detection fails, runs it too: an output that is not a plain
     # success of the detect step reads as 'true'.
     name: Changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      clojure: ${{ steps.detect.outcome == 'success' && steps.detect.outputs.clojure || 'true' }}
-      native: ${{ steps.detect.outcome == 'success' && steps.detect.outputs.native || 'true' }}
       aarch64: ${{ steps.detect.outcome == 'success' && steps.detect.outputs.aarch64 || 'true' }}
     steps:
       # A pull request checks out its merge commit, whose first parent is
@@ -30,14 +31,14 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
-      - name: Detect the jobs this pull request needs
+      - name: Detect the jobs this pull request reaches
         id: detect
         if: github.event_name == 'pull_request'
         continue-on-error: true
         run: python3 dev/ci_changes.py --base HEAD^1 --head HEAD
   clojure:
     needs: changes
-    if: needs.changes.outputs.clojure == 'true'
+    if: github.event_name == 'merge_group'
     # The shared Clojure pipeline of the metio repositories (tests, clj-kondo
     # at fail-on-warning, eastwood, splint, cljfmt, clj-watson), with the
     # toolchain .breto.edn names. Pinned to a release SHA, which Renovate
@@ -48,7 +49,7 @@ jobs:
       kondo-paths: src test
   native:
     needs: changes
-    if: needs.changes.outputs.native == 'true'
+    if: github.event_name == 'merge_group'
     # The uberjar, the native binary and the container image the release
     # publishes, built and smoke-tested the way the release does it, so a
     # change that breaks any of them fails here rather than after the merge.
@@ -90,7 +91,7 @@ jobs:
         run: sh dev/image-smoke.sh kajero:verify
   aarch64:
     needs: changes
-    if: needs.changes.outputs.aarch64 == 'true'
+    if: github.event_name == 'merge_group'
     # The native binary for arm64 Linux with glibc the release publishes,
     # built on an arm64 runner because native-image cannot cross-compile, and
     # smoke-tested there with the uberjar. It also goes into the linux/arm64
