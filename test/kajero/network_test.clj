@@ -16,10 +16,13 @@
             [kajero.tls :as tls]
             [kajero.users :as users]
             [kajero.web :as web])
-  (:import (java.net InetAddress ServerSocket URI)
+  (:import (com.sun.net.httpserver HttpsServer)
+           (java.net InetAddress InetSocketAddress ServerSocket URI)
            (java.net.http HttpClient HttpRequest HttpResponse$BodyHandlers)
            (java.nio.file Files)
-           (java.nio.file.attribute PosixFilePermissions)))
+           (java.nio.file.attribute PosixFilePermissions)
+           (java.security KeyStore)
+           (javax.net.ssl KeyManagerFactory SSLContext SSLException SSLSocket TrustManagerFactory)))
 
 (use-fixtures :each temp/each)
 
@@ -281,6 +284,63 @@
           (chmod! key "rw-r--r--")
           (is (some? (refusal-message #(tls/ssl-context cert key))))))
       (println "openssl missing; TLS test skipped"))))
+
+(defn- keytool-context!
+  "An SSLContext that presents and trusts a self-signed certificate on the
+   curve `curve`, made in `dir` with the keytool of the running JDK."
+  ^SSLContext [dir curve]
+  (let [file (str dir "/" curve ".p12")
+        password (.toCharArray "changeit")
+        {:keys [exit out err]} (sh/sh (str (System/getProperty "java.home") "/bin/keytool") "-genkeypair"
+                                      "-alias" "kajero" "-keyalg" "EC" "-groupname" curve "-dname" "CN=127.0.0.1"
+                                      "-validity" "1" "-storetype" "PKCS12" "-keystore" file "-storepass" "changeit")
+        _ (when-not (zero? exit) (throw (ex-info (str "keytool failed: " out err) {})))
+        ks (KeyStore/getInstance (java.io.File. file) password)
+        trusted (doto (KeyStore/getInstance "PKCS12")
+                  (.load nil nil)
+                  (.setCertificateEntry "kajero" (.getCertificate ks "kajero")))
+        kmf (doto (KeyManagerFactory/getInstance (KeyManagerFactory/getDefaultAlgorithm)) (.init ks password))
+        tmf (doto (TrustManagerFactory/getInstance (TrustManagerFactory/getDefaultAlgorithm)) (.init trusted))]
+    (doto (SSLContext/getInstance "TLS") (.init (.getKeyManagers kmf) (.getTrustManagers tmf) nil))))
+
+(defn- handshake
+  "The TLS version a client of `ctx` agrees on with loopback `port` when it
+   speaks `protocol` only and, unless nil, offers the group `group` only, or
+   :refused."
+  [^SSLContext ctx port protocol group]
+  (with-open [s ^SSLSocket (.createSocket (.getSocketFactory ctx) "127.0.0.1" (int port))]
+    (.setSoTimeout s 10000)
+    (let [p (.getSSLParameters s)]
+      (.setProtocols p (into-array String [protocol]))
+      (when group (.setNamedGroups p (into-array String [group])))
+      (.setSSLParameters s p))
+    (try (.startHandshake s)
+         (.getProtocol (.getSession s))
+         (catch SSLException _ :refused))))
+
+(defn- with-tls-listener
+  "Calls `f` with the port of an HttpsServer on loopback configured by
+   tls/configurator over `ctx`."
+  [ctx f]
+  (let [server (doto (HttpsServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
+                 (.setHttpsConfigurator (tls/configurator ctx))
+                 (.start))]
+    (try (f (.getPort (.getAddress server)))
+         (finally (.stop server 0)))))
+
+(deftest the-tls-listener-accepts-hybrid-and-classical-groups
+  (let [dir (temp/temp-dir)]
+    (let [ctx (keytool-context! dir "secp256r1")]
+      (with-tls-listener ctx
+        (fn [port]
+          (doseq [group ["SecP384r1MLKEM1024" "X25519MLKEM768" "x25519"]]
+            (is (= "TLSv1.3" (handshake ctx port "TLSv1.3" group)) group))
+          (is (= :refused (handshake ctx port "TLSv1.3" "x448")) "a group outside the list"))))
+    (testing "a certificate on secp521r1 works with TLS 1.2"
+      (let [ctx (keytool-context! dir "secp521r1")]
+        (with-tls-listener ctx
+          (fn [port]
+            (is (= "TLSv1.2" (handshake ctx port "TLSv1.2" nil)))))))))
 
 (deftest an-old-format-tls-key-is-refused-with-the-conversion
   (is (str/includes? (str (refusal-message #(tls/private-key "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n")))

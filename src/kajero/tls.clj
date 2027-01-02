@@ -25,6 +25,15 @@
   "The TLS versions the server speaks."
   ["TLSv1.3" "TLSv1.2"])
 
+(def named-groups
+  "The key exchange groups the server accepts, hybrid ML-KEM ones first. A
+   client picks among them: the JDK takes the first key share of the client
+   it supports, whatever the order here. The classical groups serve clients
+   without a hybrid, and secp521r1 is also what lets a certificate on that
+   curve work with TLS 1.2. A JDK before 25.0.5 has no ML-KEM group and
+   drops the two hybrid names without an error."
+  ["SecP384r1MLKEM1024" "X25519MLKEM768" "x25519" "secp384r1" "secp256r1" "secp521r1"])
+
 (defn- refuse!
   [message]
   (throw (ex-info message {:reason :kajero/bad-tls-config})))
@@ -77,10 +86,13 @@
     (doto (SSLContext/getInstance "TLS") (.init (.getKeyManagers kmf) nil nil))))
 
 (defn configurator
-  "The HttpsConfigurator of `ctx` that offers `protocols` only."
+  "The HttpsConfigurator of `ctx` that speaks `protocols` only and accepts
+   `named-groups` only; the client's key share decides which group a
+   connection uses."
   ^HttpsConfigurator [^SSLContext ctx]
   (proxy [HttpsConfigurator] [ctx]
     (configure [^HttpsParameters params]
       (let [p (.getDefaultSSLParameters ctx)]
         (.setProtocols p ^"[Ljava.lang.String;" (into-array String protocols))
+        (.setNamedGroups p ^"[Ljava.lang.String;" (into-array String named-groups))
         (.setSSLParameters params p)))))
